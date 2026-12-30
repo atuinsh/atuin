@@ -3,20 +3,40 @@ use std::{env, fs};
 
 use protox::prost::Message;
 
+include!("build_sha.rs");
+
 fn main() -> std::io::Result<()> {
-    let proto_paths = [
+    // The build string of `grpc::versioning::BUILD_STR`.
+    emit_build_sha();
+    println!("cargo::rerun-if-changed=proto");
+
+    let mut proto_paths = vec![
         "proto/common.proto",
         "proto/history.proto",
         "proto/search.proto",
-        "proto/ai/agent.proto",
-        "proto/ai/session.proto",
+        "proto/userio.proto",
     ];
+    if cfg!(feature = "desktop-capture") {
+        proto_paths.push("proto/desktop_capture.proto");
+    }
+    if cfg!(feature = "ai") {
+        proto_paths.extend([
+            "proto/ai/agent.proto",
+            "proto/ai/interrupt.proto",
+            "proto/ai/session.proto",
+            "proto/octavo.proto",
+        ]);
+    }
     let proto_include_dirs = ["proto"];
 
-    let file_descriptors = protox::compile(proto_paths, proto_include_dirs).unwrap();
+    let file_descriptors = protox::compile(&proto_paths, proto_include_dirs).unwrap();
 
-    let file_descriptor_path = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR not set"))
-        .join("file_descriptor_set.bin");
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "build scripts can't use atuin_common, and Cargo sets OUT_DIR for them"
+    )]
+    let out_dir = env::var_os("OUT_DIR").expect("OUT_DIR not set");
+    let file_descriptor_path = PathBuf::from(out_dir).join("file_descriptor_set.bin");
     fs::write(&file_descriptor_path, file_descriptors.encode_to_vec()).unwrap();
 
     tonic_prost_build::configure()

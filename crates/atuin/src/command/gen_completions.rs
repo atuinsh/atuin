@@ -65,13 +65,20 @@ impl Cmd {
 
         let mut cli = crate::Atuin::command();
 
-        match out_dir {
-            Some(out_dir) => {
-                generate_to(shell, &mut cli, env!("CARGO_PKG_NAME"), &out_dir)?;
+        if let Some(out_dir) = out_dir {
+            // Completions are public. Under the owner-only umask `AtuinCmd::run` installs,
+            // a shared completions directory would come out unreadable to everyone else.
+            #[cfg(unix)]
+            if let Some(umask) = atuin_common::os::umask::Umask::original() {
+                umask.install();
             }
-            None => {
-                generate(shell, &mut cli, env!("CARGO_PKG_NAME"), &mut std::io::stdout());
-            }
+            fs_err::create_dir_all(&out_dir)?;
+            generate_to(shell, &mut cli, env!("CARGO_PKG_NAME"), &out_dir)?;
+        } else {
+            // `generate` panics if it can't write, so it gets a buffer.
+            let mut script = Vec::new();
+            generate(shell, &mut cli, env!("CARGO_PKG_NAME"), &mut script);
+            print!("{}", String::from_utf8(script)?);
         }
 
         Ok(())

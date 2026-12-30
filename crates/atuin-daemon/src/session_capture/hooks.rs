@@ -15,10 +15,15 @@ pub enum Point {
     ReplayIncomplete,
     /// A replay has reprojected, before reporting. A panic fault panics it.
     ReplayBeforeSettle,
+    /// Capture is handling a line, its session's read just (re)opened if it was, before its
+    /// bookkeeping is set up. A panic fault panics the handling.
+    Capturing,
     /// Capture made its record pending, before pushing it. A panic fault panics the capture.
     CapturePushing,
     /// Capture pushed its record, before projecting it. A panic fault panics the capture.
     CapturePushed,
+    /// An append is about to wait for capture's locks.
+    Appending,
     /// The warm-up of a resumed session, before one of its steps. A fault fails the step.
     WarmRead(WarmStep),
 }

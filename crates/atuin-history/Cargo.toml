@@ -16,13 +16,13 @@ atuin-client = { workspace = true }
 
 crossterm = { workspace = true, features = ["use-dev-tty"] }
 easy-cast = { workspace = true }
+jiff = { workspace = true }
 serde = { workspace = true }
-time = { workspace = true }
 unicode-segmentation = { workspace = true }
 
 [dev-dependencies]
-divan = { workspace = true }
-rand = { workspace = true }
+atuin-common = { workspace = true, features = ["test-utils"] }
+criterion = { workspace = true }
 rstest = { workspace = true }
 
 [[bench]]

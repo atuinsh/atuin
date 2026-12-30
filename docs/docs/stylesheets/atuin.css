@@ -404,6 +404,14 @@
   border-radius: 10px;
 }
 
+/* Wrap the command clear of the copy button without adding newlines to the clipboard. */
+.md-typeset .install-command pre > code {
+  font-size: 0.8em;
+  padding-inline: 0.5em 2rem;
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+}
+
 .md-code__nav {
   border-radius: 6px;
 }

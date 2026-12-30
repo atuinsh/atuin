@@ -1,8 +1,8 @@
 use atuin_client::ai_session::Message;
 use atuin_common::harnesstools::session::{Content, Role};
 use atuin_domain::record::HostId;
+use jiff::SignedDuration;
 use rstest::rstest;
-use time::Duration;
 
 use super::*;
 use crate::resume_tui::fake::{
@@ -80,6 +80,62 @@ async fn a_twig_off_the_heads_line_fast_forwards(
     assert_eq!(summary(&step), want);
 }
 
+/// Kiro ends a turn on a reasoning marker after its last reply; a copy restored elsewhere from
+/// capture that kept no such row goes on from the reply, so the native copy's tip is a twig off
+/// the line the other machine went on with: it fast-forwards from the reply, as any agent whose
+/// rows name the row before them does. One that reads its log in order would keep the twig.
+#[rstest]
+#[case::kiro(HarnessKind::Kiro, "ff:c,d@b")]
+#[case::in_order(HarnessKind::Codex, "Diverged")]
+#[tokio::test]
+async fn a_trailing_reasoning_marker_is_a_twig(#[case] harness: HarnessKind, #[case] want: &str) {
+    let mut rows = rows(false);
+    let mut marker = synced_row(&handle(), ("t", Some("b"), 1, 1, false));
+    marker.role = Role::Assistant;
+    marker.content = vec![Content::ReasoningSummary { tokens: None }];
+    rows.push(marker);
+    let analysis = analysis(rows).await;
+    let head = SourceId::from("d".to_owned());
+    let step = classify(&analysis, harness, &head, &tip(&["a", "b", "t"], Some("t")));
+    assert_eq!(summary(&step), want);
+}
+
+/// Kiro reads its log in order, so a twig holding anything but reasoning markers (here a call and
+/// its result, left by a turn cut off before its reply) would stay in the model's context under
+/// the other branch's rows: that is a divergence, not a fast-forward. An agent whose rows name the
+/// row before them never sees the twig again.
+#[rstest]
+#[case::kiro(HarnessKind::Kiro, "Diverged")]
+#[case::linked(HarnessKind::ClaudeCode, "ff:c,d@b")]
+#[tokio::test]
+async fn a_twig_kiro_would_still_read_is_a_divergence(
+    #[case] harness: HarnessKind,
+    #[case] want: &str,
+) {
+    use atuin_common::harnesstools::session::{ToolCallId, ToolResult, ToolUse};
+
+    let mut rows = rows(false);
+    let mut call = synced_row(&handle(), ("t", Some("b"), 1, 1, false));
+    call.role = Role::Assistant;
+    call.content = vec![Content::ToolUse(ToolUse {
+        id: ToolCallId::from("call".to_owned()),
+        name: "execute_bash".to_owned(),
+        input: serde_json::json!({"command": "ls"}),
+    })];
+    let mut result = synced_row(&handle(), ("u", Some("t"), 1, 2, false));
+    result.role = Role::Tool;
+    result.content = vec![Content::ToolResult(ToolResult {
+        call: ToolCallId::from("call".to_owned()),
+        output: serde_json::json!("Output:\nREADME.md\n\n\nExit Code: 0"),
+        error: false,
+    })];
+    rows.extend([call, result]);
+    let analysis = analysis(rows).await;
+    let head = SourceId::from("d".to_owned());
+    let step = classify(&analysis, harness, &head, &tip(&["a", "b", "t", "u"], Some("u")));
+    assert_eq!(summary(&step), want);
+}
+
 /// Each head is offered with what this copy lacks of it, and when it was last written.
 #[rstest]
 #[tokio::test]
@@ -114,7 +170,14 @@ async fn a_copy_switches_to_a_head_on_another_line(
     let analysis = analysis(rows(true)).await;
     let named = named.map(|n| SourceId::from(n.to_owned()));
     let copy = tip(known, Some(at));
-    let to = switch_to(&analysis, HarnessKind::ClaudeCode, named.as_ref(), &copy);
+    let to = switch_to(
+        &analysis,
+        HarnessKind::ClaudeCode,
+        named.as_ref(),
+        &copy,
+        fake::now(),
+        fake::THIS_HOST_ID,
+    );
     match want {
         Ok(head) => assert_eq!(to.unwrap().source_id.as_ref(), head),
         Err(why) => assert!(to.unwrap_err().contains(why)),
@@ -138,6 +201,37 @@ async fn a_copy_switches_to_a_head_on_another_line(
         "switched to @00000002's branch: 12 messages (your copy is at \
          /data/ai/switched/claude-code/s-1.jsonl)"
     );
+}
+
+/// With several heads on other lines than the copy's and none named, the copy switches to none
+/// of them: which is the user's to say, and they are listed to say it by. A third machine's
+/// branch, `p`-`q`, goes on from `b` too.
+#[rstest]
+#[case::none_named(None, Err(()))]
+#[case::named(Some("d"), Ok("d"))]
+#[tokio::test]
+async fn a_copy_switches_to_no_head_of_several_unless_named(
+    #[case] named: Option<&str>,
+    #[case] want: Result<&str, ()>,
+) {
+    let mut rows = rows(true);
+    rows.extend(
+        [("p", Some("b"), 3, 6, false), ("q", Some("p"), 3, 7, true)]
+            .map(|spec| synced_row(&handle(), spec)),
+    );
+    let analysis = analysis(rows).await;
+    let named = named.map(|n| SourceId::from(n.to_owned()));
+    let copy = tip(&["a", "b", "x", "y"], Some("y"));
+    let (now, here) = (fake::now(), fake::THIS_HOST_ID);
+    let to = switch_to(&analysis, HarnessKind::ClaudeCode, named.as_ref(), &copy, now, here);
+    match want {
+        Ok(head) => assert_eq!(to.unwrap().source_id.as_ref(), head),
+        Err(()) => assert_eq!(
+            to.unwrap_err(),
+            "it went 2 other ways: name the branch to switch to with `--branch`:\n  q  @00000003 \
+             · 53m · 4 msgs (latest)\n  d  @00000002 · 57m · 4 msgs"
+        ),
+    }
 }
 
 #[rstest]
@@ -214,7 +308,7 @@ fn head(id: &str, host: u128, minutes_ago: i64, messages: u64) -> Head {
     Head {
         source_id: id.to_owned().into(),
         host: Some(HostId(uuid::Uuid::from_u128(0x0190_0000_0000_7000_8000_0000_0000_0000 | host))),
-        last_at: fake::now() - Duration::minutes(minutes_ago),
+        last_at: fake::now() - SignedDuration::from_mins(minutes_ago),
         messages,
     }
 }

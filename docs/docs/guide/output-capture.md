@@ -2,8 +2,7 @@
 
 Atuin can store what each command printed next to its history entry. You can
 then read it back in the inspector UI, search across it with `atuin output
-search`, and let [Atuin AI](../ai/command-output.md) or other AI tools read
-what a command actually did.
+search`, and let AI tools read what a command actually did.
 
 Output capture is off by default. It needs
 [pty-proxy](../reference/pty-proxy.md), which sees what your terminal displays,
@@ -12,28 +11,17 @@ and the [daemon](../reference/daemon.md), which stores it.
 ## Setting it up
 
 ```shell
-atuin config enable output-capture
+atuin setup --only --output-capture --daemon
 ```
 
 This turns on the daemon (with `autostart`) if it isn't on already, enables
-pty-proxy and `[output]`, and restarts the daemon. Open a new shell afterward.
-
-To do the same by hand, add to your config file:
-
-```toml
-[daemon]
-enabled = true
-autostart = true
-
-[pty_proxy]
-enabled = true
-
-[output]
-enabled = true
-```
+pty-proxy and `[output]`, and restarts the daemon. Setup writes these as
+`daemon.enabled`, `daemon.autostart`, `pty_proxy.enabled` and `output.enabled`
+in your config file. Output capture also needs Atuin to capture your shell
+history, which `--shell-history` turns on. Open a new shell afterward.
 
 If you manage the daemon yourself (systemd, `launchd`), restart it after
-changing `[output]`. See
+running setup. See
 [`[pty_proxy]`](../reference/pty-proxy.md#initialization) for other ways to
 start pty-proxy.
 
@@ -56,8 +44,6 @@ atuin output search connection refused
 
 ### From AI tools
 
-- [Atuin AI](../ai/command-output.md) reads a command's output when you ask it
-  why something failed.
 - Claude Code, Cursor, and other agents can read and search it through Atuin's
   [MCP server](../ai/mcp.md).
 
@@ -80,8 +66,15 @@ Some output is never stored:
 - **Commands in
   [`command_filter`](../configuration/config.md#command_filter).** These stay
   in your history; only their output is dropped.
-- **Atuin's own credential commands**: `atuin key`, `atuin login`,
-  `atuin register`, and `atuin account change-password`.
+- **Commands whose output can hold a credential**: Atuin's own `atuin key`,
+  `atuin login`, `atuin register` and `atuin account change-password`, and
+  other tools' commands that print a token, a password or the environment,
+  such as `gh auth token`, `aws configure get`, `kubectl get secret`,
+  `vault kv get`, `op read` and `printenv`. See
+  [`command_filter`](../configuration/config.md#command_filter) for the list.
+- **Commands that name a file holding credentials**, such as `cat .env` or
+  `cat ~/.aws/credentials`. See
+  [`sensitive_files`](../configuration/config.md#sensitive_files).
 
 When a command prints more than
 [`max_output_size`](../configuration/config.md#max_output_size) (1MB by
@@ -90,26 +83,26 @@ recording that it's missing.
 
 ## Privacy
 
-- Recognised credentials in the output (API keys, tokens, and the like) are
-  replaced with `****` before storage, while
+- Recognised credentials in the output (API keys, tokens, private keys,
+  passwords in URLs and connection strings, values assigned to names like
+  `DB_PASSWORD`) are replaced with `****` before storage, while
   [`secrets_filter`](../configuration/config.md#secrets_filter) is on (the
-  default). This is best-effort: it only knows common formats, and misses a
-  credential that colour codes split apart.
+  default). Add patterns of your own with
+  [`redact_patterns`](../configuration/config.md#redact_patterns). This is
+  best-effort: it only knows common formats, and misses a credential that
+  colour codes split apart. Output that can't be redacted quickly isn't stored.
 - For a command that prints secrets, don't rely on redaction: add it to
   [`command_filter`](../configuration/config.md#command_filter) to keep it in
   your history but never store its output. See
-  [Excluding commands](excluding-commands.md#keep-the-command-drop-its-output-command_filter).
+  [Keeping secrets out](excluding-commands.md#a-commands-output-command_filter).
 - Captured output stays on your machine. **It isn't synced**, even with
   [sync](sync.md) set up. We're actively working on supporting this.
-- Atuin AI only sends output to the LLM when it asks for a specific command's
-  output, and asks your permission first by default. See [Reading Command
-  Output](../ai/command-output.md#permissions).
 
 ## Storage and retention
 
 Output is stored on disk in the `output-capture` directory of Atuin's data
-directory (`~/.local/share/atuin/output-capture` by default), so it survives
-daemon restarts. Don't edit that directory by hand.
+directory (`~/.atuin/data/output-capture` by default), so it survives daemon
+restarts. Don't edit that directory by hand.
 
 - **Disk budget.** Output may use up to
   [`max_disk_usage`](../configuration/config.md#max_disk_usage), 10% of the
@@ -118,8 +111,9 @@ daemon restarts. Don't edit that directory by hand.
 - **Deleting history deletes output.** Deleting an entry from the search UI,
   with `atuin search --delete`, `atuin history prune`, or `atuin history dedup`
   also deletes its output.
-- **Turning it off.** Set `[output] enabled = false`. The daemon stops storing
-  output right away; open a new shell so pty-proxy stops capturing it too.
+- **Turning it off.** Run `atuin setup --only --no-output-capture`, which sets
+  `output.enabled = false`. The daemon stops storing output right away; open a
+  new shell so pty-proxy stops capturing it too.
   Output already stored stays on disk; to remove it, stop the daemon and delete
   the `output-capture` directory.
 

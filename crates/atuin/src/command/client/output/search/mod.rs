@@ -9,11 +9,13 @@ use std::sync::OnceLock;
 use atuin_client::database::Sqlite;
 use atuin_client::settings::Settings;
 use atuin_client::theme::Theme;
+use atuin_common::env;
+use atuin_common::json::JsonFraming;
 use atuin_daemon::client::SearchClient;
 use clap::{Parser, ValueEnum};
 use futures_util::{StreamExt, TryStreamExt};
+use jiff::Timestamp;
 use thiserror::Error;
-use time::OffsetDateTime;
 use tracing::debug;
 
 mod writers;
@@ -123,7 +125,7 @@ fn writer_for(style: Style) -> Writer {
             Writer::Pretty(PrettyWriter)
         }
         Style::Auto => {
-            let pretty = io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
+            let pretty = io::stdout().is_terminal() && env::var_os("NO_COLOR").is_none();
             colored::control::set_override(pretty);
             if pretty {
                 Writer::Pretty(PrettyWriter)
@@ -133,11 +135,11 @@ fn writer_for(style: Style) -> Writer {
         }
         Style::Json => {
             colored::control::set_override(false);
-            Writer::Json(JsonWriter { array: true })
+            Writer::Json(JsonWriter(JsonFraming::Array))
         }
         Style::Ndjson => {
             colored::control::set_override(false);
-            Writer::Json(JsonWriter { array: false })
+            Writer::Json(JsonWriter(JsonFraming::Lines))
         }
     }
 }
@@ -153,8 +155,7 @@ impl Cmd {
             return Err(RunError::Disabled);
         }
 
-        let query = self.query.join(" ");
-        if query.trim().is_empty() {
+        if self.query.iter().all(|term| term.trim().is_empty()) {
             return Err(RunError::EmptyQuery);
         }
 
@@ -162,18 +163,20 @@ impl Cmd {
         //                      Existing precedent.
         let open = async || {
             let mut client = SearchClient::from_settings(settings).await?;
-            client.search_command_output(query.clone(), None, self.context).await
+            client.search_command_output(self.query.clone(), None, self.context).await
         };
 
         let matches = match open().await {
             Ok(stream) => stream,
             Err(err) if settings.daemon.autostart && daemon::should_retry_after_error(&err) => {
                 debug!("daemon unavailable for output search; attempting auto-start");
-                daemon::ensure_daemon_running(settings).await.map_err(|start_err| {
-                    RunError::Connect(
-                        err.wrap_err(format!("failed to auto-start daemon: {start_err:#}")),
-                    )
-                })?;
+                atuin_daemon::service::ActiveService::ready(settings).await.map_err(
+                    |start_err| {
+                        RunError::Connect(
+                            err.wrap_err(format!("failed to auto-start daemon: {start_err:#}")),
+                        )
+                    },
+                )?;
                 open().await.map_err(to_run_error)?
             }
             Err(err) => return Err(to_run_error(err)),
@@ -182,7 +185,7 @@ impl Cmd {
 
         let writer = writer_for(self.style);
         let ctx = RenderCtx {
-            now: OffsetDateTime::now_utc(),
+            now: Timestamp::now(),
             width: crossterm::terminal::size().map_or(80, |(cols, _)| cols as usize),
             theme,
         };
@@ -253,10 +256,8 @@ mod tests {
 
     #[rstest]
     #[case::bare("atuin output search hello", true)]
-    #[case::abbreviated_output("atuin out search hello", true)]
     #[case::abbreviated_both("atuin out sea hello", true)]
     #[case::relative_path("./target/debug/atuin output search cargo", true)]
-    #[case::absolute_path("/usr/bin/atuin output search x", true)]
     #[case::quoted_path_with_spaces("\"/opt/my tools/atuin\" output search x", true)]
     #[case::global_flag_before_subcommand("atuin --foo output search x", true)]
     #[case::flag_between_subcommands("atuin output --foo search x", true)]

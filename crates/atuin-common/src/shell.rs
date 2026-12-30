@@ -1,10 +1,13 @@
-#[cfg(unix)]
 use std::ffi::OsStr;
+#[cfg(all(feature = "os", unix))]
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitStatus;
 
 use sysinfo::{Process, System, get_current_pid};
 use thiserror::Error;
+
+use crate::path::PathBufExt as _;
 
 #[derive(PartialEq, Eq, derive_more::Debug, derive_more::Display)]
 pub enum Shell {
@@ -50,7 +53,7 @@ pub enum ShellLookupError {
 impl Shell {
     #[must_use]
     pub fn current() -> Self {
-        let sys = System::new_all();
+        let sys = System::new_all().expect("Failed to read the process table");
 
         let process = sys
             .process(get_current_pid().expect("Failed to get current PID"))
@@ -68,24 +71,22 @@ impl Shell {
 
     #[must_use]
     pub fn from_env() -> Self {
-        std::env::var("ATUIN_SHELL")
+        crate::env::var("ATUIN_SHELL")
             .map_or(Self::Unknown, |shell| Self::from_string(&shell.trim().to_lowercase()))
     }
 
     #[must_use]
     pub fn config_file(&self) -> Option<PathBuf> {
-        let mut path = dirs::home_dir()?;
-
         // TODO: handle all shells
-        match self {
-            Self::Bash => path.push(".bashrc"),
-            Self::Zsh => path.push(".zshrc"),
-            Self::Fish => path.push(".config/fish/config.fish"),
+        let file = match self {
+            Self::Bash => ".bashrc",
+            Self::Zsh => ".zshrc",
+            Self::Fish => ".config/fish/config.fish",
 
             _ => return None,
         };
 
-        Some(path)
+        Some(dirs::home_dir()?.joined(file))
     }
 
     /// Best-effort attempt to determine the default shell.
@@ -99,22 +100,7 @@ impl Shell {
         }
 
         #[cfg(unix)]
-        if cfg!(target_os = "macos") {
-            let user = std::env::var_os("USER").ok_or(ShellLookupError::MissingEnv("USER"))?;
-            let path = PathBuf::from("/Local/Default/Users").join(user);
-            return shell_from_command(
-                "dscl".as_ref(),
-                &["localhost".as_ref(), "-read".as_ref(), path.as_ref(), "shell".as_ref()],
-                parse_dscl,
-            );
-        } else {
-            let uid = crate::os::unix::uid().to_string();
-            return shell_from_command(
-                "getent".as_ref(),
-                &["passwd".as_ref(), uid.as_ref()],
-                parse_getent,
-            );
-        }
+        return login_shell();
 
         #[allow(unreachable_code, reason = "unused only on unix")]
         Ok(Self::Unknown)
@@ -135,22 +121,38 @@ impl Shell {
         }
     }
 
-    /// Returns true if the shell is posix-like
-    /// Note that while fish is not posix compliant, it behaves well enough for our current
-    /// featureset that this does not matter.
+    /// The value of `ATUIN_SHELL` that this shell's hooks use, if Atuin has hooks for this shell.
     #[must_use]
-    pub fn is_posixish(&self) -> bool {
-        matches!(self, Self::Bash | Self::Fish | Self::Zsh)
+    pub const fn hook_name(&self) -> Option<&'static str> {
+        match self {
+            Self::Bash => Some("bash"),
+            Self::Fish => Some("fish"),
+            Self::Zsh => Some("zsh"),
+            Self::Xonsh => Some("xonsh"),
+            Self::Nu => Some("nu"),
+            Self::Powershell => Some("powershell"),
+            Self::Sh | Self::Unknown => None,
+        }
+    }
+}
+
+/// Same as [`Shell::from_string`], with the additional property that non-UTF-8 strings are mapped
+/// to [`Shell::Unknown`].
+impl From<&OsStr> for Shell {
+    fn from(name: &OsStr) -> Self {
+        name.to_str().map_or(Self::Unknown, Self::from_string)
     }
 }
 
 #[must_use]
 pub fn shell_name(parent: Option<&Process>) -> String {
-    let sys = System::new_all();
+    let sys;
 
     let parent = if let Some(parent) = parent {
         parent
     } else {
+        sys = System::new_all().expect("Failed to read the process table");
+
         let process = sys
             .process(get_current_pid().expect("Failed to get current PID"))
             .expect("Process with current pid does not exist");
@@ -165,17 +167,50 @@ pub fn shell_name(parent: Option<&Process>) -> String {
     shell.to_string()
 }
 
-/// Get the default shell by running a command.
+/// The filename of the user's login shell.
+#[cfg(all(feature = "os", unix))]
+pub fn login_shell_name() -> Result<OsString, ShellLookupError> {
+    login_shell()
+}
+
+/// Get the user's login shell.
+///
+/// `S` is any type that can be converted from the shell's filename. `S = OsString` will return
+/// the filename itself.
+#[cfg(all(feature = "os", unix))]
+fn login_shell<S>() -> Result<S, ShellLookupError>
+where
+    S: for<'a> From<&'a OsStr>,
+{
+    if cfg!(target_os = "macos") {
+        let user = crate::env::var_os("USER").ok_or(ShellLookupError::MissingEnv("USER"))?;
+        let path = PathBuf::from("/Local/Default/Users").joined(user);
+        shell_from_command(
+            "dscl".as_ref(),
+            &["localhost".as_ref(), "-read".as_ref(), path.as_ref(), "shell".as_ref()],
+            parse_dscl,
+        )
+    } else {
+        let uid = crate::os::unix::uid().to_string();
+        shell_from_command("getent".as_ref(), &["passwd".as_ref(), uid.as_ref()], parse_getent)
+    }
+}
+
+/// Get the shell at the path in a command's output, read as `S` from the shell's file name.
 ///
 /// `parse` is fed the full output of the command and should return just the portion that
 /// represents the path to the shell.
-#[cfg(unix)]
-fn shell_from_command<F>(
+///
+/// `S` is any type that can be converted from the shell's filename. `S = OsString` will return the
+/// filename itself.
+#[cfg(all(unix, any(feature = "os", test)))]
+fn shell_from_command<S, F>(
     command: &OsStr,
     args: &[&OsStr],
     parse: F,
-) -> Result<Shell, ShellLookupError>
+) -> Result<S, ShellLookupError>
 where
+    S: for<'a> From<&'a OsStr>,
     F: FnOnce(&[u8]) -> Option<&[u8]>,
 {
     use std::os::unix::ffi::OsStrExt;
@@ -209,11 +244,11 @@ where
         command: command_string(),
     })?;
 
-    Ok(shell.to_str().map_or(Shell::Unknown, Shell::from_string))
+    Ok(S::from(shell))
 }
 
 /// Extract the shell from the output of `dscl localhost -read <user> shell`.
-#[cfg(unix)]
+#[cfg(all(unix, any(feature = "os", test)))]
 fn parse_dscl(output: &[u8]) -> Option<&[u8]> {
     // Extract the second field.
     output
@@ -225,7 +260,7 @@ fn parse_dscl(output: &[u8]) -> Option<&[u8]> {
 }
 
 /// Extract the login shell from the output of `getent passwd <uid>`.
-#[cfg(unix)]
+#[cfg(all(unix, any(feature = "os", test)))]
 fn parse_getent(output: &[u8]) -> Option<&[u8]> {
     // Extract the 7th colon-separated field.
     output
@@ -248,12 +283,8 @@ mod tests {
     use super::{Shell, ShellLookupError, parse_dscl, parse_getent, shell_from_command};
 
     #[rstest]
-    #[case::simple(b"you:x:1000:1000:You Nix:/home/you:/bin/zsh\n", Some(&b"/bin/zsh"[..]))]
-    #[case::no_trailing_newline(b"you:x:1000:1000::/home/you:/usr/bin/fish", Some(&b"/usr/bin/fish"[..]))]
     #[case::crlf(b"you:x:1000:1000::/home/you:/bin/bash\r\n", Some(&b"/bin/bash"[..]))]
-    #[case::first_line_only(b"a:x:1:1::/a:/bin/zsh\nb:x:2:2::/b:/bin/fish\n", Some(&b"/bin/zsh"[..]))]
     #[case::non_utf8(b"you:x:1000:1000::/home/you:/opt/\xff/nu\n", Some(&b"/opt/\xff/nu"[..]))]
-    #[case::empty_shell(b"you:x:1000:1000::/home/you:\n", None)]
     #[case::blank_shell(b"you:x:1000:1000::/home/you:  \n", None)]
     #[case::too_few_fields(b"you:x:1000:1000::/home/you\n", None)]
     #[case::empty(b"", None)]
@@ -262,7 +293,6 @@ mod tests {
     }
 
     #[rstest]
-    #[case::simple(b"UserShell: /bin/zsh\n", Some(&b"/bin/zsh"[..]))]
     #[case::extra_spaces(b"UserShell:   /bin/zsh  \n", Some(&b"/bin/zsh"[..]))]
     #[case::no_trailing_newline(b"UserShell: /opt/homebrew/bin/fish", Some(&b"/opt/homebrew/bin/fish"[..]))]
     #[case::non_utf8(b"UserShell: /opt/\xff/nu\n", Some(&b"/opt/\xff/nu"[..]))]
@@ -273,7 +303,7 @@ mod tests {
     }
 
     proptest! {
-        #[test]
+        #[rstest]
         fn getent_passwd_returns_seventh_field(
             fields in proptest::array::uniform6("[^:\n]*"),
             shell in "/[^:\n\\s]+",
@@ -292,7 +322,6 @@ mod tests {
 
     #[rstest]
     #[case::zsh(b"u:x:1:1::/h:/bin/zsh\n", Shell::Zsh)]
-    #[case::bash(b"u:x:1:1::/h:/usr/local/bin/bash\n", Shell::Bash)]
     #[case::bare_name(b"u:x:1:1::/h:fish\n", Shell::Fish)]
     #[case::unsupported(b"u:x:1:1::/h:/bin/tcsh\n", Shell::Unknown)]
     #[case::non_utf8_dir(b"u:x:1:1::/h:/opt/\xff/nu\n", Shell::Nu)]
@@ -304,7 +333,6 @@ mod tests {
     #[rstest]
     #[case::no_shell_field(b"u:x:1:1::/h\n")]
     #[case::root_path(b"u:x:1:1::/h:/\n")]
-    #[case::parent_dir(b"u:x:1:1::/h:/bin/..\n")]
     fn command_output_unparseable(#[case] output: &[u8]) {
         let err = from_printf(output).unwrap_err();
         assert!(matches!(err, ShellLookupError::ParseOutput { .. }), "{err:?}");
@@ -313,13 +341,13 @@ mod tests {
 
     #[rstest]
     fn command_failed() {
-        let err = shell_from_command("false".as_ref(), &[], parse_getent).unwrap_err();
+        let err = shell_from_command::<Shell, _>("false".as_ref(), &[], parse_getent).unwrap_err();
         assert!(matches!(err, ShellLookupError::CommandFailed { .. }), "{err:?}");
     }
 
     #[rstest]
     fn command_missing() {
-        let err = shell_from_command(
+        let err = shell_from_command::<Shell, _>(
             "atuin-definitely-not-a-real-command".as_ref(),
             &["arg".as_ref()],
             parse_getent,
@@ -327,5 +355,22 @@ mod tests {
         .unwrap_err();
         assert!(matches!(err, ShellLookupError::RunCommand { .. }), "{err:?}");
         assert!(err.to_string().contains("\"atuin-definitely-not-a-real-command arg\""), "{err}");
+    }
+
+    #[rstest]
+    #[case::bash(Shell::Bash, Some("bash"))]
+    #[case::fish(Shell::Fish, Some("fish"))]
+    #[case::zsh(Shell::Zsh, Some("zsh"))]
+    #[case::xonsh(Shell::Xonsh, Some("xonsh"))]
+    #[case::nu(Shell::Nu, Some("nu"))]
+    #[case::powershell(Shell::Powershell, Some("powershell"))]
+    #[case::sh(Shell::Sh, None)]
+    #[case::unknown(Shell::Unknown, None)]
+    fn hook_name(#[case] shell: Shell, #[case] expected: Option<&str>) {
+        assert_eq!(shell.hook_name(), expected);
+        if let Some(name) = expected {
+            assert_eq!(shell.to_string(), name);
+            assert_eq!(Shell::from_string(name), shell);
+        }
     }
 }

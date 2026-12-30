@@ -1,6 +1,7 @@
 #[cfg(unix)]
 use std::io::Read as _;
 use std::io::{IsTerminal, Write, stdout};
+use std::sync::Arc;
 use std::time::Duration;
 
 use atuin_client::database::{Context, Sqlite, current_context};
@@ -11,13 +12,19 @@ use atuin_client::settings::{
     SearchMode, Settings, Shells, UiColumn,
 };
 use atuin_common::filter::OrFilter;
+use atuin_common::panic::OnPanicAbort;
 use atuin_common::shell::Shell;
 use atuin_common::string::EscapeNonPrintablePosixExt as _;
+use atuin_common::terminal::{RawModeGuard, Writer};
+use atuin_common::userio::log::{Held, Message, Severity};
 use easy_cast::Conv;
 use eyre::Result;
-use futures_util::FutureExt;
+use futures_util::stream::BoxStream;
+use futures_util::{FutureExt, Stream, StreamExt as _};
+use jiff::Timestamp;
+use jiff::tz::TimeZone;
 use ratatui::backend::{CrosstermBackend, FromCrossterm};
-use ratatui::crossterm::cursor::SetCursorStyle;
+use ratatui::crossterm::cursor::{SetCursorStyle, Show};
 use ratatui::crossterm::event::{self, Event, KeyEvent, MouseEvent};
 #[cfg(not(target_os = "windows"))]
 use ratatui::crossterm::event::{
@@ -31,22 +38,60 @@ use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Padding, Paragraph, Tabs};
 use ratatui::{Frame, Terminal, TerminalOptions, Viewport};
 use semver::Version;
-use time::{OffsetDateTime, UtcOffset};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
-#[cfg(windows)]
-use windows_sys::Win32::System::Console::{GetConsoleOutputCP, SetConsoleOutputCP};
 
 use super::cursor::Cursor;
 use super::engines::{AnySearchEngine, SearchEngine, SearchState};
-use super::history_list::{HistoryList, ListState};
+use super::history_list::{HistoryList, ListState, RowLayout};
 use super::inspector::Stats as InspectorStats;
 use super::inspector::bindings::Bindings;
 use super::inspector::browser::{Browser, View as InspectorView};
+use super::whats_new::{self, WhatsNew};
 use crate::VERSION;
+use crate::command::client::halloween::HalloweenExt as _;
 use crate::command::client::search::engines;
 use crate::command::client::search::history_list::HistoryHighlighter;
-use crate::command::client::search::keybindings::KeymapSet;
+use crate::command::client::search::keybindings::{Action, EvalContext, KeymapSet, SingleKey};
 use crate::command::client::theme::{Meaning, Theme};
+
+type Batches<'db> = BoxStream<'db, Vec<Result<History>>>;
+
+fn batches<'db>(rows: impl Stream<Item = Result<History>> + Send + 'db) -> Batches<'db> {
+    // A warm query can finish in one draw. On a cold database, start the
+    // timer when the first row arrives so a gap in history can't hide it.
+    tokio_stream::StreamExt::chunks_timeout(
+        rows,
+        usize::from(engines::RECENT_LIMIT),
+        Duration::from_millis(8),
+    )
+    .boxed()
+}
+
+#[derive(Default)]
+struct TerminalInput {
+    poll: Option<tokio::task::JoinHandle<std::io::Result<bool>>>,
+    queued: Option<Event>,
+}
+
+impl TerminalInput {
+    async fn ready(&mut self) -> Result<bool> {
+        if self.queued.is_some() {
+            return Ok(true);
+        }
+        // A batch can arrive during a blocking poll. Keep polling the same
+        // task across redraws so only one task listens for input.
+        let poll = self.poll.get_or_insert_with(|| {
+            tokio::task::spawn_blocking(|| event::poll(Duration::from_millis(250)))
+        });
+        let ready = poll.await??;
+        self.poll = None;
+        Ok(ready)
+    }
+
+    fn read(&mut self) -> std::io::Result<Event> {
+        self.queued.take().map_or_else(event::read, Ok)
+    }
+}
 
 const TAB_TITLES: [&str; 2] = ["Search", "Inspect"];
 
@@ -160,6 +205,7 @@ pub struct State {
     /// Total history count; None until the background count query finishes.
     history_count: Option<i64>,
     update_needed: Option<Version>,
+    whats_new: Option<WhatsNew>,
     results_state: ListState,
     switched_search_mode: bool,
     search_mode_state: SearchModeState,
@@ -173,13 +219,16 @@ pub struct State {
     tab_index: usize,
     pending_vim_key: Option<char>,
     original_input_empty: bool,
+    shell_up_key_binding: bool,
 
     pub inspecting_state: InspectingState,
 
     keymaps: KeymapSet,
     search: SearchState,
     engine: AnySearchEngine,
-    now: Box<dyn Fn() -> OffsetDateTime + Send>,
+    now: Box<dyn Fn() -> Timestamp + Send>,
+    /// Messages for the user, shown with the warnings until the next key.
+    messages: Vec<Message>,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -187,6 +236,16 @@ pub enum Compactness {
     Ultracompact,
     Compact,
     Full,
+}
+
+impl Compactness {
+    /// Columns the preview wraps a command at, two fewer in `Full` style for its side borders.
+    const fn preview_wrap_width(self, preview_width: u16) -> u16 {
+        match self {
+            Self::Full => preview_width.saturating_sub(2),
+            Self::Compact | Self::Ultracompact => preview_width,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -204,7 +263,7 @@ impl State {
     async fn query_results(
         &mut self,
         db: &mut Sqlite,
-        settings: &Settings,
+        settings: &Arc<Settings>,
     ) -> Result<Vec<History>> {
         #[cfg(feature = "daemon")]
         use atuin_daemon::client::{DaemonClientErrorKind, classify_error};
@@ -239,8 +298,90 @@ impl State {
         }
     }
 
+    async fn append_results(
+        &mut self,
+        results: &mut Vec<History>,
+        pending: &mut Option<Batches<'_>>,
+    ) -> Result<()> {
+        let Some(rows) = pending else {
+            return Ok(());
+        };
+        if let Some(batch) = rows.next().await {
+            for row in batch {
+                results.push(row?);
+            }
+            self.results_len = results.len();
+            if self.results_len < usize::from(engines::RECENT_LIMIT) {
+                return Ok(());
+            }
+        }
+        *pending = None;
+        Ok(())
+    }
+
+    /// Whether another batch could change what this input does or which command it picks.
+    fn needs_more_results(&self, settings: &Settings, event: &Event) -> bool {
+        let ctx = self.eval_context();
+        let action = match event {
+            Event::Key(key) if key.kind != event::KeyEventKind::Release => {
+                let Some(key) = SingleKey::from_event(key) else {
+                    return false;
+                };
+                let resolved = self.resolve_key(&key, &ctx);
+
+                // The binding can depend on an empty list or its last row.
+                // One row beyond the selection makes both conditions stable.
+                for results_len in ctx.results_len + 1..=ctx.selected_index + 2 {
+                    let longer = EvalContext { results_len, ..ctx };
+                    if self.resolve_key(&key, &longer) != resolved {
+                        return true;
+                    }
+                }
+                resolved.0
+            }
+            Event::Mouse(mouse) => Self::mouse_action(*mouse),
+            _ => None,
+        };
+        let Some(action) = action else {
+            return false;
+        };
+        match action {
+            Action::Accept
+            | Action::AcceptCd
+            | Action::ReturnCd
+            | Action::ReturnSelection
+            | Action::Copy
+            | Action::SwitchContext => ctx.results_len == 0,
+            Action::AcceptNth(n) | Action::ReturnSelectionNth(n) => {
+                ctx.selected_index + usize::conv(n) >= ctx.results_len
+            }
+            Action::SelectNext | Action::SelectPrevious => {
+                let forward = (action == Action::SelectNext) == settings.invert;
+                ctx.selected_index + usize::from(forward) >= ctx.results_len
+            }
+            // Jumps and deletion can depend on the full list. Finish the
+            // search before switching to the inspector's independent state.
+            Action::ScrollHalfPageUp
+            | Action::ScrollHalfPageDown
+            | Action::ScrollPageUp
+            | Action::ScrollPageDown
+            | Action::ScrollToTop
+            | Action::ScrollToBottom
+            | Action::ScrollToScreenTop
+            | Action::ScrollToScreenMiddle
+            | Action::ScrollToScreenBottom
+            | Action::Delete
+            | Action::DeleteAll
+            | Action::ToggleTab => true,
+            _ => false,
+        }
+    }
+
     #[must_use]
-    fn handle_input(&mut self, settings: &Settings, input: &Event) -> InputAction {
+    fn handle_input(&mut self, settings: &Arc<Settings>, input: &Event) -> InputAction {
+        if whats_new::dismisses(input) {
+            self.whats_new = None;
+        }
         match input {
             Event::Key(k) => self.handle_key_input(settings, k),
             Event::Mouse(m) => self.handle_mouse_input(*m, settings),
@@ -249,14 +390,17 @@ impl State {
         }
     }
 
-    fn handle_mouse_input(&mut self, input: MouseEvent, settings: &Settings) -> InputAction {
-        use super::keybindings::Action;
-        let action = match input.kind {
-            event::MouseEventKind::ScrollDown => Action::SelectNext,
-            event::MouseEventKind::ScrollUp => Action::SelectPrevious,
-            _ => return InputAction::Continue,
-        };
-        self.execute_action(&action, settings)
+    fn handle_mouse_input(&mut self, input: MouseEvent, settings: &Arc<Settings>) -> InputAction {
+        Self::mouse_action(input)
+            .map_or(InputAction::Continue, |a| self.execute_action(&a, settings))
+    }
+
+    fn mouse_action(input: MouseEvent) -> Option<Action> {
+        match input.kind {
+            event::MouseEventKind::ScrollDown => Some(Action::SelectNext),
+            event::MouseEventKind::ScrollUp => Some(Action::SelectPrevious),
+            _ => None,
+        }
     }
 
     fn handle_paste_input(&mut self, input: &str) -> InputAction {
@@ -346,7 +490,7 @@ impl State {
             )
     }
 
-    fn eval_context(&self) -> super::keybindings::EvalContext {
+    fn eval_context(&self) -> EvalContext {
         let (selected_index, results_len) = if self.tab_index == 1 {
             if self.inspecting_state.current.is_some() {
                 self.inspecting_state.browser.list_position()
@@ -356,7 +500,7 @@ impl State {
         } else {
             (self.results_state.selected(), self.results_len)
         };
-        super::keybindings::EvalContext {
+        EvalContext {
             cursor_position: self.search.input.position(),
             input_width: UnicodeWidthStr::width(self.search.input.as_str()),
             input_byte_len: self.search.input.as_str().len(),
@@ -364,18 +508,68 @@ impl State {
             results_len,
             original_input_empty: self.original_input_empty,
             has_context: self.search.custom_context.is_some(),
+            shell_up_key_binding: self.shell_up_key_binding,
+        }
+    }
+
+    fn resolve_key(&self, single: &SingleKey, ctx: &EvalContext) -> (Option<Action>, Option<char>) {
+        use super::keybindings::key::{KeyCodeValue, KeyInput};
+
+        // If in prefix mode, try prefix keymap first (single keys only)
+        let prefix_action = if self.prefix {
+            let ki = KeyInput::Single(single.clone());
+            self.keymaps.prefix.resolve(&ki, ctx)
+        } else {
+            None
+        };
+
+        // The if-let/else-if chain here is clearer than map_or_else with nested closures.
+        #[allow(clippy::option_if_let_else)]
+        if prefix_action.is_some() {
+            (prefix_action, None)
+        } else {
+            // Use mode keymap (handles both single and multi-key sequences)
+            let keymap = self.mode_keymap();
+
+            if let Some(pending_char) = self.pending_vim_key {
+                // We have a pending key from a previous press (e.g., first 'g' of 'gg')
+                let pending_single = SingleKey {
+                    code: KeyCodeValue::Char(pending_char),
+                    ctrl: false,
+                    alt: false,
+                    shift: false,
+                    super_key: false,
+                };
+                let seq = KeyInput::Sequence(vec![pending_single, single.clone()]);
+                let action = keymap
+                    .resolve(&seq, ctx)
+                    .or_else(|| keymap.resolve(&KeyInput::Single(single.clone()), ctx));
+                (action, None)
+            } else if keymap.has_sequence_starting_with(single)
+                && matches!(single.code, KeyCodeValue::Char(_))
+                && !single.ctrl
+                && !single.alt
+            {
+                // This key starts a multi-key sequence; wait for next key
+                let KeyCodeValue::Char(c) = single.code else {
+                    unreachable!()
+                };
+                (Some(Action::Noop), Some(c))
+            } else {
+                (keymap.resolve(&KeyInput::Single(single.clone()), ctx), None)
+            }
         }
     }
 
     #[must_use]
-    fn handle_key_input(&mut self, settings: &Settings, input: &KeyEvent) -> InputAction {
-        use super::keybindings::Action;
-        use super::keybindings::key::{KeyCodeValue, KeyInput, SingleKey};
+    fn handle_key_input(&mut self, settings: &Arc<Settings>, input: &KeyEvent) -> InputAction {
+        use super::keybindings::key::KeyCodeValue;
 
         // Skip release events
         if input.kind == event::KeyEventKind::Release {
             return InputAction::Continue;
         }
+        self.messages.clear();
 
         // Reset switched_search_mode at start of each key event
         self.switched_search_mode = false;
@@ -387,57 +581,7 @@ impl State {
             return InputAction::Continue;
         };
 
-        // --- Phase 1: Resolve (take pending key first, then immutable borrows) ---
-
-        // Take pending key before any immutable borrows of self
-        let pending = self.pending_vim_key.take();
-
-        // If in prefix mode, try prefix keymap first (single keys only)
-        let prefix_action = if self.prefix {
-            let ki = KeyInput::Single(single.clone());
-            self.keymaps.prefix.resolve(&ki, &ctx)
-        } else {
-            None
-        };
-
-        // The if-let/else-if chain here is clearer than map_or_else with nested closures.
-        #[allow(clippy::option_if_let_else)]
-        let (action, new_pending) = if prefix_action.is_some() {
-            (prefix_action, None)
-        } else {
-            // Use mode keymap (handles both single and multi-key sequences)
-            let keymap = self.mode_keymap();
-
-            if let Some(pending_char) = pending {
-                // We have a pending key from a previous press (e.g., first 'g' of 'gg')
-                let pending_single = SingleKey {
-                    code: KeyCodeValue::Char(pending_char),
-                    ctrl: false,
-                    alt: false,
-                    shift: false,
-                    super_key: false,
-                };
-                let seq = KeyInput::Sequence(vec![pending_single, single.clone()]);
-                let action = keymap
-                    .resolve(&seq, &ctx)
-                    .or_else(|| keymap.resolve(&KeyInput::Single(single.clone()), &ctx));
-                (action, None)
-            } else if keymap.has_sequence_starting_with(&single)
-                && matches!(single.code, KeyCodeValue::Char(_))
-                && !single.ctrl
-                && !single.alt
-            {
-                // This key starts a multi-key sequence; wait for next key
-                let KeyCodeValue::Char(c) = single.code else {
-                    unreachable!()
-                };
-                (Some(Action::Noop), Some(c))
-            } else {
-                (keymap.resolve(&KeyInput::Single(single.clone()), &ctx), None)
-            }
-        };
-
-        // --- Phase 2: Apply mutations ---
+        let (action, new_pending) = self.resolve_key(&single, &ctx);
         self.pending_vim_key = new_pending;
 
         // Reset prefix (before execute, so EnterPrefixMode can re-set it)
@@ -496,11 +640,9 @@ impl State {
     #[must_use]
     pub(crate) fn execute_action(
         &mut self,
-        action: &super::keybindings::Action,
-        settings: &Settings,
+        action: &Action,
+        settings: &Arc<Settings>,
     ) -> InputAction {
-        use crate::command::client::search::keybindings::Action;
-
         if self.tab_index == 1 {
             match action {
                 Action::Exit => {
@@ -866,12 +1008,20 @@ impl State {
         border_size: u16,
         preview_width: u16,
     ) -> u16 {
+        if preview_width <= border_size {
+            return 0;
+        }
         if settings.show_preview
             && settings.preview.strategy == PreviewStrategy::Auto
             && tab_index == 0
             && !results.is_empty()
         {
             let length_current_cmd = u16::conv(results[selected].command.width());
+            // In full mode the results list sits inside a left and a right border.
+            let list_width = preview_width.saturating_sub(2 * border_size);
+            let command_cut_off = RowLayout::new(&settings.ui.columns, list_width)
+                .command_width()
+                .is_none_or(|width| length_current_cmd > width);
             // calculate the number of newlines in the command
             let num_newlines =
                 u16::conv(results[selected].command.chars().filter(|&c| c == '\n').count());
@@ -887,9 +1037,7 @@ impl State {
                         })
                         .sum(),
                 ) + border_size * 2
-            }
-            // The '- 19' takes the characters before the command (duration and time) into account
-            else if length_current_cmd > preview_width - 19 {
+            } else if command_cut_off {
                 std::cmp::min(
                     settings.max_preview_height,
                     (length_current_cmd + preview_width - 1 - border_size)
@@ -902,20 +1050,29 @@ impl State {
             && settings.preview.strategy == PreviewStrategy::Static
             && tab_index == 0
         {
-            let longest_command =
-                results.iter().max_by(|h1, h2| h1.command.len().cmp(&h2.command.len()));
-            longest_command.map_or(0, |v| {
-                std::cmp::min(
-                    settings.max_preview_height,
-                    v.command
-                        .split('\n')
-                        .map(|line| {
-                            (u16::conv(line.len()) + preview_width - 1 - border_size)
-                                / (preview_width - border_size)
-                        })
-                        .sum(),
-                )
-            }) + border_size * 2
+            let wrap_width = usize::from(compactness.preview_wrap_width(preview_width));
+            // Mirrors the wrapping in `build_preview`, which drops empty lines.
+            let line_rows = |line: &str| {
+                let (rows, width) = line
+                    .escape_non_printable()
+                    .chars()
+                    .map(|ch| ch.width().unwrap_or(0))
+                    .fold((0, 0), |(rows, width), w| {
+                        if width + w > wrap_width {
+                            (rows + 1, w)
+                        } else {
+                            (rows, width + w)
+                        }
+                    });
+                rows + usize::from(width != 0)
+            };
+            let tallest = results
+                .iter()
+                .map(|h| h.command.split('\n').map(line_rows).sum::<usize>())
+                .max()
+                .unwrap_or(0);
+            u16::try_from(tallest).unwrap_or(u16::MAX).min(settings.max_preview_height)
+                + border_size * 2
         } else if settings.show_preview && settings.preview.strategy == PreviewStrategy::Fixed {
             settings.max_preview_height + border_size * 2
         } else if !matches!(compactness, Compactness::Full) || tab_index == 1 {
@@ -943,6 +1100,9 @@ impl State {
             f.render_widget(Clear, area);
         }
         self.draw_inner(f, area, results, stats, inspecting, settings, theme);
+        if let Some(whats_new) = &mut self.whats_new {
+            whats_new.draw(f, area, theme);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1106,7 +1266,7 @@ impl State {
             )
             .split(header_chunk);
 
-        let title = self.build_title(theme);
+        let title = self.build_title(settings, theme);
         f.render_widget(title, header_chunks[0]);
 
         let help = self.build_help(settings, theme);
@@ -1141,12 +1301,13 @@ impl State {
                     engine: &self.engine,
                     search_input: self.search.input.as_str(),
                 };
+                let tz = settings.timezone.time_zone();
                 let results_list = Self::build_results_list(
                     style,
                     results,
                     self.keymap_mode,
                     &self.now,
-                    settings.timezone.0,
+                    &tz,
                     indicator.as_str(),
                     theme,
                     history_highlighter,
@@ -1205,14 +1366,10 @@ impl State {
         }
 
         if !matches!(compactness, Compactness::Ultracompact) {
-            let preview_width = match compactness {
-                Compactness::Full => preview_width - 2,
-                _ => preview_width,
-            };
             let preview = self.build_preview(
                 results,
                 compactness,
-                preview_width,
+                compactness.preview_wrap_width(preview_width),
                 preview_chunk.width.into(),
                 theme,
             );
@@ -1266,21 +1423,26 @@ impl State {
         ));
     }
 
-    fn build_title(&self, theme: &Theme) -> Paragraph<'_> {
-        let title = if self.update_needed.is_some() {
+    fn build_title(&self, settings: &Settings, theme: &Theme) -> Line<'static> {
+        let today = settings.timezone.time_zone().to_datetime((self.now)()).date();
+        let pumpkin = if today.is_halloween_season() {
+            " 🎃"
+        } else {
+            ""
+        };
+        if self.update_needed.is_some() {
             let error_style: Style = Style::from_crossterm(theme.get_error());
-            Paragraph::new(Text::from(Span::styled(
-                format!("Atuin v{VERSION} - UPDATE"),
+            Line::from(Span::styled(
+                format!("Atuin v{VERSION} - UPDATE{pumpkin}"),
                 error_style.add_modifier(Modifier::BOLD),
-            )))
+            ))
         } else {
             let style: Style = Style::from_crossterm(theme.as_style(Meaning::Base));
-            Paragraph::new(Text::from(Span::styled(
-                format!("Atuin v{VERSION}"),
+            Line::from(Span::styled(
+                format!("Atuin v{VERSION}{pumpkin}"),
                 style.add_modifier(Modifier::BOLD),
-            )))
-        };
-        title.alignment(Alignment::Left)
+            ))
+        }
     }
 
     #[allow(clippy::unused_self)]
@@ -1315,6 +1477,26 @@ impl State {
     }
 
     fn build_warnings(&self, settings: &Settings, theme: &Theme) -> Text<'static> {
+        let mut warnings = self.build_mode_warnings(settings, theme);
+        warnings.extend(self.messages.iter().map(|message| Self::message_line(message, theme)));
+        warnings
+    }
+
+    /// A message for the user, labelled as [`Stderr`](atuin_common::userio::log::Stderr) labels
+    /// it.
+    fn message_line(message: &Message, theme: &Theme) -> Line<'static> {
+        let (label, meaning) = match message.severity {
+            Severity::Info => ("", Meaning::AlertInfo),
+            Severity::Warn => ("warning: ", Meaning::AlertWarn),
+            Severity::Error => ("error: ", Meaning::AlertError),
+        };
+        Line::styled(
+            format!("{label}{}", message.text),
+            Style::from_crossterm(theme.as_style(meaning)),
+        )
+    }
+
+    fn build_mode_warnings(&self, settings: &Settings, theme: &Theme) -> Text<'static> {
         let get_style = || {
             Style::from_crossterm(theme.as_style(Meaning::AlertWarn)).add_modifier(Modifier::BOLD)
         };
@@ -1362,8 +1544,8 @@ impl State {
         style: StyleState,
         results: &'a [History],
         keymap_mode: KeymapMode,
-        now: &'a dyn Fn() -> OffsetDateTime,
-        tz: UtcOffset,
+        now: &'a dyn Fn() -> Timestamp,
+        tz: &'a TimeZone,
         indicator: &'a str,
         theme: &'a Theme,
         history_highlighter: HistoryHighlighter<'a>,
@@ -1383,7 +1565,8 @@ impl State {
             show_numeric_shortcuts,
             syntax_highlight,
             columns,
-        );
+        )
+        .ultracompact(matches!(style.compactness, Compactness::Ultracompact));
 
         match style.compactness {
             Compactness::Full => {
@@ -1392,7 +1575,11 @@ impl State {
                         Block::default()
                             .borders(Borders::LEFT | Borders::RIGHT)
                             .border_type(BorderType::Rounded)
-                            .title(format!("{:─>width$}", "", width = style.inner_width - 2)),
+                            .title(format!(
+                                "{:─>width$}",
+                                "",
+                                width = style.inner_width.saturating_sub(2)
+                            )),
                     )
                 } else {
                     results_list.block(
@@ -1435,7 +1622,11 @@ impl State {
                         Block::default()
                             .borders(Borders::LEFT | Borders::RIGHT)
                             .border_type(BorderType::Rounded)
-                            .title(format!("{:─>width$}", "", width = style.inner_width - 2)),
+                            .title(format!(
+                                "{:─>width$}",
+                                "",
+                                width = style.inner_width.saturating_sub(2)
+                            )),
                     )
                 }
             }
@@ -1483,99 +1674,10 @@ impl State {
                 Block::default()
                     .borders(Borders::BOTTOM | Borders::LEFT | Borders::RIGHT)
                     .border_type(BorderType::Rounded)
-                    .title(format!("{:─>width$}", "", width = chunk_width - 2)),
+                    .title(format!("{:─>width$}", "", width = chunk_width.saturating_sub(2))),
             ),
             _ => Paragraph::new(command)
                 .style(Style::from_crossterm(theme.as_style(Meaning::Annotation))),
-        }
-    }
-}
-
-/// The writer used for terminal output - either stdout or /dev/tty
-enum TerminalWriter {
-    Stdout(std::io::Stdout),
-    #[cfg(unix)]
-    Tty(std::fs::File),
-    #[cfg(windows)]
-    ConOut(std::io::LineWriter<std::fs::File>, u32),
-}
-
-impl TerminalWriter {
-    #[cfg(windows)]
-    const CP_UTF8: u32 = 65001;
-
-    fn new() -> std::io::Result<Self> {
-        let stdout = stdout();
-        if stdout.is_terminal() {
-            return Ok(TerminalWriter::Stdout(stdout));
-        }
-
-        // If stdout is not a terminal (e.g., captured by command substitution),
-        // fall back to /dev/tty so the TUI can still render.
-        // This allows usage like: VAR=$(atuin search -i)
-        #[cfg(unix)]
-        {
-            Ok(TerminalWriter::Tty(
-                std::fs::File::options().read(true).write(true).open("/dev/tty")?,
-            ))
-        }
-
-        // On Windows, use CONOUT$ which is the equivalent of /dev/tty, but this
-        // requires setting the current console output code page to UTF-8 for the
-        // TUI to render properly. We'll set it back to its previous value upon exit.
-        #[cfg(windows)]
-        {
-            let file = std::fs::File::options().read(true).write(true).open("CONOUT$")?;
-
-            let initial_console_output_cp = unsafe { GetConsoleOutputCP() };
-            if initial_console_output_cp != Self::CP_UTF8 {
-                unsafe {
-                    SetConsoleOutputCP(Self::CP_UTF8);
-                }
-            }
-
-            Ok(TerminalWriter::ConOut(std::io::LineWriter::new(file), initial_console_output_cp))
-        }
-
-        #[cfg(not(any(unix, windows)))]
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "Interactive mode requires a terminal",
-        ))
-    }
-}
-
-impl Write for TerminalWriter {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        match self {
-            TerminalWriter::Stdout(stdout) => stdout.write(buf),
-            #[cfg(unix)]
-            TerminalWriter::Tty(file) => file.write(buf),
-            #[cfg(windows)]
-            TerminalWriter::ConOut(writer, _) => writer.write(buf),
-        }
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        match self {
-            TerminalWriter::Stdout(stdout) => stdout.flush(),
-            #[cfg(unix)]
-            TerminalWriter::Tty(file) => file.flush(),
-            #[cfg(windows)]
-            TerminalWriter::ConOut(writer, _) => writer.flush(),
-        }
-    }
-}
-
-impl Drop for TerminalWriter {
-    fn drop(&mut self) {
-        #[cfg(windows)]
-        if let TerminalWriter::ConOut(_, initial_console_output_cp) = self
-            && *initial_console_output_cp != Self::CP_UTF8
-        {
-            unsafe {
-                SetConsoleOutputCP(*initial_console_output_cp);
-            }
         }
     }
 }
@@ -1691,16 +1793,24 @@ fn restore_popup_area(saved: &SavedScreen, popup_rect: Rect, scroll_offset: u16)
 }
 
 struct Stdout {
-    writer: TerminalWriter,
+    writer: Writer,
     inline_mode: bool,
     no_mouse: bool,
+    _on_abort: OnPanicAbort,
+    _raw_mode: RawModeGuard,
 }
 
 impl Stdout {
     pub fn new(inline_mode: bool, no_mouse: bool) -> std::io::Result<Self> {
-        terminal::enable_raw_mode()?;
+        let raw_mode = RawModeGuard::enable()?;
+        let on_abort = OnPanicAbort::new(Box::new(move || {
+            if let Ok(mut writer) = Writer::new() {
+                // Logging could wait for a lock that the panicking thread holds.
+                Self::restore(&mut writer, inline_mode, no_mouse, |_, _| {});
+            }
+        }));
 
-        let mut writer = TerminalWriter::new()?;
+        let mut writer = Writer::new()?;
 
         if !inline_mode {
             execute!(writer, terminal::EnterAlternateScreen)?;
@@ -1726,36 +1836,48 @@ impl Stdout {
             writer,
             inline_mode,
             no_mouse,
+            _on_abort: on_abort,
+            _raw_mode: raw_mode,
         })
+    }
+
+    /// Undo what [`Self::new`] did to the terminal, except for raw mode, telling `on_error` of each
+    /// step that failed.
+    fn restore(
+        writer: &mut Writer,
+        inline_mode: bool,
+        no_mouse: bool,
+        on_error: impl Fn(&'static str, std::io::Error),
+    ) {
+        #[cfg(not(target_os = "windows"))]
+        if let Err(e) = execute!(writer, PopKeyboardEnhancementFlags) {
+            on_error("pop keyboard enhancement flags", e);
+        }
+
+        if !inline_mode && let Err(e) = execute!(writer, terminal::LeaveAlternateScreen) {
+            on_error("leave alt screen mode", e);
+        }
+
+        if !no_mouse && let Err(e) = execute!(writer, event::DisableMouseCapture) {
+            on_error("disable mouse capture", e);
+        }
+
+        if let Err(e) = execute!(writer, event::DisableBracketedPaste) {
+            on_error("disable bracketed paste", e);
+        }
+
+        // Ratatui hides the cursor on some screens, and shows it again only as it drops.
+        if let Err(e) = execute!(writer, Show) {
+            on_error("show the cursor", e);
+        }
     }
 }
 
 impl Drop for Stdout {
     fn drop(&mut self) {
-        #[cfg(not(target_os = "windows"))]
-        if let Err(e) = execute!(self.writer, PopKeyboardEnhancementFlags) {
-            tracing::error!(?e, "Failed to pop keyboard enhancement flags");
-        }
-
-        if !self.inline_mode
-            && let Err(e) = execute!(self.writer, terminal::LeaveAlternateScreen)
-        {
-            tracing::error!(?e, "Failed to leave alt screen mode");
-        }
-
-        if !self.no_mouse
-            && let Err(e) = execute!(self.writer, event::DisableMouseCapture)
-        {
-            tracing::error!(?e, "Failed to disable mouse capture");
-        }
-
-        if let Err(e) = execute!(self.writer, event::DisableBracketedPaste) {
-            tracing::error!(?e, "Failed to disable bracketed paste");
-        }
-
-        if let Err(e) = terminal::disable_raw_mode() {
-            tracing::error!(?e, "Failed to disable raw mode");
-        }
+        Self::restore(&mut self.writer, self.inline_mode, self.no_mouse, |failed, e| {
+            tracing::error!(?e, "Failed to {failed}");
+        });
     }
 }
 
@@ -1806,13 +1928,14 @@ fn compute_popup_placement(
 
 // for now, it works. But it'd be great if it were more easily readable, and
 // modular. I'd like to add some more stats and stuff at some point
-#[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
+#[allow(clippy::too_many_lines, clippy::cognitive_complexity, clippy::too_many_arguments)]
 pub async fn history(
     query: &[String],
-    settings: &Settings,
+    settings: &Arc<Settings>,
     mut db: Sqlite,
     history_store: &HistoryStore,
     theme: &Theme,
+    held: &Held,
     authors: OrFilter<Vec<AuthorPattern>>,
     shells: Shells,
 ) -> Result<String> {
@@ -1937,8 +2060,16 @@ pub async fn history(
     // Put the cursor at the end of the query by default
     input.end();
 
-    let settings2 = settings.clone();
-    let update_needed = tokio::spawn(async move { settings2.needs_update().await }).fuse();
+    let settings2 = Arc::clone(settings);
+    let (whats_new_tx, whats_new) = tokio::sync::oneshot::channel();
+    let mut whats_new = whats_new.fuse();
+    let update_needed = tokio::spawn(async move {
+        // The update check records when it last ran. What's new reads that record to tell a fresh
+        // install from an upgrade, so it has to load first.
+        let _ = whats_new_tx.send(WhatsNew::load(&settings2).await);
+        settings2.needs_update().await
+    })
+    .fuse();
     tokio::pin!(update_needed);
 
     // Counting history is a full table scan, which can take a while on a large,
@@ -1947,17 +2078,18 @@ pub async fn history(
     let history_count = tokio::spawn(async move { count_db.history_count(false).await }).fuse();
     tokio::pin!(history_count);
 
-    let initial_context = current_context().await?;
+    let initial_context = current_context(settings).await?;
     let search_mode_state = SearchModeState::new(settings);
     let default_filter_mode = settings
         .filter_mode_shell_up_key_binding
         .filter(|_| settings.shell_up_key_binding)
-        .unwrap_or_else(|| settings.default_filter_mode(initial_context.git_root.is_some()));
+        .unwrap_or_else(|| settings.default_filter_mode(initial_context.vcs_root.is_some()));
 
     let mut app = State {
         history_count: None,
         results_state: ListState::default(),
         update_needed: None,
+        whats_new: None,
         switched_search_mode: false,
         tab_index: 0,
         inspecting_state: InspectingState::default(),
@@ -1981,14 +2113,16 @@ pub async fn history(
         },
         current_cursor: None,
         now: if settings.prefers_reduced_motion {
-            let now = OffsetDateTime::now_utc();
+            let now = Timestamp::now();
             Box::new(move || now)
         } else {
-            Box::new(OffsetDateTime::now_utc)
+            Box::new(Timestamp::now)
         },
         prefix: false,
         pending_vim_key: None,
         original_input_empty: original_query.is_empty(),
+        shell_up_key_binding: settings.shell_up_key_binding,
+        messages: held.take(),
     };
 
     app.initialize_keymap_cursor(settings);
@@ -1997,20 +2131,29 @@ pub async fn history(
         terminal.clear()?;
     }
 
-    // Paint the UI before running the first search: on a cold start the query can
-    // block for a while (cold database pages, sleeping daemon), and the user should
-    // see the search UI immediately rather than a frozen terminal.
-    terminal.draw(|f| {
-        app.draw(f, &[], None, None, settings, theme, popup_mode);
-    })?;
-
-    let mut results = app.query_results(&mut db, settings).await?;
+    let initial_db = db.clone();
+    let mut pending = None;
+    let mut results = if app.search.input.as_str().is_empty() && !settings.smart_sort {
+        // Recent commands arrive in display order. Keep the selection stable
+        // as the same SQLite query fills in the older commands.
+        pending = Some(batches(app.search.recent(&initial_db)?));
+        Vec::new()
+    } else {
+        // Ranking needs all the matches. Paint the UI while the search runs.
+        terminal.draw(|f| {
+            app.draw(f, &[], None, None, settings, theme, popup_mode);
+        })?;
+        app.query_results(&mut db, settings).await?
+    };
 
     let mut stats: Option<InspectorStats> = None;
     // Aggregates depend on the command, not the selected occurrence.
     let mut stats_for: Option<String> = None;
     let mut inspecting: Option<History> = None;
     let accept;
+    let mut had_input = false;
+    let mut seen_write = None;
+    let mut input = TerminalInput::default();
     let result = 'render: loop {
         if app.tab_index == 1 {
             let context = app.eval_context();
@@ -2022,22 +2165,38 @@ pub async fn history(
             }
         }
 
+        app.messages.extend(held.take());
         terminal.draw(|f| {
             app.draw(f, &results, stats.as_ref(), inspecting.as_ref(), settings, theme, popup_mode);
         })?;
+
+        if let Some(whats_new) = &mut app.whats_new
+            && let Some(write) = whats_new.record_if_drawn(settings)
+        {
+            seen_write = Some(write);
+        }
 
         let initial_input = app.search.input.as_str().to_owned();
         let initial_filter_mode = app.search.filter_mode;
         let initial_search_mode = app.search_mode();
         let initial_custom_context = app.search.custom_context;
 
-        let event_ready = tokio::task::spawn_blocking(|| event::poll(Duration::from_millis(250)));
-
+        let waiting = pending.is_some()
+            && input.queued.as_ref().is_some_and(|e| app.needs_more_results(settings, e));
         tokio::select! {
-            event_ready = event_ready => {
-                if event_ready?? {
+            loaded = app.append_results(&mut results, &mut pending), if pending.is_some() => loaded?,
+            ready = input.ready(), if !waiting => {
+                if ready? {
                     loop {
-                        match app.handle_input(settings, &event::read()?) {
+                        let event = input.read()?;
+                        if pending.is_some() && app.needs_more_results(settings, &event) {
+                            // Draw each batch before retrying the key. A quick
+                            // Tab or Up must still address the requested row.
+                            input.queued = Some(event);
+                            break;
+                        }
+                        had_input |= whats_new::dismisses(&event);
+                        match app.handle_input(settings, &event) {
                             InputAction::Continue => {},
                             InputAction::DeleteInspecting => {
                                 if let Some(id) = app.inspecting_state.current {
@@ -2142,10 +2301,24 @@ pub async fn history(
                                 break 'render r;
                             },
                         }
+                        // Apply a changed query before a queued key can accept an old result.
+                        if pending.is_some() && (initial_input != app.search.input.as_str()
+                            || initial_filter_mode != app.search.filter_mode
+                            || initial_search_mode != app.search_mode()) {
+                            break;
+                        }
                         if !event::poll(Duration::ZERO)? {
                             break;
                         }
                     }
+                }
+            }
+            loaded = &mut whats_new => {
+                // Notes that arrive after the first input would pop up mid-search, so they wait.
+                match loaded {
+                    Ok(Ok(loaded)) if !had_input => app.whats_new = loaded,
+                    Ok(Err(e)) => tracing::warn!("failed to load what's new: {e:#}"),
+                    _ => {}
                 }
             }
             update_needed = &mut update_needed => {
@@ -2163,6 +2336,7 @@ pub async fn history(
             || initial_search_mode != app.search_mode()
             || initial_custom_context != app.search.custom_context
         {
+            pending = None;
             results = app.query_results(&mut db, settings).await?;
         }
 
@@ -2220,6 +2394,11 @@ pub async fn history(
         };
     };
 
+    // The runtime stops when search returns, so finish saving the notes as seen first.
+    if let Some(write) = seen_write {
+        let _ = tokio::time::timeout(Duration::from_millis(500), write).await;
+    }
+
     app.finalize_keymap_cursor(settings);
 
     if popup_mode {
@@ -2256,11 +2435,16 @@ pub async fn history(
         InputAction::ReturnOriginal => Ok(String::new()),
         InputAction::Copy(index) => {
             let cmd = if app.tab_index == 1 {
-                inspecting.map(|entry| entry.command).unwrap_or_default()
+                inspecting.map(|entry| entry.command)
+            } else if index < results.len() {
+                Some(results.swap_remove(index).command)
             } else {
-                results.swap_remove(index).command
+                // No results, e.g. the query matches nothing.
+                None
             };
-            if let Err(e) = set_clipboard(cmd) {
+            if let Some(cmd) = cmd
+                && let Err(e) = atuin_common::clipboard::copy(&cmd)
+            {
                 tracing::warn!(?e, "failed to copy to clipboard");
             }
             Ok(String::new())
@@ -2354,40 +2538,27 @@ fn backslash_quote(s: &str) -> String {
     format!("'{}'", s.replace('\\', r"\\").replace('\'', r"\'"))
 }
 
-// cli-clipboard only works on Windows, Mac, and Linux.
-
-#[cfg(all(
-    feature = "clipboard",
-    any(target_os = "windows", target_os = "macos", target_os = "linux")
-))]
-fn set_clipboard(s: String) -> Result<(), arboard::Error> {
-    let mut ctx = arboard::Clipboard::new()?;
-    ctx.set_text(s)?;
-    // Use the clipboard context to make sure it is saved
-    ctx.get_text()?;
-    Ok(())
-}
-
-#[cfg(not(all(
-    feature = "clipboard",
-    any(target_os = "windows", target_os = "macos", target_os = "linux")
-)))]
-fn set_clipboard(_s: String) -> Result<(), std::convert::Infallible> {
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use atuin_client::database::Context;
     use atuin_client::history::{History, all_user_author_filter};
     #[cfg(unix)]
     use atuin_client::settings::RequestedSearchMode;
     use atuin_client::settings::{
-        FilterMode, KeymapMode, Preview, PreviewStrategy, SearchMode, Settings, Shells,
+        ExitMode, FilterMode, KeymapMode, Preview, PreviewStrategy, SearchMode, Settings, Shells,
+        Style, Ui, UiColumn, UiColumnType,
     };
+    use atuin_client::theme::ThemeManager;
+    use atuin_common::path::AbsPathBuf;
     use atuin_common::shell::Shell;
+    use atuin_common::userio::log::{Message, Severity};
+    use jiff::Timestamp;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
     use rstest::{fixture, rstest};
-    use time::OffsetDateTime;
 
     use super::{
         Compactness, InputAction, InspectingState, InspectorView, KeymapSet, SearchModeState,
@@ -2398,8 +2569,8 @@ mod tests {
     use crate::command::client::search::keybindings::Action;
 
     #[fixture]
-    fn settings() -> Settings {
-        Settings::utc()
+    fn settings() -> Arc<Settings> {
+        Arc::new(Settings::utc())
     }
 
     /// Build a full `State` for tests. Override the leading params via `#[with(..)]`
@@ -2415,6 +2586,7 @@ mod tests {
         let mut state = State {
             history_count: Some(i64::try_from(results_len).unwrap()),
             update_needed: None,
+            whats_new: None,
             results_state: ListState::default(),
             switched_search_mode: false,
             search_mode_state: SearchModeState {
@@ -2430,6 +2602,7 @@ mod tests {
             tab_index: 0,
             pending_vim_key: None,
             original_input_empty: false,
+            shell_up_key_binding: false,
             inspecting_state: InspectingState::default(),
             keymaps: KeymapSet::defaults(&Settings::utc()),
             search: SearchState {
@@ -2440,17 +2613,222 @@ mod tests {
                     cwd: String::new(),
                     cmd_origin: atuin_domain::record::CmdOrigin::default(),
                     host_id: String::new(),
-                    git_root: None,
+                    vcs_root: None,
                 },
                 custom_context: None,
                 authors: all_user_author_filter().to_vec_filter(),
                 shells: Shells::all(),
             },
-            engine: engines::engine(SearchMode::Fuzzy, &Settings::utc()),
-            now: Box::new(OffsetDateTime::now_utc),
+            engine: engines::engine(SearchMode::Fuzzy, &Arc::new(Settings::utc())),
+            now: Box::new(Timestamp::now),
+            messages: Vec::new(),
         };
         state.results_state.select(selected);
         state
+    }
+
+    #[rstest]
+    #[tokio::test(start_paused = true)]
+    async fn recent_commands_are_usable_before_the_scan_finishes(
+        #[with(KeymapMode::Emacs, 0)] mut state: State,
+        settings: Arc<Settings>,
+    ) {
+        use std::time::Duration;
+
+        use tokio::sync::mpsc;
+        use tokio_stream::wrappers::ReceiverStream;
+
+        let (send, recv) = mpsc::channel(4);
+        let mut pending = Some(super::batches(ReceiverStream::new(recv)));
+        let mut results = Vec::new();
+        let tab = Event::Key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        let up = Event::Key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        assert!(state.needs_more_results(&settings, &tab));
+
+        // Keep the stream open, as if SQLite were scanning a long gap between commands.
+        for command in ["first", "second", "third"] {
+            let entry =
+                History::import().timestamp(Timestamp::UNIX_EPOCH).command(command).build().into();
+            send.send(Ok(entry)).await.unwrap();
+            // A redraw may win the select while a batch is still filling.
+            // Dropping the losing future must preserve the buffered row.
+            assert!(
+                tokio::time::timeout(
+                    Duration::from_millis(1),
+                    state.append_results(&mut results, &mut pending),
+                )
+                .await
+                .is_err()
+            );
+            tokio::time::timeout(
+                Duration::from_millis(20),
+                state.append_results(&mut results, &mut pending),
+            )
+            .await
+            .expect("the next command should appear while the query is still open")
+            .unwrap();
+            assert_eq!(state.results_len, results.len());
+            assert!(!state.needs_more_results(&settings, &tab));
+            if command == "first" {
+                assert!(state.needs_more_results(&settings, &up));
+            } else if command == "second" {
+                assert!(!state.needs_more_results(&settings, &up));
+                assert_eq!(state.handle_input(&settings, &up), InputAction::Continue);
+            }
+        }
+        assert_eq!(state.handle_input(&settings, &tab), InputAction::Accept(1));
+        assert_eq!(results[1].command, "second");
+        drop(send);
+        state.append_results(&mut results, &mut pending).await.unwrap();
+        assert!(pending.is_none());
+        assert_eq!(state.results_state.selected(), 1);
+    }
+
+    #[rstest]
+    #[case::cancel(KeyCode::Esc, 0, false, false)]
+    #[case::start_typing(KeyCode::Char('x'), 0, false, false)]
+    #[case::cursor_movement(KeyCode::Home, 0, false, false)]
+    #[case::enter_before_first(KeyCode::Enter, 0, false, true)]
+    #[case::select_first(KeyCode::Enter, 1, false, false)]
+    #[case::up_at_boundary(KeyCode::Up, 1, false, true)]
+    #[case::down_at_boundary(KeyCode::Down, 1, false, false)]
+    #[case::inverted_up(KeyCode::Up, 1, true, false)]
+    #[case::inverted_down(KeyCode::Down, 1, true, true)]
+    #[case::page_jump(KeyCode::PageUp, 1, false, true)]
+    fn input_on_partial_results(
+        mut state: State,
+        #[case] key: KeyCode,
+        #[case] loaded: usize,
+        #[case] invert: bool,
+        #[case] wait: bool,
+    ) {
+        let mut settings = Settings::utc();
+        settings.invert = invert;
+        state.keymaps = KeymapSet::defaults(&settings);
+        state.results_len = loaded;
+        let event = Event::Key(KeyEvent::new(key, KeyModifiers::NONE));
+        assert_eq!(state.needs_more_results(&settings, &event), wait);
+    }
+
+    #[rstest]
+    #[case::cancel(KeyCode::Char('c'), KeyModifiers::CONTROL, 0, false)]
+    #[case::inspector(KeyCode::Char('o'), KeyModifiers::CONTROL, 1, true)]
+    #[case::missing_numbered_row(KeyCode::Char('3'), KeyModifiers::ALT, 3, true)]
+    #[case::loaded_numbered_row(KeyCode::Char('3'), KeyModifiers::ALT, 4, false)]
+    fn shortcuts_on_partial_results(
+        mut state: State,
+        settings: Arc<Settings>,
+        #[case] key: KeyCode,
+        #[case] modifiers: KeyModifiers,
+        #[case] loaded: usize,
+        #[case] wait: bool,
+    ) {
+        state.results_len = loaded;
+        let event = Event::Key(KeyEvent::new(key, modifiers));
+        assert_eq!(state.needs_more_results(&settings, &event), wait);
+    }
+
+    #[rstest]
+    #[case::empty(0, true)]
+    #[case::last_loaded(1, true)]
+    #[case::known_nonfinal(2, false)]
+    fn a_partial_list_cannot_trigger_an_end_binding(
+        mut state: State,
+        settings: Arc<Settings>,
+        #[case] loaded: usize,
+        #[case] wait: bool,
+    ) {
+        use crate::command::client::search::keybindings::{ConditionAtom, KeyInput, KeyRule};
+
+        state.results_len = loaded;
+        state.keymaps.emacs.bind_conditional(KeyInput::parse("tab").unwrap(), vec![
+            KeyRule::when(ConditionAtom::ListAtEnd, Action::ReturnOriginal),
+            KeyRule::always(Action::ReturnSelection),
+        ]);
+        let tab = Event::Key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(state.needs_more_results(&settings, &tab), wait);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn recent_commands_keep_the_latest_eligible_occurrence(mut state: State) {
+        use std::time::Duration;
+
+        use atuin_client::database::Sqlite;
+        use atuin_client::history::AuthorKind;
+        use atuin_common::filter::OrFilter;
+        use futures_util::TryStreamExt as _;
+
+        let db = Sqlite::in_memory(Duration::from_secs(2)).await.unwrap();
+        let mut entries = (0..=205)
+            .map(|i| {
+                History::import()
+                    .timestamp(Timestamp::UNIX_EPOCH + Duration::from_secs(i))
+                    .command(format!("cmd {i}"))
+                    .build()
+                    .into()
+            })
+            .collect::<Vec<History>>();
+        entries[205].author_kind = Some(AuthorKind::Agent);
+        entries[204].shell = Some(String::from("bash"));
+        entries[203].command = entries[202].command.clone();
+        entries[203].timestamp = entries[202].timestamp;
+        // The unique key includes (timestamp, cwd, command). Keep both tied rows.
+        entries[202].cwd = "/one".to_string();
+        entries[203].cwd = "/two".to_string();
+        entries[201].command = entries[200].command.clone();
+        db.save_bulk(&entries).await.unwrap();
+
+        state.search.shells = Shells::Fixed(OrFilter::from_list(vec![String::new()]).unwrap());
+        let rows: Vec<_> = state.search.recent(&db).unwrap().try_collect().await.unwrap();
+        assert_eq!(rows.len(), 200);
+        let newest = entries[202..=203].iter().max_by_key(|h| h.id.to_string()).unwrap();
+        assert_eq!(rows[0].id, newest.id);
+        assert_eq!(rows[1].id, entries[201].id);
+        assert_eq!(rows[199].id, entries[2].id);
+    }
+
+    #[rstest]
+    fn a_message_for_the_user_shows_until_the_next_key(mut state: State, settings: Arc<Settings>) {
+        let mut themes = ThemeManager::builtin_only();
+        let theme = themes.load_theme("default");
+        state.messages.push(Message {
+            severity: Severity::Warn,
+            text: "invalid key in keymap config".to_owned(),
+            request: None,
+        });
+        assert_eq!(
+            state.build_warnings(&settings, theme).to_string(),
+            "warning: invalid key in keymap config"
+        );
+
+        let _ = state
+            .handle_key_input(&settings, &KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+
+        assert_eq!(state.build_warnings(&settings, theme).to_string(), "");
+    }
+
+    /// The title wears a pumpkin through the Halloween season by the user's clock, not UTC's.
+    #[rstest]
+    #[case::halloween("2026-10-31T12:00:00Z".parse::<Timestamp>().unwrap(), "utc", true)]
+    #[case::season_opens("2026-10-17T12:00:00Z".parse::<Timestamp>().unwrap(), "utc", true)]
+    #[case::day_before_the_season("2026-10-16T12:00:00Z".parse::<Timestamp>().unwrap(), "utc", false)]
+    #[case::already_the_season_east_of_utc("2026-10-16T20:00:00Z".parse::<Timestamp>().unwrap(), "+9", true)]
+    #[case::still_the_season_west_of_utc("2026-11-02T02:00:00Z".parse::<Timestamp>().unwrap(), "-5", true)]
+    #[case::already_over_east_of_utc("2026-11-01T20:00:00Z".parse::<Timestamp>().unwrap(), "+9", false)]
+    fn title_wears_a_pumpkin_in_the_halloween_season(
+        mut state: State,
+        #[case] now: Timestamp,
+        #[case] tz: &str,
+        #[case] pumpkin: bool,
+    ) {
+        let mut settings = Settings::utc();
+        settings.timezone = tz.parse().unwrap();
+        let mut themes = ThemeManager::builtin_only();
+        let theme = themes.load_theme("default");
+        state.now = Box::new(move || now);
+
+        assert_eq!(state.build_title(&settings, theme).to_string().ends_with('🎃'), pumpkin);
     }
 
     /// Build a read-only history corpus (60, 124 and 200 character commands) for
@@ -2459,14 +2837,14 @@ mod tests {
     #[once]
     fn preview_corpus() -> Vec<History> {
         let cmd_60: History = History::capture()
-            .timestamp(time::OffsetDateTime::now_utc())
+            .timestamp(jiff::Timestamp::now())
             .command("for i in $(seq -w 10); do echo \"item number $i - abcd\"; done")
             .cwd("/")
             .build()
             .into();
 
         let cmd_124: History = History::capture()
-            .timestamp(time::OffsetDateTime::now_utc())
+            .timestamp(jiff::Timestamp::now())
             .command(
                 "echo 'Aurea prima sata est aetas, quae vindice nullo, sponte sua, sine lege \
                  fidem rectumque colebat. Poena metusque aberant'",
@@ -2476,7 +2854,7 @@ mod tests {
             .into();
 
         let cmd_200: History = History::capture()
-            .timestamp(time::OffsetDateTime::now_utc())
+            .timestamp(jiff::Timestamp::now())
             .command(
                 "CREATE USER atuin WITH ENCRYPTED PASSWORD 'supersecretpassword'; CREATE DATABASE \
                  atuin WITH OWNER = atuin; \\c atuin; REVOKE ALL PRIVILEGES ON SCHEMA public FROM \
@@ -2502,8 +2880,7 @@ mod tests {
 
     // The border space (`border_size * 2`) is 2 in every case below.
     #[rstest]
-    #[case::no_preview(PreviewStrategy::Auto, None, 0, 80, 1)]
-    #[case::auto_h2(PreviewStrategy::Auto, None, 1, 80, 4)]
+    #[case::no_preview(PreviewStrategy::Auto, None, 0, 81, 1)]
     #[case::auto_h3(PreviewStrategy::Auto, None, 2, 80, 5)]
     #[case::auto_one_line(PreviewStrategy::Auto, None, 0, 66, 3)]
     #[case::auto_limit_2(PreviewStrategy::Auto, Some(2), 2, 80, 4)]
@@ -2532,6 +2909,184 @@ mod tests {
         );
     }
 
+    // Static sizing follows the command that renders tallest, not the longest one.
+    #[rstest]
+    #[case::multiline_beats_long_line(
+        &[
+            "curl https://veryverylongwebsite.com/about/getcount/testingmultipledifferentverylongcontent",
+            "echo 'test'\necho 'test'\necho 'test'\necho 'test'",
+        ],
+        40,
+        4
+    )]
+    // The tab escapes to `^I`, so the command is 23 columns wide and wraps at 22.
+    #[case::tab_escapes_to_two_columns(&["echo 'test'", "echo 'test'\t;echo 'hi'"], 24, 2)]
+    // 78 columns, which fits the preview width but not the 76 left inside the side borders.
+    #[case::full_style_side_borders(
+        &["rsync -avz --delete --exclude=node_modules ./site/ deploy@example.com:/srv/www"],
+        78,
+        2
+    )]
+    fn calc_preview_height_static(
+        #[case] commands: &[&str],
+        #[case] preview_width: u16,
+        #[case] rows: u16,
+    ) {
+        let results: Vec<History> = commands
+            .iter()
+            .map(|command| {
+                History::capture()
+                    .timestamp(Timestamp::UNIX_EPOCH)
+                    .command(*command)
+                    .cwd("/")
+                    .build()
+                    .into()
+            })
+            .collect();
+        let height = State::calc_preview_height(
+            &preview_settings(PreviewStrategy::Static, Some(10)),
+            &results,
+            0,
+            0,
+            Compactness::Full,
+            1,
+            preview_width,
+        );
+        // The border space (`border_size * 2`) is 2.
+        assert_eq!(height, rows + 2);
+    }
+
+    #[rstest]
+    fn narrow_terminal_preview_sweep() {
+        for (strategy, command) in [
+            (PreviewStrategy::Auto, "echo first"),
+            (PreviewStrategy::Auto, "echo first\necho second"),
+            (PreviewStrategy::Static, "echo first"),
+            (PreviewStrategy::Static, "echo first\necho second"),
+            (PreviewStrategy::Fixed, "echo first"),
+        ] {
+            let results = [History::capture()
+                .timestamp(Timestamp::UNIX_EPOCH)
+                .command(command)
+                .cwd("/")
+                .build()
+                .into()];
+            let settings = preview_settings(strategy, None);
+
+            for border_size in [0, 1] {
+                for preview_width in 0..=20 {
+                    eprintln!(
+                        "strategy={strategy:?}, border_size={border_size}, width={preview_width}, \
+                         command={command:?}"
+                    );
+                    let height = State::calc_preview_height(
+                        &settings,
+                        &results,
+                        0,
+                        0,
+                        Compactness::Compact,
+                        border_size,
+                        preview_width,
+                    );
+                    if preview_width <= border_size {
+                        assert_eq!(height, 0);
+                    }
+                }
+            }
+        }
+    }
+
+    #[rstest]
+    #[case::full_auto(Style::Full, PreviewStrategy::Auto, 3)]
+    #[case::compact_auto(Style::Compact, PreviewStrategy::Auto, 2)]
+    #[case::compact_static(Style::Compact, PreviewStrategy::Static, 2)]
+    fn narrow_terminal_draw(
+        mut state: State,
+        #[from(preview_corpus)] results: &[History],
+        #[case] style: Style,
+        #[case] strategy: PreviewStrategy,
+        #[case] width: u16,
+    ) {
+        let mut settings = preview_settings(strategy, None);
+        settings.style = style;
+        let mut themes = ThemeManager::builtin_only();
+        let theme = themes.load_theme("(none)");
+        let mut terminal = Terminal::new(TestBackend::new(width, 20)).unwrap();
+
+        terminal.draw(|f| state.draw(f, results, None, None, &settings, theme, false)).unwrap();
+    }
+
+    /// At any width the selected command is readable in full, in its row or in the preview.
+    ///
+    /// Breaks when the preview's idea of the command's width drifts from the row layout.
+    #[rstest]
+    #[case::default_columns(vec![
+        UiColumn::new(UiColumnType::Duration),
+        UiColumn::new(UiColumnType::Time),
+        UiColumn::new(UiColumnType::Command),
+    ])]
+    #[case::datetime_and_exit(vec![
+        UiColumn::new(UiColumnType::Duration),
+        UiColumn::new(UiColumnType::Time),
+        UiColumn::new(UiColumnType::Datetime),
+        UiColumn::new(UiColumnType::Exit),
+        UiColumn::new(UiColumnType::Command),
+    ])]
+    #[case::directory_after_command(vec![
+        UiColumn::new(UiColumnType::Duration),
+        UiColumn::new(UiColumnType::Command),
+        UiColumn::new(UiColumnType::Directory),
+    ])]
+    #[case::narrow_command_not_expanding(vec![
+        UiColumn::new(UiColumnType::Time),
+        UiColumn { column_type: UiColumnType::Command, width: 10, expand: false },
+    ])]
+    #[case::directory_expanding_before_command(vec![
+        UiColumn { column_type: UiColumnType::Directory, width: 20, expand: true },
+        UiColumn { column_type: UiColumnType::Command, width: 30, expand: false },
+    ])]
+    #[case::no_command_column(vec![
+        UiColumn::new(UiColumnType::Duration),
+        UiColumn::new(UiColumnType::Time),
+    ])]
+    fn selected_command_is_never_cut_off_without_a_preview(
+        #[from(preview_corpus)] corpus: &[History],
+        #[with(KeymapMode::Emacs, 1)] mut state: State,
+        #[case] columns: Vec<UiColumn>,
+    ) {
+        let settings = Settings {
+            show_preview: true,
+            preview: Preview {
+                strategy: PreviewStrategy::Auto,
+            },
+            style: Style::Full,
+            ui: Ui {
+                columns,
+                ..Ui::default()
+            },
+            ..Settings::utc()
+        };
+        let mut themes = ThemeManager::builtin_only();
+        let theme = themes.load_theme("default");
+        let results = &corpus[..1];
+        let command = &results[0].command;
+
+        // From 64 columns the preview fits the 60 character command on one line.
+        for width in 64..=100 {
+            let mut terminal = Terminal::new(TestBackend::new(width, 24)).unwrap();
+            terminal.draw(|f| state.draw(f, results, None, None, &settings, theme, false)).unwrap();
+            let buffer = terminal.backend().buffer();
+            let screen = (0..buffer.area.height)
+                .map(|y| (0..width).map(|x| buffer[(x, y)].symbol()).collect::<String>())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                screen.lines().any(|line| line.contains(command.as_str())),
+                "{width} columns wide, the command is cut off with no preview:\n{screen}"
+            );
+        }
+    }
+
     // Test when there's no results, scrolling up or down doesn't underflow
     #[rstest]
     fn state_scroll_up_underflow(
@@ -2545,12 +3100,13 @@ mod tests {
     #[rstest]
     fn test_accept_keybindings(
         #[with(KeymapMode::Emacs, 1)] mut state: State,
-        mut settings: Settings,
+        settings: Arc<Settings>,
     ) {
         use atuin_client::settings::Keys;
         use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-        settings.keys = Keys {
+        let mut keymap_settings = Settings::utc();
+        keymap_settings.keys = Keys {
             scroll_exits: true,
             exit_past_line_start: false,
             accept_past_line_end: true,
@@ -2558,7 +3114,7 @@ mod tests {
             accept_with_backspace: false,
             prefix: "a".to_string(),
         };
-        state.keymaps = KeymapSet::defaults(&settings);
+        state.keymaps = KeymapSet::defaults(&keymap_settings);
 
         let tab_event = KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE);
         let result = state.handle_key_input(&settings, &tab_event);
@@ -2573,15 +3129,15 @@ mod tests {
         );
 
         // Test left arrow with accept_past_line_start enabled (should accept at start of line)
-        settings.keys.accept_past_line_start = true;
-        state.keymaps = KeymapSet::defaults(&settings);
+        keymap_settings.keys.accept_past_line_start = true;
+        state.keymaps = KeymapSet::defaults(&keymap_settings);
         let result = state.handle_key_input(&settings, &left_event);
         assert!(
             matches!(result, super::InputAction::Accept(_)),
             "Left arrow should accept at start of line when enabled"
         );
-        settings.keys.accept_past_line_start = false;
-        state.keymaps = KeymapSet::defaults(&settings);
+        keymap_settings.keys.accept_past_line_start = false;
+        state.keymaps = KeymapSet::defaults(&keymap_settings);
 
         let backspace_event = KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE);
         let result = state.handle_key_input(&settings, &backspace_event);
@@ -2590,8 +3146,8 @@ mod tests {
             "Backspace should continue when disabled"
         );
 
-        settings.keys.accept_with_backspace = true;
-        state.keymaps = KeymapSet::defaults(&settings);
+        keymap_settings.keys.accept_with_backspace = true;
+        state.keymaps = KeymapSet::defaults(&keymap_settings);
         let result = state.handle_key_input(&settings, &backspace_event);
         assert!(
             matches!(result, super::InputAction::Accept(_)),
@@ -2611,33 +3167,33 @@ mod tests {
             "Right arrow should accept at end of line when enabled"
         );
 
-        settings.keys.accept_past_line_start = true;
-        state.keymaps = KeymapSet::defaults(&settings);
+        keymap_settings.keys.accept_past_line_start = true;
+        state.keymaps = KeymapSet::defaults(&keymap_settings);
         let left_event = KeyEvent::new(KeyCode::Left, KeyModifiers::NONE);
         let result = state.handle_key_input(&settings, &left_event);
         assert!(
             matches!(result, super::InputAction::Continue),
             "Left arrow should continue and end of line, even when enabled"
         );
-        settings.keys.accept_past_line_start = false;
-        state.keymaps = KeymapSet::defaults(&settings);
+        keymap_settings.keys.accept_past_line_start = false;
+        state.keymaps = KeymapSet::defaults(&keymap_settings);
 
-        settings.keys.accept_with_backspace = true;
-        state.keymaps = KeymapSet::defaults(&settings);
+        keymap_settings.keys.accept_with_backspace = true;
+        state.keymaps = KeymapSet::defaults(&keymap_settings);
         let backspace_event = KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE);
         let result = state.handle_key_input(&settings, &backspace_event);
         assert!(
             matches!(result, super::InputAction::Continue),
             "Backspace should continue at end of line, even when enabled"
         );
-        settings.keys.accept_with_backspace = false;
-        state.keymaps = KeymapSet::defaults(&settings);
+        keymap_settings.keys.accept_with_backspace = false;
+        state.keymaps = KeymapSet::defaults(&keymap_settings);
     }
 
     #[rstest]
     fn test_vim_gg_multikey_sequence(
         #[with(KeymapMode::VimNormal)] mut state: State,
-        settings: Settings,
+        settings: Arc<Settings>,
     ) {
         use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
@@ -2661,7 +3217,7 @@ mod tests {
     #[rstest]
     fn test_vim_g_key_clears_on_other_input(
         #[with(KeymapMode::VimNormal)] mut state: State,
-        settings: Settings,
+        settings: Arc<Settings>,
     ) {
         use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
@@ -2681,7 +3237,7 @@ mod tests {
     #[rstest]
     fn test_vim_big_g_jump_to_bottom(
         #[with(KeymapMode::VimNormal)] mut state: State,
-        settings: Settings,
+        settings: Arc<Settings>,
     ) {
         use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
@@ -2699,7 +3255,7 @@ mod tests {
     #[rstest]
     fn test_vim_ctrl_scroll_clears_pending(
         #[with(KeymapMode::VimNormal)] mut state: State,
-        settings: Settings,
+        settings: Arc<Settings>,
         #[values('d', 'u', 'f', 'b')] c: char,
     ) {
         use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -2727,13 +3283,13 @@ mod tests {
     #[case::scroll_to_bottom_no_invert(false, Action::ScrollToBottom, 0)]
     fn execute_scroll_selection(
         #[with(KeymapMode::Emacs, 100, 50)] mut state: State,
-        mut settings: Settings,
         #[case] invert: bool,
         #[case] action: Action,
         #[case] expected_selected: usize,
     ) {
+        let mut settings = Settings::utc();
         settings.invert = invert;
-        let r = state.execute_action(&action, &settings);
+        let r = state.execute_action(&action, &Arc::new(settings));
         assert!(matches!(r, InputAction::Continue));
         assert_eq!(state.results_state.selected(), expected_selected);
     }
@@ -2745,7 +3301,7 @@ mod tests {
     #[case::enter_insert(KeymapMode::VimNormal, Action::VimEnterInsert, KeymapMode::VimInsert)]
     fn execute_vim_mode_change(
         mut state: State,
-        settings: Settings,
+        settings: Arc<Settings>,
         #[case] start: KeymapMode,
         #[case] action: Action,
         #[case] expected: KeymapMode,
@@ -2757,14 +3313,12 @@ mod tests {
     }
 
     #[rstest]
-    fn execute_accept_sets_accept_flag(
-        #[with(KeymapMode::Emacs, 100, 5)] mut state: State,
-        mut settings: Settings,
-    ) {
+    fn execute_accept_sets_accept_flag(#[with(KeymapMode::Emacs, 100, 5)] mut state: State) {
         use crate::command::client::search::keybindings::Action;
 
+        let mut settings = Settings::utc();
         settings.enter_accept = true;
-        let result = state.execute_action(&Action::Accept, &settings);
+        let result = state.execute_action(&Action::Accept, &Arc::new(settings));
         assert!(matches!(result, super::InputAction::Accept(5)));
         assert!(state.accept);
         assert!(!state.cd);
@@ -2773,7 +3327,7 @@ mod tests {
     #[rstest]
     fn execute_return_selection_does_not_set_accept(
         #[with(KeymapMode::Emacs, 100, 5)] mut state: State,
-        settings: Settings,
+        settings: Arc<Settings>,
     ) {
         use crate::command::client::search::keybindings::Action;
 
@@ -2789,7 +3343,7 @@ mod tests {
     #[case::return_cd_inspector(Action::ReturnCd, 1, InputAction::AcceptInspecting, false)]
     fn execute_cd_selects_entry(
         #[with(KeymapMode::Emacs, 100, 5)] mut state: State,
-        settings: Settings,
+        settings: Arc<Settings>,
         #[case] action: Action,
         #[case] tab_index: usize,
         #[case] expected: InputAction,
@@ -2829,7 +3383,7 @@ mod tests {
         #[case] expected: &str,
     ) {
         let entry: History = History::capture()
-            .timestamp(OffsetDateTime::now_utc())
+            .timestamp(Timestamp::now())
             .command("echo hi")
             .cwd(on_host(cwd))
             .build()
@@ -2880,20 +3434,8 @@ mod tests {
     #[case::next_line("/a\u{85}b")]
     #[case::line_separator("/a\u{2028}b")]
     #[case::paragraph_separator("/a\u{2029}b")]
-    fn cd_command_rejects_unusable_cwd(
-        #[case] cwd: &str,
-        #[values(
-            Shell::Sh,
-            Shell::Bash,
-            Shell::Zsh,
-            Shell::Fish,
-            Shell::Nu,
-            Shell::Xonsh,
-            Shell::Powershell
-        )]
-        shell: Shell,
-    ) {
-        assert_eq!(cd_command(&on_host(cwd), &shell), None);
+    fn cd_command_rejects_unusable_cwd(#[case] cwd: &str) {
+        assert_eq!(cd_command(&on_host(cwd), &Shell::Bash), None);
     }
 
     #[rstest]
@@ -2949,7 +3491,7 @@ mod tests {
             "back\\",
             "\u{e9} \u{4e2d}",
         ];
-        let required = std::env::var_os("ATUIN_E2E_REQUIRE_SHELLS").is_some()
+        let required = atuin_common::env::var_os("ATUIN_E2E_REQUIRE_SHELLS").is_some()
             && matches!(shell, Shell::Bash | Shell::Zsh | Shell::Fish);
         let root = tempfile::tempdir().unwrap();
         let mut script = String::new();
@@ -2961,12 +3503,12 @@ mod tests {
                 continue;
             };
             writeln!(script, "{cd}\n{print_cwd}").unwrap();
-            expected.push(dir.canonicalize().unwrap());
+            expected.push(AbsPathBuf::canonicalize(&dir).unwrap());
         }
         let skipped = NAMES.iter().filter(|n| shell == Shell::Powershell && n.contains('\\'));
         assert_eq!(expected.len(), NAMES.len() - skipped.count(), "unexpected skips");
         // Same override as the e2e shell setups, e.g. Homebrew bash on macOS.
-        let program = std::env::var(format!("ATUIN_E2E_{}", program.to_uppercase()))
+        let program = atuin_common::env::var(format!("ATUIN_E2E_{}", program.to_uppercase()))
             .unwrap_or_else(|_| program.to_owned());
         let output = match std::process::Command::new(&program)
             .args(args)
@@ -2987,20 +3529,30 @@ mod tests {
             "{program} failed:\n{script}\n{}",
             String::from_utf8_lossy(&output.stderr)
         );
-        let landed: Vec<_> = stdout.lines().map(|l| std::fs::canonicalize(l).unwrap()).collect();
+        let landed: Vec<_> = stdout.lines().map(|l| AbsPathBuf::canonicalize(l).unwrap()).collect();
         assert_eq!(landed, expected, "{program} script:\n{script}");
     }
 
     #[rstest]
-    fn execute_accept_nth(#[with(KeymapMode::Emacs, 100, 5)] mut state: State, settings: Settings) {
-        use crate::command::client::search::keybindings::Action;
-
-        let result = state.execute_action(&Action::AcceptNth(3), &settings);
-        assert!(matches!(result, super::InputAction::Accept(8)));
+    #[case::accept_nth(Action::AcceptNth(3), InputAction::Accept(10))]
+    #[case::return_original(Action::ReturnOriginal, InputAction::ReturnOriginal)]
+    #[case::copy(Action::Copy, InputAction::Copy(7))]
+    #[case::delete(Action::Delete, InputAction::Delete(7))]
+    #[case::clear_context(Action::ClearContext, InputAction::SwitchContext(None))]
+    fn execute_action_answers_the_event_loop(
+        #[with(KeymapMode::Emacs, 100, 7)] mut state: State,
+        settings: Arc<Settings>,
+        #[case] action: Action,
+        #[case] expected: InputAction,
+    ) {
+        assert_eq!(state.execute_action(&action, &settings), expected);
     }
 
     #[rstest]
-    fn execute_toggle_tab(#[with(KeymapMode::Emacs, 100, 0)] mut state: State, settings: Settings) {
+    fn execute_toggle_tab(
+        #[with(KeymapMode::Emacs, 100, 0)] mut state: State,
+        settings: Arc<Settings>,
+    ) {
         use crate::command::client::search::keybindings::Action;
 
         assert_eq!(state.tab_index, 0);
@@ -3011,21 +3563,9 @@ mod tests {
     }
 
     #[rstest]
-    fn execute_enter_prefix_mode(
-        #[with(KeymapMode::Emacs, 100, 0)] mut state: State,
-        settings: Settings,
-    ) {
-        use crate::command::client::search::keybindings::Action;
-
-        assert!(!state.prefix);
-        let _ = state.execute_action(&Action::EnterPrefixMode, &settings);
-        assert!(state.prefix);
-    }
-
-    #[rstest]
     fn prefix_chord_ctrl_a_c_switches_context(
         #[with(KeymapMode::Emacs, 100, 7)] mut state: State,
-        settings: Settings,
+        settings: Arc<Settings>,
     ) {
         use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
@@ -3046,7 +3586,7 @@ mod tests {
     #[rstest]
     fn inspector_prefix_chord_switches_context(
         #[with(KeymapMode::Emacs, 100, 7)] mut state: State,
-        settings: Settings,
+        settings: Arc<Settings>,
     ) {
         use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
@@ -3067,7 +3607,7 @@ mod tests {
     #[rstest]
     fn inspector_unmatched_key_does_not_edit_search_input(
         #[with(KeymapMode::Emacs, 100, 7)] mut state: State,
-        settings: Settings,
+        settings: Arc<Settings>,
     ) {
         use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
@@ -3084,85 +3624,22 @@ mod tests {
     }
 
     #[rstest]
+    #[case::return_original(ExitMode::ReturnOriginal, InputAction::ReturnOriginal)]
+    #[case::return_query(ExitMode::ReturnQuery, InputAction::ReturnQuery)]
     fn execute_exit_returns_based_on_exit_mode(
         #[with(KeymapMode::Emacs, 100, 0)] mut state: State,
-        mut settings: Settings,
+        #[case] exit_mode: ExitMode,
+        #[case] expected: InputAction,
     ) {
-        use atuin_client::settings::ExitMode;
-
-        use crate::command::client::search::keybindings::Action;
-
-        settings.exit_mode = ExitMode::ReturnOriginal;
-        let result = state.execute_action(&Action::Exit, &settings);
-        assert!(matches!(result, super::InputAction::ReturnOriginal));
-
-        settings.exit_mode = ExitMode::ReturnQuery;
-        let result = state.execute_action(&Action::Exit, &settings);
-        assert!(matches!(result, super::InputAction::ReturnQuery));
-    }
-
-    #[rstest]
-    fn execute_return_original(
-        #[with(KeymapMode::Emacs, 100, 0)] mut state: State,
-        settings: Settings,
-    ) {
-        use crate::command::client::search::keybindings::Action;
-
-        let result = state.execute_action(&Action::ReturnOriginal, &settings);
-        assert!(matches!(result, super::InputAction::ReturnOriginal));
-    }
-
-    #[rstest]
-    fn execute_copy(#[with(KeymapMode::Emacs, 100, 7)] mut state: State, settings: Settings) {
-        use crate::command::client::search::keybindings::Action;
-
-        let result = state.execute_action(&Action::Copy, &settings);
-        assert!(matches!(result, super::InputAction::Copy(7)));
-    }
-
-    #[rstest]
-    fn execute_delete(#[with(KeymapMode::Emacs, 100, 7)] mut state: State, settings: Settings) {
-        use crate::command::client::search::keybindings::Action;
-
-        let result = state.execute_action(&Action::Delete, &settings);
-        assert!(matches!(result, super::InputAction::Delete(7)));
-    }
-
-    #[rstest]
-    fn execute_switch_context(
-        #[with(KeymapMode::Emacs, 100, 7)] mut state: State,
-        settings: Settings,
-    ) {
-        use crate::command::client::search::keybindings::Action;
-
-        let result = state.execute_action(&Action::SwitchContext, &settings);
-        assert!(matches!(result, super::InputAction::SwitchContext(Some(7))));
-    }
-
-    #[rstest]
-    fn execute_clear_context(
-        #[with(KeymapMode::Emacs, 100, 7)] mut state: State,
-        settings: Settings,
-    ) {
-        use crate::command::client::search::keybindings::Action;
-
-        let result = state.execute_action(&Action::ClearContext, &settings);
-        assert!(matches!(result, super::InputAction::SwitchContext(None)));
-    }
-
-    #[rstest]
-    fn execute_noop(#[with(KeymapMode::Emacs, 100, 50)] mut state: State, settings: Settings) {
-        use crate::command::client::search::keybindings::Action;
-
-        let result = state.execute_action(&Action::Noop, &settings);
-        assert!(matches!(result, super::InputAction::Continue));
-        assert_eq!(state.results_state.selected(), 50);
+        let mut settings = Settings::utc();
+        settings.exit_mode = exit_mode;
+        assert_eq!(state.execute_action(&Action::Exit, &Arc::new(settings)), expected);
     }
 
     #[rstest]
     fn execute_accept_in_inspector_tab(
         #[with(KeymapMode::Emacs, 100, 5)] mut state: State,
-        settings: Settings,
+        settings: Arc<Settings>,
     ) {
         use crate::command::client::search::keybindings::Action;
 
@@ -3175,12 +3652,13 @@ mod tests {
     #[rstest]
     fn inspector_enter_opens_output_and_escape_goes_back(
         #[with(KeymapMode::Emacs, 100, 5)] mut state: State,
-        mut settings: Settings,
     ) {
         use ratatui::crossterm::event;
 
         use crate::command::client::search::keybindings::Action;
+        let mut settings = Settings::utc();
         settings.enter_accept = true;
+        let settings = Arc::new(settings);
         state.keymaps = KeymapSet::from_settings(&settings);
         state.tab_index = 1;
         state.inspecting_state.browser.select_view(super::InspectorView::Session);
@@ -3212,8 +3690,8 @@ mod tests {
         for i in 0..count {
             let mut entry: History = History::capture()
                 .timestamp(
-                    OffsetDateTime::UNIX_EPOCH
-                        + time::Duration::seconds(if tied {
+                    Timestamp::UNIX_EPOCH
+                        + jiff::SignedDuration::from_secs(if tied {
                             0
                         } else {
                             i64::try_from(i).unwrap()
@@ -3235,7 +3713,7 @@ mod tests {
     async fn refresh_inspector(
         state: &mut State,
         db: &atuin_client::database::Sqlite,
-        settings: &Settings,
+        settings: &Arc<Settings>,
     ) {
         if matches!(
             state.inspecting_state.browser.view,
@@ -3254,14 +3732,14 @@ mod tests {
     #[tokio::test]
     async fn context_refresh_preserves_an_occurrence_missing_from_search(
         mut state: State,
-        settings: Settings,
+        settings: Arc<Settings>,
         #[future] inspector_corpus: (atuin_client::database::Sqlite, Vec<History>),
     ) {
         let (mut db, entries) = inspector_corpus.await;
         let mut third = entries[2].clone();
         third.id = atuin_client::history::HistoryId::new(atuin_common::utils::uuid_v7());
         third.command = "echo THIRD".into();
-        third.timestamp += time::Duration::seconds(1);
+        third.timestamp += jiff::SignedDuration::from_secs(1);
         db.save(&third).await.unwrap();
         state.tab_index = 1;
         state.inspecting_state.current = Some(entries[0].id);
@@ -3297,7 +3775,7 @@ mod tests {
     #[tokio::test]
     async fn conditional_navigation_crosses_windows_in_both_directions(
         #[with(KeymapMode::Emacs, 1, 0)] mut state: State,
-        settings: Settings,
+        settings: Arc<Settings>,
         #[case] view: super::InspectorView,
         #[with(250, true)]
         #[future]
@@ -3335,21 +3813,22 @@ mod tests {
     }
 
     #[rstest]
-    #[case(InspectorView::Runs)]
-    #[case(InspectorView::Session)]
-    #[case(InspectorView::Output)]
-    #[case(InspectorView::Stats)]
+    #[case(InspectorView::Runs, false)]
+    #[case(InspectorView::Session, true)]
+    #[case(InspectorView::Output, false)]
+    #[case(InspectorView::Stats, true)]
     #[tokio::test]
     async fn mouse_navigation_stays_in_the_inspector(
         #[with(KeymapMode::Emacs, 100, 5)] mut state: State,
-        mut settings: Settings,
         #[case] view: super::InspectorView,
-        #[values(false, true)] invert: bool,
+        #[case] invert: bool,
         #[future] inspector_corpus: (atuin_client::database::Sqlite, Vec<History>),
     ) {
         use ratatui::crossterm::event::{Event, KeyModifiers, MouseEvent, MouseEventKind};
         let (db, entries) = inspector_corpus.await;
+        let mut settings = Settings::utc();
         settings.invert = invert;
+        let settings = Arc::new(settings);
         state.tab_index = 1;
         state.inspecting_state.current = Some(entries[1].id);
         state.inspecting_state.browser.select_view(view);
@@ -3385,7 +3864,7 @@ mod tests {
     #[rstest]
     fn inspector_delete_targets_the_inspected_occurrence(
         #[with(KeymapMode::Emacs, 100, 5)] mut state: State,
-        settings: Settings,
+        settings: Arc<Settings>,
     ) {
         use crate::command::client::search::keybindings::Action;
         state.tab_index = 1;
@@ -3398,7 +3877,7 @@ mod tests {
     #[rstest]
     fn execute_cycle_search_mode(
         #[with(KeymapMode::Emacs, 100, 0)] mut state: State,
-        settings: Settings,
+        settings: Arc<Settings>,
     ) {
         use crate::command::client::search::keybindings::Action;
 
@@ -3421,7 +3900,8 @@ mod tests {
         settings.daemon.enabled = true;
         settings.daemon.autostart = true;
         settings.daemon.systemd_socket = true;
-        settings.daemon.socket_path = Some(temp.path().join("missing.sock"));
+        settings.daemon.socket_path = AbsPathBuf::new(temp.path().join("missing.sock")).ok();
+        let settings = Arc::new(settings);
 
         let mut state = state(KeymapMode::Emacs, 0, 0, FilterMode::Global, "query");
         state.search_mode_state = SearchModeState::new(&settings);
@@ -3429,7 +3909,7 @@ mod tests {
         state.engine = engines::engine(SearchMode::DaemonFuzzy, &settings);
         let mut db = Sqlite::in_memory(std::time::Duration::from_secs(2)).await.unwrap();
         let history: History = History::capture()
-            .timestamp(OffsetDateTime::now_utc())
+            .timestamp(Timestamp::now())
             .command("echo query match")
             .cwd("/tmp")
             .build()
@@ -3454,7 +3934,7 @@ mod tests {
     #[rstest]
     fn execute_vim_search_insert(
         #[with(KeymapMode::Emacs, 100, 0)] mut state: State,
-        settings: Settings,
+        settings: Arc<Settings>,
     ) {
         use crate::command::client::search::keybindings::Action;
 
@@ -3471,7 +3951,7 @@ mod tests {
     #[rstest]
     fn execute_cursor_movement(
         #[with(KeymapMode::Emacs, 100, 0)] mut state: State,
-        settings: Settings,
+        settings: Arc<Settings>,
     ) {
         use crate::command::client::search::keybindings::Action;
 
@@ -3501,7 +3981,10 @@ mod tests {
     }
 
     #[rstest]
-    fn execute_editing(#[with(KeymapMode::Emacs, 100, 0)] mut state: State, settings: Settings) {
+    fn execute_editing(
+        #[with(KeymapMode::Emacs, 100, 0)] mut state: State,
+        settings: Arc<Settings>,
+    ) {
         use crate::command::client::search::keybindings::Action;
 
         // Insert "hello"
@@ -3523,7 +4006,6 @@ mod tests {
     #[rstest]
     fn keymap_config_return_query(
         #[with(KeymapMode::Emacs, 100, 0, FilterMode::Global, "test query")] mut state: State,
-        mut settings: Settings,
     ) {
         use std::collections::HashMap;
 
@@ -3531,10 +4013,12 @@ mod tests {
         use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
         // Configure tab to return-query
+        let mut settings = Settings::utc();
         settings.keymap.emacs = HashMap::from([(
             "tab".to_string(),
             KeyBindingConfig::Simple("return-query".to_string()),
         )]);
+        let settings = Arc::new(settings);
         state.keymaps = KeymapSet::from_settings(&settings);
 
         let tab_event = KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE);

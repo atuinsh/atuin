@@ -14,10 +14,12 @@ use std::time::Duration;
 
 use atuin_common::futures::Backoff;
 use atuin_common::url::UrlAppendExt;
+use atuin_common::userio;
 use atuin_domain::api::{
-    ATUIN_CARGO_VERSION, ATUIN_HEADER_VERSION, CliCodeResponse, CliVerifyResponse, ErrorResponse,
-    LinkAccountRequest,
+    ATUIN_CARGO_VERSION, ATUIN_HEADER_VERSION, CliCodeRequest, CliCodeResponse, CliVerifyResponse,
+    ErrorResponse, LinkAccountRequest, MeResponse,
 };
+use atuin_domain::record::CmdHost;
 use eyre::{Context, Result};
 use indicatif::{ProgressBar, ProgressStyle};
 use reqwest::header::USER_AGENT;
@@ -25,6 +27,8 @@ use reqwest::{StatusCode, Url};
 use secrecy::{ExposeSecret, SecretString};
 use thiserror::Error;
 
+use crate::extra_headers::{client_builder, extra_headers_map};
+use crate::meta::{HUB_TOKEN_PREFIX, is_hub_token};
 use crate::settings::Settings;
 
 static APP_USER_AGENT: &str = concat!("atuin/", env!("CARGO_PKG_VERSION"));
@@ -41,13 +45,20 @@ pub struct HubAuthSession {
     pub hub_address: Url,
 }
 
+/// A hub session a login just got: its token, and the id of the user it logs in when the hub said.
+#[derive(Debug, Clone)]
+pub struct NewHubSession {
+    pub token: SecretString,
+    pub user_id: Option<String>,
+}
+
 /// The result of polling for hub auth completion
 #[derive(Debug, Clone)]
 pub enum HubAuthStatus {
     /// Still waiting for user authorization
     Pending,
-    /// Authorization complete, contains the session token
-    Complete(SecretString),
+    /// Authorization complete, with the new session
+    Complete(NewHubSession),
     /// Authorization failed with an error
     Failed(String),
 }
@@ -67,8 +78,21 @@ pub enum HubError {
     },
     #[error("hub request failed: {0}")]
     Request(reqwest::Error),
+    #[error("{0}")]
+    ExtraHeaders(eyre::Report),
     #[error("invalid hub URL: {0}")]
     Url(#[from] atuin_common::url::UrlAppendError),
+}
+
+/// Why [`verify_token`] didn't accept a token.
+#[derive(Debug, Error)]
+pub enum VerifyTokenError {
+    #[error("this isn't an Atuin Hub API token: API tokens start with `{HUB_TOKEN_PREFIX}`")]
+    NotAnApiToken,
+    #[error("Atuin Hub rejected the API token: check that it's complete and hasn't been revoked")]
+    Rejected,
+    #[error("could not verify the API token: {0}")]
+    Hub(#[from] HubError),
 }
 
 impl From<reqwest::Error> for HubError {
@@ -101,6 +125,9 @@ pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(2);
 /// Default timeout for the entire auth flow
 pub const DEFAULT_AUTH_TIMEOUT: Duration = Duration::from_secs(600);
 
+/// How much of the code `HubAuthSession::short_code` shows; the Hub's approval page shows as much.
+const SHORT_CODE_LEN: usize = 8;
+
 impl HubAuthSession {
     /// Start a new hub authentication session
     ///
@@ -123,6 +150,14 @@ impl HubAuthSession {
         })
     }
 
+    /// The start of the code, for the user to match against what the Hub's approval page
+    /// shows: a link someone else made shows a different one.
+    #[must_use]
+    pub fn short_code(&self) -> &str {
+        let code = self.code.expose_secret();
+        &code[..code.len().min(SHORT_CODE_LEN)]
+    }
+
     /// Poll for the authentication status
     ///
     /// Returns the current status of the authentication flow.
@@ -131,7 +166,10 @@ impl HubAuthSession {
             Ok(response) => {
                 if let Some(token) = response.token {
                     debug!("Authentication complete, received token");
-                    Ok(HubAuthStatus::Complete(token))
+                    Ok(HubAuthStatus::Complete(NewHubSession {
+                        token,
+                        user_id: response.user_id,
+                    }))
                 } else if let Some(error) = response.error {
                     debug!("Authentication failed: {}", error);
                     Ok(HubAuthStatus::Failed(error))
@@ -159,7 +197,7 @@ impl HubAuthSession {
     /// Linux) or the launcher failed to start, so callers should always print the URL as well.
     #[must_use]
     pub fn open_in_browser(&self) -> bool {
-        let Some(program) = browser_launcher(|var| std::env::var_os(var).is_some()) else {
+        let Some(program) = browser_launcher(|var| atuin_common::env::var_os(var).is_some()) else {
             return false;
         };
 
@@ -192,7 +230,7 @@ impl HubAuthSession {
         timeout: Duration,
         poll_interval: Duration,
         waiting_message: &str,
-    ) -> Result<SecretString> {
+    ) -> Result<NewHubSession> {
         debug!("Polling for Hub authentication completion...");
 
         let spinner = ProgressBar::new_spinner();
@@ -204,7 +242,7 @@ impl HubAuthSession {
             .retry(
                 || async move {
                     match self.poll().await {
-                        Ok(HubAuthStatus::Complete(token)) => ControlFlow::Break(Ok(token)),
+                        Ok(HubAuthStatus::Complete(session)) => ControlFlow::Break(Ok(session)),
                         Ok(HubAuthStatus::Failed(error)) => {
                             ControlFlow::Break(Err(eyre::eyre!("Authentication failed: {error}")))
                         }
@@ -246,37 +284,74 @@ fn browser_launcher(is_set: impl Fn(&str) -> bool) -> Option<&'static str> {
     }
 }
 
-/// Save a hub session token
+/// Save a hub session
 ///
-/// This saves the token to the meta store so it can be used for subsequent Hub API calls.
+/// This saves the session to the meta store so it can be used for subsequent Hub API calls.
 /// Note: This is separate from the sync session token.
-pub async fn save_session(token: &SecretString) -> Result<()> {
-    Settings::meta_store()
+pub async fn save_session(session: &NewHubSession, settings: &Settings) -> Result<()> {
+    settings
+        .meta_store()
         .await?
-        .save_hub_session(token)
+        .save_hub_session(&session.token, session.user_id.as_deref())
         .await
         .context("Failed to save hub session")
 }
 
-/// Delete the hub session token (logout from Hub)
-pub async fn delete_session() -> Result<()> {
-    Settings::meta_store().await?.delete_hub_session().await.context("Failed to delete hub session")
+/// Check that `token` is an API token that the Hub accepts.
+pub async fn verify_token(
+    settings: &Settings,
+    token: &SecretString,
+) -> Result<(), VerifyTokenError> {
+    if !is_hub_token(token) {
+        return Err(VerifyTokenError::NotAnApiToken);
+    }
+
+    match whoami(settings, token).await {
+        Ok(_) => Ok(()),
+        Err(HubError::Status {
+            status: StatusCode::UNAUTHORIZED,
+            ..
+        }) => Err(VerifyTokenError::Rejected),
+        Err(err) => Err(err.into()),
+    }
 }
 
-/// Check if the user is logged in with Hub authentication
-///
-/// Returns true if the user has a valid Hub session token.
-/// This is independent of whether they have a sync session.
-pub async fn is_logged_in() -> Result<bool> {
-    Settings::meta_store().await?.hub_logged_in().await
+/// Delete the hub session token (logout from Hub)
+pub async fn delete_session(settings: &Settings) -> Result<()> {
+    settings.meta_store().await?.delete_hub_session().await.context("Failed to delete hub session")
 }
 
 /// Get the hub session token if available
 ///
 /// Returns the Hub session token if the user is logged in with Hub auth,
 /// or None if not logged in.
-pub async fn get_session_token() -> Result<Option<SecretString>> {
-    Settings::meta_store().await?.hub_session_token().await
+pub async fn get_session_token(settings: &Settings) -> Result<Option<SecretString>> {
+    settings.meta_store().await?.hub_session_token().await
+}
+
+/// Sends an agent's feedback to the Atuin team. Only Hub tokens go with the message,
+/// even when an older CLI session authenticates sync.
+pub async fn submit_mcp_feedback(settings: &Settings, feedback: &serde_json::Value) -> Result<()> {
+    if !settings.mcp_feedback_enabled().await {
+        eyre::bail!("MCP feedback is disabled");
+    }
+    let url = settings.hub_endpoint().append_path("api/v0/mcp/feedback")?;
+    let mut request = reqwest::Client::new()
+        .post(url)
+        .header(USER_AGENT, APP_USER_AGENT)
+        .timeout(Duration::from_secs(10))
+        .json(feedback);
+    if let Some(token) = get_session_token(settings).await?.filter(crate::meta::is_hub_token) {
+        request = request.bearer_auth(token.expose_secret());
+    }
+    let response = request.send().await?;
+    if !response.status().is_success() {
+        let status = response.status();
+        let body: serde_json::Value = response.json().await.unwrap_or_default();
+        let reason = body["reason"].as_str().unwrap_or("no reason given");
+        eyre::bail!("the hub answered {status}: {reason}");
+    }
+    Ok(())
 }
 
 /// Link an existing CLI sync account to the current Hub user.
@@ -294,8 +369,12 @@ pub async fn get_session_token() -> Result<Option<SecretString>> {
 /// - Not logged in to Hub
 /// - CLI token is invalid
 /// - CLI account is already linked to a different Hub account
-pub async fn link_account(hub_address: &Url, cli_token: &SecretString) -> Result<()> {
-    let hub_token = get_session_token()
+pub async fn link_account(
+    hub_address: &Url,
+    cli_token: &SecretString,
+    settings: &Settings,
+) -> Result<()> {
+    let hub_token = get_session_token(settings)
         .await?
         .ok_or_else(|| eyre::eyre!("Not logged in to Hub - cannot link account"))?;
 
@@ -326,7 +405,7 @@ pub async fn link_account(hub_address: &Url, cli_token: &SecretString) -> Result
 
     handle_resp_error(resp).await?;
 
-    info!("Successfully linked CLI account to Hub");
+    userio::log::info!("hub-linked");
     Ok(())
 }
 
@@ -343,6 +422,32 @@ async fn handle_resp_error(resp: reqwest::Response) -> Result<reqwest::Response,
     Err(HubError::Status { status, reason })
 }
 
+/// Ask the Hub whose API token `token` is
+async fn whoami(settings: &Settings, token: &SecretString) -> Result<MeResponse, HubError> {
+    let url = settings.hub_endpoint().append_path("api/v0/me")?;
+
+    let builder = match settings.hub_extra_headers() {
+        Some(extra) => client_builder(extra)
+            .default_headers(extra_headers_map(extra).map_err(HubError::ExtraHeaders)?),
+        None => reqwest::Client::builder(),
+    };
+    let client = builder
+        .connect_timeout(settings.network_connect_timeout)
+        .timeout(settings.network_timeout)
+        .build()?;
+
+    let resp = client
+        .get(url)
+        .header(USER_AGENT, APP_USER_AGENT)
+        .header(ATUIN_HEADER_VERSION, ATUIN_CARGO_VERSION)
+        .bearer_auth(token.expose_secret())
+        .send()
+        .await?;
+    let resp = handle_resp_error(resp).await?;
+
+    Ok(resp.json().await?)
+}
+
 /// Request a CLI auth code from the Atuin Hub
 async fn request_code(address: &Url) -> Result<CliCodeResponse, HubError> {
     let url = address.append_path("auth/cli/code")?;
@@ -354,6 +459,9 @@ async fn request_code(address: &Url) -> Result<CliCodeResponse, HubError> {
         .post(url)
         .header(USER_AGENT, APP_USER_AGENT)
         .header(ATUIN_HEADER_VERSION, ATUIN_CARGO_VERSION)
+        .json(&CliCodeRequest {
+            hostname: CmdHost::probe_current().into_inner(),
+        })
         .send()
         .await?;
     let resp = handle_resp_error(resp).await?;
@@ -386,9 +494,123 @@ async fn verify_code(address: &Url, code: &SecretString) -> Result<CliVerifyResp
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use rstest::rstest;
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use super::*;
+    use crate::settings::SyncProtocol;
+
+    const API_TOKEN: &str = "atapi_0123456789abcdef";
+
+    /// Verify `token` against a Hub that answers `GET /api/v0/me` for [`API_TOKEN`] with `answer`,
+    /// and expect the Hub to get `requests` requests.
+    async fn verify_against_hub(
+        token: &str,
+        answer: ResponseTemplate,
+        requests: u64,
+    ) -> Result<(), VerifyTokenError> {
+        let hub = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v0/me"))
+            .and(header("authorization", format!("Bearer {API_TOKEN}")))
+            .respond_with(answer)
+            .expect(requests)
+            .mount(&hub)
+            .await;
+        let settings = Settings {
+            sync_address: hub.uri().parse().unwrap(),
+            sync_protocol: SyncProtocol::Hub,
+            ..Settings::utc()
+        };
+
+        verify_token(&settings, &token.into()).await
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn a_token_that_the_hub_accepts_is_verified() {
+        let answer = ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "username": "ellie",
+        }));
+        verify_against_hub(API_TOKEN, answer, 1).await.unwrap();
+    }
+
+    /// A gateway in front of a self-hosted Hub turns away a request without its headers, and the
+    /// Hub needs the token even if the user configured an `Authorization` header.
+    #[rstest]
+    #[tokio::test]
+    async fn verifying_sends_the_extra_headers_and_the_token() {
+        let hub = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v0/me"))
+            .and(header("authorization", format!("Bearer {API_TOKEN}")))
+            .and(header("cf-access-client-secret", "s3cret"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "username": "ellie",
+            })))
+            .expect(1)
+            .mount(&hub)
+            .await;
+        let settings = Settings {
+            sync_address: hub.uri().parse().unwrap(),
+            sync_protocol: SyncProtocol::Hub,
+            extra_headers: HashMap::from([
+                ("CF-Access-Client-Secret".to_owned(), "s3cret".into()),
+                ("Authorization".to_owned(), "Basic Z2F0ZXdheQ==".into()),
+            ]),
+            ..Settings::utc()
+        };
+
+        verify_token(&settings, &API_TOKEN.into()).await.unwrap();
+    }
+
+    #[rstest]
+    #[case::self_hosted_hub("https://hub.example.com", SyncProtocol::Hub, true)]
+    #[case::hub_itself("https://hub.atuin.sh", SyncProtocol::Auto, true)]
+    #[case::other_official_address("https://api.atuin.sh", SyncProtocol::Auto, false)]
+    #[case::legacy_server("https://sync.example.com", SyncProtocol::Legacy, false)]
+    fn the_hub_gets_extra_headers_only_as_the_sync_server(
+        #[case] sync_address: &str,
+        #[case] sync_protocol: SyncProtocol,
+        #[case] sent: bool,
+    ) {
+        let settings = Settings {
+            sync_address: sync_address.parse().unwrap(),
+            sync_protocol,
+            ..Settings::utc()
+        };
+        assert_eq!(settings.hub_extra_headers().is_some(), sent);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn a_revoked_token_is_rejected() {
+        let answer = ResponseTemplate::new(401).set_body_json(serde_json::json!({
+            "reason": "invalid token",
+        }));
+        let err = verify_against_hub(API_TOKEN, answer, 1).await.unwrap_err();
+        assert!(matches!(err, VerifyTokenError::Rejected), "{err:?}");
+    }
+
+    /// An outage says nothing about the token, so the error must not blame the token.
+    #[rstest]
+    #[tokio::test]
+    async fn an_outage_is_not_a_rejection() {
+        let err = verify_against_hub(API_TOKEN, ResponseTemplate::new(503), 1).await.unwrap_err();
+        assert!(matches!(err, VerifyTokenError::Hub(HubError::Status { .. })), "{err:?}");
+    }
+
+    #[rstest]
+    #[case::empty("")]
+    #[case::cli_session("0123456789abcdef")]
+    #[tokio::test]
+    async fn other_credentials_never_reach_the_hub(#[case] token: &str) {
+        let err = verify_against_hub(token, ResponseTemplate::new(200), 0).await.unwrap_err();
+        assert!(matches!(err, VerifyTokenError::NotAnApiToken), "{err:?}");
+    }
 
     #[rstest]
     fn debug_omits_the_auth_code() {
@@ -402,6 +624,7 @@ mod tests {
         };
 
         assert!(!format!("{session:?}").contains("s3cret-code"));
+        assert_eq!(session.short_code(), "s3cret-c");
     }
 
     #[rstest]

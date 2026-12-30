@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::env;
 use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
@@ -7,21 +6,20 @@ use std::time::Duration;
 use async_stream::try_stream;
 use atuin_common::range::{Chunks, RangeExt};
 use atuin_common::url::UrlAppendExt;
+use atuin_common::userio;
 use atuin_domain::api::{
     ATUIN_CARGO_VERSION, ATUIN_HEADER_VERSION, ATUIN_VERSION, ChangePasswordRequest, ErrorResponse,
     LoginRequest, LoginResponse, MeResponse, PackfileDownloadResponse, PackfileResponse,
     RegisterRequest, RegisterResponse,
 };
-use atuin_domain::caps::{AuthHeaderProvider, CapClient, CapMismatch, CapabilitiesExt};
+use atuin_domain::caps::{AuthHeaderProvider, CapClient, CapMiddleware, CapMismatch};
 use atuin_domain::record::{
     EncryptedData, Record, RecordId, RecordIdx, RecordSeriesKey, RecordStatus,
 };
 use easy_cast::Conv;
 use eyre::{Result, bail};
 use futures::{Stream, StreamExt, TryStreamExt, stream};
-use reqwest::header::{
-    AUTHORIZATION, HeaderMap, HeaderName, HeaderValue, InvalidHeaderValue, USER_AGENT,
-};
+use reqwest::header::{AUTHORIZATION, HeaderValue, InvalidHeaderValue, USER_AGENT};
 use reqwest::{Response, StatusCode, Url};
 use reqwest_middleware::ClientWithMiddleware;
 use secrecy::zeroize::Zeroizing;
@@ -29,8 +27,12 @@ use secrecy::{ExposeSecret, SecretString};
 use semver::Version;
 use tracing::{Instrument, instrument};
 
+use crate::extra_headers::{client_builder, extra_headers_map};
 use crate::packfile::PackedPackfile;
 use crate::settings::Settings;
+
+mod retry;
+use retry::{Replay, RetryMiddleware};
 
 static APP_USER_AGENT: &str = concat!("atuin/", env!("CARGO_PKG_VERSION"),);
 
@@ -75,64 +77,8 @@ pub struct Client {
     sync_addr: Arc<Url>,
     client: ClientWithMiddleware,
     /// Used for uploading "LFS" data to S3. Carries no default headers, unlike [`Self::client`].
-    lfs_client: reqwest::Client,
+    lfs_client: ClientWithMiddleware,
     caps: Arc<CapClient>,
-}
-
-/// A [`reqwest::ClientBuilder`] appropriate for the given extra headers.
-///
-/// reqwest only strips its own well-known sensitive headers (Authorization,
-/// Cookie, ...) when following a cross-host redirect; user-configured extra
-/// headers would be forwarded as-is. Since those often carry credentials
-/// (e.g. Cloudflare Access secrets), refuse cross-origin redirects entirely
-/// whenever extra headers are configured.
-pub(crate) fn client_builder(
-    extra_headers: &HashMap<String, SecretString>,
-) -> reqwest::ClientBuilder {
-    let builder = reqwest::Client::builder();
-
-    if extra_headers.is_empty() {
-        return builder;
-    }
-
-    builder.redirect(reqwest::redirect::Policy::custom(|attempt| {
-        let same_origin = attempt.previous().last().is_some_and(|prev| {
-            prev.scheme() == attempt.url().scheme()
-                && prev.host_str() == attempt.url().host_str()
-                && prev.port_or_known_default() == attempt.url().port_or_known_default()
-        });
-
-        if !same_origin {
-            attempt.error(
-                "refusing to follow cross-origin redirect: extra_headers are configured and will \
-                 not be sent to a different origin",
-            )
-        } else if attempt.previous().len() > 10 {
-            attempt.error("too many redirects")
-        } else {
-            attempt.follow()
-        }
-    }))
-}
-
-/// Build a [`HeaderMap`] from user-configured extra headers (the
-/// `extra_headers` setting). Headers Atuin sets itself should be inserted
-/// after these so that Atuin's values win.
-///
-/// Every value is marked sensitive, since these often carry credentials.
-pub(crate) fn extra_headers_map(
-    extra_headers: &HashMap<String, SecretString>,
-) -> Result<HeaderMap> {
-    let mut headers = HeaderMap::new();
-    for (name, value) in extra_headers {
-        let name = HeaderName::from_bytes(name.as_bytes())
-            .map_err(|e| eyre::eyre!("invalid extra_headers name {name:?}: {e}"))?;
-        let mut value = HeaderValue::from_str(value.expose_secret())
-            .map_err(|e| eyre::eyre!("invalid extra_headers value for {name:?}: {e}"))?;
-        value.set_sensitive(true);
-        headers.insert(name, value);
-    }
-    Ok(headers)
 }
 
 #[instrument(level = "trace", skip_all, err)]
@@ -225,17 +171,22 @@ pub fn ensure_version(response: &Response) -> Result<bool> {
             }
         }
     } else {
-        bail!("Server not reporting its version: it is either too old or unhealthy");
+        let mut url = response.url().clone();
+        url.set_query(None);
+        bail!(
+            "{url} did not respond like an Atuin sync server: its response has no \
+             {ATUIN_HEADER_VERSION} header. Check that `sync_address` points at your sync server; \
+             if it does, the server is too old or unhealthy"
+        );
     }?;
 
     // If the client is newer than the server
     if version.major < ATUIN_VERSION.major {
-        println!(
-            "Atuin version mismatch! In order to successfully sync, the server needs to run a \
-             newer version of Atuin"
+        userio::log::warn!(
+            "sync-version-mismatch",
+            client = ATUIN_CARGO_VERSION,
+            server = version.to_string()
         );
-        println!("Client: {ATUIN_CARGO_VERSION}");
-        println!("Server: {version}");
 
         return Ok(false);
     }
@@ -277,8 +228,8 @@ async fn handle_resp_error(resp: Response) -> Result<Response> {
         }
 
         bail!(
-            "There was an error with the atuin sync service at {url}, Status \
-             {status:?}.\nResponse body: {body}\nIf the problem persists, contact the host"
+            "There was an error with the atuin sync service at {url}, Status {status}.\nResponse \
+             body: {body}\nIf the problem persists, contact the host"
         );
     }
 
@@ -287,8 +238,8 @@ async fn handle_resp_error(resp: Response) -> Result<Response> {
 
 /// Build the capability reader for a sync server.
 #[instrument(level = "trace", skip_all, err)]
-pub fn caps_client(settings: &Settings) -> Result<Arc<CapClient>> {
-    let auth_settings = Arc::new(settings.clone());
+pub fn caps_client(settings: &Arc<Settings>) -> Result<Arc<CapClient>> {
+    let auth_settings = Arc::clone(settings);
 
     let auth = AuthHeaderProvider::new(move || {
         let settings = auth_settings.clone();
@@ -297,11 +248,43 @@ pub fn caps_client(settings: &Settings) -> Result<Arc<CapClient>> {
         })
     });
 
+    let http = caps_http(&settings.extra_headers)?
+        .connect_timeout(settings.network_connect_timeout)
+        .timeout(settings.network_timeout)
+        .build()?;
+
+    // Not retried: the daemon's `HistoryJournal::finish` waits for this first fetch, so resending it
+    // would hold up every command while the server is unreachable. A failed fetch only leaves the
+    // capabilities unknown, falling back to defaults, until a later request refreshes them.
     Ok(CapClient::new_with_auth(
         settings.sync_address.append_path("api/v0/capabilities")?,
-        caps_http(&settings.extra_headers)?,
+        http,
         Some(auth),
     ))
+}
+
+/// Delete the user's entire remote record store.
+pub async fn delete_remote_store(settings: &Arc<Settings>) -> Result<()> {
+    // The store can hold a lot of data, so the delete gets a longer network timeout than usual.
+    session_client(settings, settings.network_timeout * 10).await?.delete_store().await
+}
+
+/// The username of the account that this machine is logged in to.
+pub async fn logged_in_username(settings: &Arc<Settings>) -> Result<String> {
+    let me = session_client(settings, settings.network_timeout).await?.me().await?;
+    Ok(me.username)
+}
+
+/// A client of the sync server with the saved session and a network timeout of `timeout`.
+async fn session_client(settings: &Arc<Settings>, timeout: Duration) -> Result<Client> {
+    Client::new(
+        settings.sync_address.clone(),
+        &settings.sync_auth_token().await?,
+        settings.network_connect_timeout,
+        timeout,
+        &settings.extra_headers,
+        caps_client(settings)?,
+    )
 }
 
 /// Build an anonymous capability reader: every fetch sees the server-global
@@ -310,21 +293,24 @@ pub fn caps_client_anonymous(
     sync_addr: &Url,
     extra_headers: &HashMap<String, SecretString>,
 ) -> Result<Arc<CapClient>> {
-    Ok(CapClient::new(sync_addr.append_path("api/v0/capabilities")?, caps_http(extra_headers)?))
+    Ok(CapClient::new(
+        sync_addr.append_path("api/v0/capabilities")?,
+        caps_http(extra_headers)?.build()?,
+    ))
 }
 
-fn caps_http(extra_headers: &HashMap<String, SecretString>) -> Result<reqwest::Client> {
+fn caps_http(extra_headers: &HashMap<String, SecretString>) -> Result<reqwest::ClientBuilder> {
     let mut headers = extra_headers_map(extra_headers)?;
     headers.insert(USER_AGENT, APP_USER_AGENT.parse()?);
     headers.insert(ATUIN_HEADER_VERSION, ATUIN_CARGO_VERSION.parse()?);
 
-    Ok(client_builder(extra_headers).default_headers(headers).build()?)
+    Ok(client_builder(extra_headers).default_headers(headers))
 }
 
 /// A pending records download for one series, produced by [`Client::records`].
 ///
 /// Owns a cheap [`Client`] clone and the [`RecordSeriesKey`] so the streams it produces are
-/// `'static` (spawnable). Choose [`Self::one`] to fetch just the first record, or [`Self::stream`]
+/// `'static` (spawnable). Choose [`Self::first_from`] to fetch just one record, or [`Self::stream`]
 /// to stream the pages a plan covers.
 #[must_use]
 pub struct RecordsRequest {
@@ -333,9 +319,9 @@ pub struct RecordsRequest {
 }
 
 impl RecordsRequest {
-    /// Fetch the first record of the series, if it has any.
-    pub async fn one(self) -> Result<Option<Record<EncryptedData>>> {
-        let pages = self.stream((0..1).chunks(1));
+    /// Fetch the series' first record at or after `start`, if it has any.
+    pub async fn first_from(self, start: RecordIdx) -> Result<Option<Record<EncryptedData>>> {
+        let pages = self.stream((start..start + 1).chunks(1));
         futures::pin_mut!(pages);
         match pages.next().await {
             Some(page) => Ok(page?.into_iter().next()),
@@ -439,6 +425,18 @@ impl RecordsRequest {
     }
 }
 
+/// The standalone server can close an oversized request before its 413 reaches us.
+/// Return `None` to split the page. Give an indivisible record to the server to decide.
+fn record_upload_body(records: &[Record<EncryptedData>]) -> Result<Option<Vec<u8>>> {
+    const LIMIT: usize = 2 * 1024 * 1024;
+    // Avoid allocating a large JSON buffer if the ciphertext alone is already too large.
+    if records.len() > 1 && records.iter().map(|r| r.data.raw.len()).sum::<usize>() > LIMIT {
+        return Ok(None);
+    }
+    let body = serde_json::to_vec(records)?;
+    Ok((records.len() <= 1 || body.len() <= LIMIT).then_some(body))
+}
+
 impl Client {
     #[instrument(level = "trace", skip_all, fields(connect_timeout, timeout), err)]
     pub fn new(
@@ -458,21 +456,29 @@ impl Client {
         // used for semver server check
         headers.insert(ATUIN_HEADER_VERSION, ATUIN_CARGO_VERSION.parse()?);
 
-        // Wrap the authenticated client in the capability-negotiation middleware.
         let client = client_builder(extra_headers)
             .default_headers(headers)
             .connect_timeout(connect_timeout)
             .timeout(timeout)
-            .build()?
-            .with_capabilities(caps.clone(), CapMismatch::Continue);
+            .build()?;
+        // Retries wrap capability negotiation, so each resend carries the latest known token.
+        let client = reqwest_middleware::ClientBuilder::new(client)
+            .with(RetryMiddleware::SYNC)
+            .with(
+                CapMiddleware::builder()
+                    .caps(caps.clone())
+                    .on_mismatch(CapMismatch::Continue)
+                    .build(),
+            )
+            .build();
+
+        let lfs_client =
+            reqwest::Client::builder().connect_timeout(connect_timeout).timeout(timeout).build()?;
 
         Ok(Self {
             sync_addr,
             client,
-            lfs_client: reqwest::Client::builder()
-                .connect_timeout(connect_timeout)
-                .timeout(timeout)
-                .build()?,
+            lfs_client: RetryMiddleware::SYNC.wrap(lfs_client),
             caps,
         })
     }
@@ -490,6 +496,10 @@ impl Client {
 
         let resp = self.client.get(url).send().await?;
         let resp = handle_resp_error(resp).await?;
+
+        if !ensure_version(&resp)? {
+            bail!("could not fetch account status due to version mismatch");
+        }
 
         let status = resp.json::<MeResponse>().await?;
 
@@ -509,14 +519,28 @@ impl Client {
 
     #[instrument(level = "trace", skip_all, fields(count = records.len()), err)]
     pub async fn post_records(&self, records: &[Record<EncryptedData>]) -> Result<()> {
-        let url = self.sync_addr.append_path("api/v0/record")?;
-
-        debug!("uploading {} records to {url}", records.len());
-
-        let resp = self.client.post(url).json(records).send().await?;
-        handle_resp_error(resp).await?;
-
-        Ok(())
+        if let Some(body) = record_upload_body(records)? {
+            let url = self.sync_addr.append_path("api/v0/record")?;
+            debug!("uploading {} records to {url}", records.len());
+            // Servers skip a record whose (host, tag, idx) they already hold.
+            let resp = self
+                .client
+                .post(url)
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(body)
+                .with_extension(Replay::Safe)
+                .send()
+                .await?;
+            // A proxy or another server can enforce a smaller limit.
+            if resp.status() != StatusCode::PAYLOAD_TOO_LARGE || records.len() <= 1 {
+                handle_resp_error(resp).await?;
+                return Ok(());
+            }
+        }
+        // Upload the lower indices first so an interruption leaves a contiguous prefix.
+        let (first, rest) = records.split_at(records.len() / 2);
+        Box::pin(self.post_records(first)).await?;
+        Box::pin(self.post_records(rest)).await
     }
 
     /// Upload a stream of packfile blobs, transferring several concurrently.
@@ -557,7 +581,8 @@ impl Client {
             "records": record_ids,
             "packfile_size_bytes": packfile.as_ref().len(),
         });
-        let resp = self.client.post(url).json(&body).send().await?;
+        // The server presigns a fresh upload for a manifest it already holds, so a resend is safe.
+        let resp = self.client.post(url).json(&body).with_extension(Replay::Safe).send().await?;
         let resp = handle_resp_error(resp).await?;
 
         let parsed: PackfileResponse = resp.json().await?;
@@ -575,7 +600,8 @@ impl Client {
     async fn confirm_packfile(&self, manifest_id: RecordId) -> Result<()> {
         let path = format!("api/v0/packfiles/{}/confirm", manifest_id.0);
         let url = self.sync_addr.append(path.split('/').filter(|s| !s.is_empty()))?;
-        let resp = self.client.post(url).send().await?;
+        // Confirming an already-confirmed packfile is a no-op on the server.
+        let resp = self.client.post(url).with_extension(Replay::Safe).send().await?;
         handle_resp_error(resp).await?;
         Ok(())
     }
@@ -594,7 +620,7 @@ impl Client {
             .body(packfile)
             .send()
             .await
-            .map_err(reqwest::Error::without_url)?;
+            .map_err(reqwest_middleware::Error::without_url)?;
         handle_resp_error(resp).await?;
         Ok(())
     }
@@ -621,7 +647,7 @@ impl Client {
             .send()
             .instrument(tracing::trace_span!("lfs_download"))
             .await
-            .map_err(reqwest::Error::without_url)?;
+            .map_err(reqwest_middleware::Error::without_url)?;
         let resp = handle_resp_error(resp).await?;
         Ok(resp.bytes().await.map_err(reqwest::Error::without_url)?.to_vec())
     }
@@ -650,21 +676,6 @@ impl Client {
         debug!("got remote index {index:?}");
 
         Ok(index)
-    }
-
-    #[instrument(level = "trace", skip_all, err)]
-    pub async fn delete(&self) -> Result<()> {
-        let url = self.sync_addr.append(["account"])?;
-
-        let resp = self.client.delete(url).send().await?;
-
-        if resp.status() == 403 {
-            bail!("invalid login details");
-        } else if resp.status() == 200 {
-            Ok(())
-        } else {
-            bail!("Unknown error");
-        }
     }
 
     #[instrument(level = "trace", skip_all, err)]
@@ -831,6 +842,81 @@ mod tests {
         assert!(!format!("{err:#}").contains("sekrit"), "{err:#}");
     }
 
+    /// A `sync_address` pointing at a website or a proxy's placeholder page gets a 2xx that isn't
+    /// JSON; that has to read as a wrong address, not a decode error.
+    #[rstest]
+    #[case::empty_body("")]
+    #[case::website("<!doctype html><html><body>Welcome to nginx!</body></html>")]
+    #[tokio::test]
+    async fn me_names_a_server_that_is_not_atuin(#[case] body: &str) {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v0/me"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(body))
+            .mount(&server)
+            .await;
+
+        let addr: Url = server.uri().parse().unwrap();
+        let caps = caps_client_anonymous(&addr, &HashMap::new()).unwrap();
+        let client = Client::new(
+            addr.clone(),
+            &AuthToken::Token("t".into()),
+            Duration::from_secs(30),
+            Duration::from_secs(30),
+            &HashMap::new(),
+            caps,
+        )
+        .unwrap();
+        let err = client.me().await.unwrap_err().to_string();
+
+        assert!(
+            err.starts_with(&format!("{addr}api/v0/me did not respond like an Atuin")),
+            "{err}"
+        );
+        assert!(err.contains("`sync_address`"), "{err}");
+    }
+
+    /// GUARD: one transient failure mid-upload failed the whole sync (#2967). The server ignores
+    /// records it already holds, so the upload is sent again.
+    #[rstest]
+    #[tokio::test]
+    async fn post_records_resends_after_a_transient_failure() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/v0/record"))
+            .respond_with(ResponseTemplate::new(503))
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/v0/record"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let addr: Url = server.uri().parse().unwrap();
+        let caps = caps_client_anonymous(&addr, &HashMap::new()).unwrap();
+        let client = Client::new(
+            addr,
+            &AuthToken::Token("t".into()),
+            Duration::from_secs(30),
+            Duration::from_secs(30),
+            &HashMap::new(),
+            caps,
+        )
+        .unwrap();
+
+        client.post_records(&[]).await.unwrap();
+    }
+
     #[rstest]
     #[tokio::test]
     async fn bootstrap_enables_packfiles_then_is_idempotent() {
@@ -923,6 +1009,79 @@ mod records_stream_tests {
             caps,
         )
         .unwrap()
+    }
+
+    /// A server can close an oversized request before the client receives its 413.
+    #[rstest]
+    #[tokio::test]
+    async fn upload_pages_fit_the_standalone_limit_including_json_overhead() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/v0/record"))
+            .and(wiremock::matchers::header("content-type", "application/json"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        let host = HostId(uuid_v7());
+        let mut records = [history_record(host, 0), history_record(host, 1)];
+        for record in &mut records {
+            record.data.raw = "x".repeat(1024 * 1024);
+        }
+        let client = mock_client(&server.uri().parse().unwrap());
+        client.post_records(&records).await.unwrap();
+        let requests = server.received_requests().await.unwrap();
+        let pages: Vec<_> = requests.iter().filter(|r| r.url.path() == "/api/v0/record").collect();
+        assert_eq!(pages.len(), 2);
+        for (page, record) in pages.iter().zip(&records) {
+            assert!(page.body.len() <= 2 * 1024 * 1024);
+            assert_eq!(page.body, serde_json::to_vec(&[record]).unwrap());
+        }
+    }
+
+    #[rstest]
+    #[case::split_page(2, vec![vec![0, 1, 2, 3, 4], vec![0, 1], vec![2, 3, 4], vec![2], vec![3, 4]])]
+    #[case::single_record_too_large(0, vec![vec![0, 1, 2, 3, 4], vec![0, 1], vec![0]])]
+    #[tokio::test]
+    async fn oversized_uploads_split_in_index_order(
+        #[case] limit: usize,
+        #[case] expected: Vec<Vec<u64>>,
+    ) {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/v0/record"))
+            .respond_with(move |request: &wiremock::Request| {
+                let page = request.body_json::<Vec<Record<EncryptedData>>>().unwrap();
+                ResponseTemplate::new(if page.len() > limit {
+                    413
+                } else {
+                    200
+                })
+            })
+            .mount(&server)
+            .await;
+
+        let host = HostId(uuid_v7());
+        let records: Vec<_> = (0..5).map(|i| history_record(host, i)).collect();
+        let client = mock_client(&server.uri().parse().unwrap());
+        let result = client.post_records(&records).await;
+        if limit == 0 {
+            assert!(result.unwrap_err().to_string().contains("413"));
+        } else {
+            result.unwrap();
+        }
+        let requests = server.received_requests().await.unwrap();
+        let pages: Vec<Vec<_>> = requests
+            .iter()
+            .filter(|r| r.url.path() == "/api/v0/record")
+            .map(|r| {
+                r.body_json::<Vec<Record<EncryptedData>>>()
+                    .unwrap()
+                    .into_iter()
+                    .map(|r| r.idx)
+                    .collect()
+            })
+            .collect();
+        assert_eq!(pages, expected);
     }
 
     /// Serve `records` in pages of `serve_size`, keyed on the `start` query param

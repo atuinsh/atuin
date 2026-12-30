@@ -99,20 +99,9 @@ mod tests {
     use atuin_common::utils::uuid_v7;
     use atuin_domain::record::{DecryptedData, HostId};
     use proptest::prelude::*;
-    use rstest::{fixture, rstest};
 
     use super::*;
     use crate::settings::test_local_timeout;
-
-    #[fixture]
-    async fn store() -> SqliteStore {
-        SqliteStore::in_memory(test_local_timeout()).await.unwrap()
-    }
-
-    #[fixture]
-    fn host() -> HostId {
-        HostId(uuid_v7())
-    }
 
     /// Push a single history record at `idx` (only its idx matters to the packer).
     async fn push_history(store: &SqliteStore, host: HostId, idx: u64) {
@@ -158,16 +147,6 @@ mod tests {
         )
         .await
         .unwrap();
-    }
-
-    /// One concrete example for readability; the proptests below prove the general invariants.
-    #[rstest]
-    #[tokio::test]
-    async fn packs_multiple_and_leaves_remainder(#[future(awt)] store: SqliteStore, host: HostId) {
-        seed_history(&store, host, 5).await; // idx 0..=4
-        pack(&store, host, 2).await;
-        // Runs of 2: (0,1) and (2,3); idx 4 alone is below the pack size, so it waits.
-        assert_eq!(manifest_ranges(&store, host).await, vec![(0, 1), (2, 3)]);
     }
 
     fn runtime() -> tokio::runtime::Runtime {

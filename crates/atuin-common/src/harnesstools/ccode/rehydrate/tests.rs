@@ -2,10 +2,10 @@ use std::collections::HashSet;
 use std::num::NonZeroUsize;
 
 use futures::TryStreamExt;
+use jiff::Timestamp;
 use rstest::{fixture, rstest};
 use serde_json::json;
 use tempfile::TempDir;
-use time::OffsetDateTime;
 
 use super::*;
 use crate::harnesstools::ccode::session::{CcodeMessage, CcodeSession};
@@ -29,10 +29,11 @@ fn captured(jsonl: &str) -> Vec<RehydrateMessage> {
             Some(RehydrateMessage {
                 source_id: m.id()?.to_string(),
                 parent_source_id: m.parent_id().map(|p| p.to_string()),
-                timestamp: m.timestamp().unwrap_or(OffsetDateTime::UNIX_EPOCH),
+                timestamp: m.timestamp().unwrap_or(Timestamp::UNIX_EPOCH),
                 role: m.role(),
                 content: m.content(),
                 model: m.model(),
+                provider: None,
                 usage: m.usage(),
                 stop_reason: m.stop_reason(),
                 turn_id: m.turn_id(),
@@ -51,7 +52,7 @@ fn session(id: &str, cwd: &Path, messages: Vec<RehydrateMessage>) -> RehydrateSe
         original_cwd: Some(PathBuf::from("/elsewhere/proj")),
         git_branch: Some("main".to_owned()),
         model: None,
-        started_at: OffsetDateTime::UNIX_EPOCH,
+        started_at: Timestamp::UNIX_EPOCH,
         messages,
         fork_of: None,
     }
@@ -81,12 +82,8 @@ fn carried(messages: &[RehydrateMessage]) -> Vec<(String, Role, Vec<Content>)> {
                     Content::Reasoning(_) | Content::ReasoningSummary { .. } => None,
                     Content::ToolUse(u) if server.contains(&u.id) => None,
                     Content::ToolResult(_) if m.role == Role::Assistant => None,
-                    Content::Other(raw) => match raw["type"].as_str() {
-                        Some(kind @ ("image" | "document")) => {
-                            Some(Content::Text(format!("[{kind} not restored]")))
-                        }
-                        _ => None,
-                    },
+                    // Capture keeps no raw block.
+                    Content::Other(_) => None,
                     other => Some(other.clone()),
                 })
                 .collect();
@@ -132,7 +129,7 @@ async fn a_session_reads_back_as_it_was_captured(projects: TempDir, #[case] json
     let path = rehydrate_into(projects.path(), &session).unwrap();
     assert_eq!(
         path,
-        projects.path().join(project_dir_name(&cwd)).join(format!("{}.jsonl", session.id))
+        projects.path().join(project_dir_name(&cwd)).joined(format!("{}.jsonl", session.id))
     );
     assert_eq!(locate(projects.path(), &session.id), Some(path.clone()));
 
@@ -149,7 +146,7 @@ async fn a_session_reads_back_as_it_was_captured(projects: TempDir, #[case] json
 /// `tool_use` has an object for its `input` and is answered, in the user message right after it,
 /// by a `tool_result` of its id; and every `tool_result` answers a `tool_use` of the assistant
 /// message right before it.
-fn assert_the_api_takes(lines: &[serde_json::Value]) {
+pub fn assert_the_api_takes(lines: &[serde_json::Value]) {
     use serde_json::Value;
     let mut messages: Vec<(&str, Vec<Value>)> = Vec::new();
     let mut last_id: Option<&str> = None;
@@ -209,9 +206,46 @@ fn assert_the_api_takes(lines: &[serde_json::Value]) {
     }
 }
 
+/// What capture syncs with `threads.capture_tools` keeps every call's input and output: written back,
+/// each is a call and its result again, which the API takes. (Not session2: its call ids were
+/// redacted alike, so its results can't be told apart.)
+#[rstest]
+#[case::session1(include_str!("../../../../tests/fixtures/ccode/session1.jsonl"))]
+#[case::session3(include_str!("../../../../tests/fixtures/ccode/session3.jsonl"))]
+#[case::compacted(include_str!("../../../../tests/fixtures/ccode/session4.jsonl"))]
+fn calls_synced_with_their_payloads_come_back_as_calls_the_api_takes(
+    projects: TempDir,
+    #[case] jsonl: &str,
+) {
+    let mut messages = captured(jsonl);
+    // The fixtures' message ids were redacted: each run of assistant lines gets one, as Claude
+    // Code writes the lines of one response.
+    let mut turn = None;
+    for m in &mut messages {
+        if m.role != Role::Assistant {
+            turn = None;
+        } else if m.turn_id.as_deref() == Some("<redacted>") {
+            m.turn_id = Some(turn.get_or_insert_with(|| format!("msg_{}", m.source_id)).clone());
+        }
+    }
+    let session = session("5d1f0b1e-4a8e-4f1b-9d59-2c0f2f3f0a11", projects.path(), messages);
+    let written = lines(&rehydrate_into(projects.path(), &session).unwrap());
+    assert_the_api_takes(&written);
+    let blocks = |kind: &str| {
+        written
+            .iter()
+            .filter_map(|l| l["message"]["content"].as_array())
+            .flatten()
+            .filter(|b| b["type"] == kind)
+            .count()
+    };
+    assert!(blocks("tool_use") > 0 && blocks("tool_result") > 0, "the calls stay calls");
+    assert!(!written.iter().any(|l| l.to_string().contains(UNCAPTURED_OUTPUT)));
+}
+
 /// What capture syncs keeps no call's input and no output. Written back, each such call is a
 /// note in its turn's text, which the API takes; re-captured, every line reads back under an id
-/// already synced (so nothing is pushed): a turn's first line with its notes, the lines merged
+/// already synced (so nothing is pushed): a turn's last line with its notes, the lines merged
 /// into it and the results not at all.
 #[rstest]
 #[case::session1(include_str!("../../../../tests/fixtures/ccode/session1.jsonl"))]
@@ -243,7 +277,7 @@ async fn synced_calls_come_back_as_notes_the_api_takes(projects: TempDir, #[case
         .filter(|(_, _, content)| !content.is_empty())
         .collect();
     testing::assert_nothing_new(&synced, again.iter().map(|(id, ..)| id.as_str()));
-    let flattened = flatten_uncaptured_calls(&synced, &Flatten::Runs);
+    let flattened = merge_uncaptured_runs(&synced).0;
     assert_eq!(again, carried(&flattened));
     for row in synced.iter().filter(|m| m.content.iter().any(is_uncaptured)) {
         if let Some((_, _, content)) = again.iter().find(|(id, ..)| *id == row.source_id) {
@@ -282,10 +316,11 @@ fn message(id: &str, parent: Option<&str>, role: Role, content: Vec<Content>) ->
     RehydrateMessage {
         source_id: id.to_owned(),
         parent_source_id: parent.map(str::to_owned),
-        timestamp: OffsetDateTime::UNIX_EPOCH,
+        timestamp: Timestamp::UNIX_EPOCH,
         role,
         content,
         model: None,
+        provider: None,
         usage: None,
         stop_reason: None,
         turn_id: None,
@@ -294,7 +329,7 @@ fn message(id: &str, parent: Option<&str>, role: Role, content: Vec<Content>) ->
     }
 }
 
-fn lines(path: &Path) -> Vec<serde_json::Value> {
+pub fn lines(path: &Path) -> Vec<serde_json::Value> {
     std::fs::read_to_string(path)
         .unwrap()
         .lines()
@@ -326,9 +361,7 @@ fn thinking_and_server_tools_are_dropped_and_the_tree_relinked(projects: TempDir
             Content::Text("found it".to_owned()),
         ]),
         message("x1", Some("a2"), Role::Other("attachment".to_owned()), vec![]),
-        message("u2", Some("x1"), Role::User, vec![Content::Other(
-            json!({"type": "image", "source": {"type": "base64", "media_type": "image/png"}}),
-        )]),
+        message("u2", Some("x1"), Role::User, vec![Content::Text("and now?".to_owned())]),
     ]);
     let path = rehydrate_into(projects.path(), &session).unwrap();
     let lines = lines(&path);
@@ -338,9 +371,9 @@ fn thinking_and_server_tools_are_dropped_and_the_tree_relinked(projects: TempDir
     let reply = by_uuid("a2").unwrap();
     assert_eq!(reply["parentUuid"], "u1");
     assert_eq!(reply["message"]["content"], json!([{"type": "text", "text": "found it"}]));
-    let image = by_uuid("u2").unwrap();
-    assert_eq!(image["parentUuid"], "a2");
-    assert_eq!(image["message"]["content"], "[image not restored]");
+    let prompt = by_uuid("u2").unwrap();
+    assert_eq!(prompt["parentUuid"], "a2");
+    assert_eq!(prompt["message"]["content"], "and now?");
     assert!(!std::fs::read_to_string(&path).unwrap().contains("thinking"));
 }
 
@@ -482,14 +515,14 @@ fn a_system_line_with_text_above_attachments_is_no_boundary(projects: TempDir) {
 /// trailing separator (a line recorded in the original directory itself once came out as
 /// `…/dir/`, and so did a session resumed in a `$PWD` ending in one).
 #[rstest]
-#[case::same_directory("/elsewhere/proj", "")]
-#[case::subdirectory("/elsewhere/proj/sub", "sub")]
-#[case::elsewhere("/unrelated", "")]
+#[case::same_directory("/elsewhere/proj", "", false)]
+#[case::subdirectory("/elsewhere/proj/sub", "sub", false)]
+#[case::elsewhere("/unrelated", "", true)]
 fn line_directories_have_no_trailing_separator(
     projects: TempDir,
     #[case] recorded: &str,
     #[case] expected_sub: &str,
-    #[values(false, true)] pwd_with_slash: bool,
+    #[case] pwd_with_slash: bool,
 ) {
     std::fs::create_dir_all(projects.path().join("here/sub")).unwrap();
     let here = projects.path().join("here");
@@ -504,7 +537,7 @@ fn line_directories_have_no_trailing_separator(
     let expected = if expected_sub.is_empty() {
         here
     } else {
-        here.join(expected_sub)
+        here.joined(expected_sub)
     };
     assert_eq!(lines(&path)[0]["cwd"], expected.to_string_lossy().as_ref());
 }
@@ -563,4 +596,181 @@ fn long_project_directories_are_shortened_with_a_hash() {
 fn refuses_ids_that_are_not_file_names(projects: TempDir, #[case] id: &str) {
     let s = session(id, projects.path(), Vec::new());
     assert!(matches!(rehydrate_into(projects.path(), &s), Err(RehydrateError::Other(_))));
+}
+
+/// An edit's or write's result whose patch capture kept is written with the record Claude Code
+/// shows its diff from, the call's own strings filled in; one without a patch keeps its text.
+#[rstest]
+#[case::edit(
+    "Edit",
+    json!({"file_path": "/w/a.rs", "old_string": "b", "new_string": "c"}),
+    Change::Update,
+    json!({"filePath": "/w/a.rs", "oldString": "b", "newString": "c", "originalFile": null,
+        "structuredPatch": [{"oldStart": 1, "oldLines": 2, "newStart": 1, "newLines": 2,
+            "lines": [" a", "-b", "+c"]}],
+        "userModified": false, "replaceAll": false})
+)]
+#[case::write(
+    "Write",
+    json!({"file_path": "/w/a.rs", "content": "a\nc\n"}),
+    Change::Update,
+    json!({"type": "update", "filePath": "/w/a.rs", "content": "a\nc\n",
+        "structuredPatch": [{"oldStart": 1, "oldLines": 2, "newStart": 1, "newLines": 2,
+            "lines": [" a", "-b", "+c"]}],
+        "originalFile": null})
+)]
+#[case::multi_edit(
+    "MultiEdit",
+    json!({"file_path": "/w/a.rs", "edits": [{"old_string": "b", "new_string": "c"}]}),
+    Change::Update,
+    json!({"filePath": "/w/a.rs", "edits": [{"old_string": "b", "new_string": "c"}],
+        "originalFileContents": null,
+        "structuredPatch": [{"oldStart": 1, "oldLines": 2, "newStart": 1, "newLines": 2,
+            "lines": [" a", "-b", "+c"]}],
+        "userModified": false})
+)]
+#[case::created(
+    "Write",
+    json!({"file_path": "/w/a.rs", "content": "a\n"}),
+    Change::Add,
+    json!({"type": "create", "filePath": "/w/a.rs", "content": "a\n", "structuredPatch": [],
+        "originalFile": null})
+)]
+fn an_edits_result_gets_its_record_back(
+    projects: TempDir,
+    #[case] tool: &str,
+    #[case] input: serde_json::Value,
+    #[case] change: Change,
+    #[case] record: serde_json::Value,
+) {
+    let call = ToolCallId::from("toolu_1".to_owned());
+    let hunks = if change == Change::Add {
+        Vec::new()
+    } else {
+        vec![crate::harnesstools::session::Hunk {
+            old_start: 1,
+            old_lines: 2,
+            new_start: 1,
+            new_lines: 2,
+            lines: vec![" a".into(), "-b".into(), "+c".into()],
+        }]
+    };
+    let patch = Patch {
+        call: call.clone(),
+        files: vec![crate::harnesstools::session::FilePatch {
+            path: "/w/a.rs".into(),
+            change,
+            moved_to: None,
+            hunks,
+        }],
+    };
+    let messages = vec![
+        message("u1", None, Role::User, vec![Content::Text("edit it".into())]),
+        message("a1", Some("u1"), Role::Assistant, vec![Content::ToolUse(ToolUse {
+            id: call.clone(),
+            name: tool.into(),
+            input,
+        })]),
+        message("t1", Some("a1"), Role::Tool, vec![
+            Content::ToolResult(ToolResult {
+                call,
+                output: json!("done"),
+                error: false,
+            }),
+            Content::Patch(patch.clone()),
+        ]),
+    ];
+    let session = session("5d1f0b1e-4a8e-4f1b-9d59-2c0f2f3f0a11", projects.path(), messages);
+    let written = lines(&rehydrate_into(projects.path(), &session).unwrap());
+    let result = written.iter().find(|l| l["uuid"] == "t1").unwrap();
+    assert_eq!(result["toolUseResult"], record);
+    // Read back, the line carries the same patch.
+    let read: CcodeMessage = serde_json::from_value(result.clone()).unwrap();
+    assert!(read.content().contains(&Content::Patch(patch)));
+}
+
+/// A shell command's result whose patch capture kept is written with the record Claude Code shows
+/// its diff from (`bashEditDiff`), an added file flagged even without hunks, the other files
+/// without hunks counted past the diffs, and reads back as the same patch.
+#[rstest]
+fn a_shell_commands_result_gets_its_diff_back(projects: TempDir) {
+    let call = ToolCallId::from("toolu_1".to_owned());
+    let file = |path: &str, change, hunks| crate::harnesstools::session::FilePatch {
+        path: path.into(),
+        change,
+        moved_to: None,
+        hunks,
+    };
+    let patch = Patch {
+        call: call.clone(),
+        files: vec![
+            file("/w/a.rs", Change::Update, vec![crate::harnesstools::session::Hunk {
+                old_start: 1,
+                old_lines: 2,
+                new_start: 1,
+                new_lines: 2,
+                lines: vec![" a".into(), "-b".into(), "+c".into()],
+            }]),
+            file("/w/new.txt", Change::Add, Vec::new()),
+            file("/w/b.rs", Change::Update, Vec::new()),
+        ],
+    };
+    let messages = vec![
+        message("u1", None, Role::User, vec![Content::Text("fix it".into())]),
+        message("a1", Some("u1"), Role::Assistant, vec![Content::ToolUse(ToolUse {
+            id: call.clone(),
+            name: "Bash".into(),
+            input: json!({"command": "sed -i s/b/c/ a.rs && cargo fmt"}),
+        })]),
+        message("t1", Some("a1"), Role::Tool, vec![
+            Content::ToolResult(ToolResult {
+                call,
+                output: json!("done"),
+                error: false,
+            }),
+            Content::Patch(patch.clone()),
+        ]),
+    ];
+    let session = session("5d1f0b1e-4a8e-4f1b-9d59-2c0f2f3f0a11", projects.path(), messages);
+    let written = lines(&rehydrate_into(projects.path(), &session).unwrap());
+    let result = written.iter().find(|l| l["uuid"] == "t1").unwrap();
+    assert_eq!(
+        result["toolUseResult"],
+        json!({
+            "stdout": "done", "stderr": "", "interrupted": false, "isImage": false,
+            "noOutputExpected": false,
+            "bashEditDiff": {
+                "files": [{"filePath": "/w/a.rs", "hunks": [{"oldStart": 1, "oldLines": 2,
+                    "newStart": 1, "newLines": 2, "lines": [" a", "-b", "+c"]}]},
+                    {"filePath": "/w/new.txt", "hunks": [], "created": true}],
+                "moreFiles": 1,
+                "changedFiles": ["/w/a.rs", "/w/new.txt", "/w/b.rs"],
+            },
+        })
+    );
+    let read: CcodeMessage = serde_json::from_value(result.clone()).unwrap();
+    assert!(read.content().contains(&Content::Patch(patch)));
+}
+
+/// A result without a patch keeps its text as its record.
+#[rstest]
+fn a_result_without_a_patch_keeps_its_text(projects: TempDir) {
+    let call = ToolCallId::from("toolu_1".to_owned());
+    let messages = vec![
+        message("u1", None, Role::User, vec![Content::Text("run it".into())]),
+        message("a1", Some("u1"), Role::Assistant, vec![Content::ToolUse(ToolUse {
+            id: call.clone(),
+            name: "Bash".into(),
+            input: json!({"command": "ls"}),
+        })]),
+        message("t1", Some("a1"), Role::Tool, vec![Content::ToolResult(ToolResult {
+            call,
+            output: json!("a.rs"),
+            error: false,
+        })]),
+    ];
+    let session = session("5d1f0b1e-4a8e-4f1b-9d59-2c0f2f3f0a11", projects.path(), messages);
+    let written = lines(&rehydrate_into(projects.path(), &session).unwrap());
+    let result = written.iter().find(|l| l["uuid"] == "t1").unwrap();
+    assert_eq!(result["toolUseResult"], json!("a.rs"));
 }

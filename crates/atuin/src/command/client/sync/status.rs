@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use atuin_client::api_client;
 use atuin_client::settings::Settings;
 use atuin_common::time::DurationExt;
@@ -7,7 +9,7 @@ use eyre::{Result, bail};
 use crate::i18n::fl;
 use crate::{SHA, VERSION};
 
-pub async fn run(settings: &Settings) -> Result<()> {
+pub async fn run(settings: &Arc<Settings>) -> Result<()> {
     if !settings.logged_in().await? {
         bail!(fl!("sync-status-not-logged-in"));
     }
@@ -23,11 +25,12 @@ pub async fn run(settings: &Settings) -> Result<()> {
     )?;
 
     let me = client.me().await?;
-    let last_sync = Settings::last_sync().await?;
+    let last_sync = settings.last_sync().await?;
 
     println!("{}\n", fl!("sync-status-version", version = VERSION, sha = SHA));
 
     println!("{}", fl!("sync-status-local").green());
+    println!("{}", fl!("sync-status-mode", mode = settings.sync.mode.as_str()));
 
     if settings.auto_sync {
         println!(
@@ -41,7 +44,10 @@ pub async fn run(settings: &Settings) -> Result<()> {
             "{}",
             fl!(
                 "sync-status-last-sync",
-                time = last_sync.to_offset(settings.timezone.0).to_string()
+                time = last_sync
+                    .to_zoned_datetime(settings.timezone.time_zone())
+                    .strftime("%Y-%m-%d %H:%M:%S%.f %:z")
+                    .to_string()
             )
         );
     }

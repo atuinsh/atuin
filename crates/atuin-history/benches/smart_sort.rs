@@ -1,46 +1,58 @@
+//! Benchmarks of the `smart_sort` setting, which reorders the results of each interactive search.
+
+#![allow(
+    clippy::disallowed_methods,
+    clippy::significant_drop_tightening,
+    reason = "criterion_group! expands to both"
+)]
+
+use std::hint::black_box;
+use std::num::NonZeroU64;
+
 use atuin_client::history::History;
+use atuin_common::test_utils::corpus::Corpus;
 use atuin_history::sort::sort;
-use rand::rngs::StdRng;
-use rand::{Rng, SeedableRng};
-use time::OffsetDateTime;
-use time::macros::datetime;
+use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
+use easy_cast::Conv;
+use jiff::{SignedDuration, Timestamp};
 
-fn main() {
-    // Run registered benchmarks.
-    divan::main();
+/// The number of results that the interactive search asks for.
+const RESULTS: usize = 200;
+
+/// A different seed gives results that can't be compared to earlier ones.
+const SEED: NonZeroU64 = NonZeroU64::new(42).unwrap();
+
+/// The time of the newest command. It is in the past because the sort compares it to the clock.
+const NEWEST: Timestamp = Timestamp::constant(1_767_225_600, 0);
+
+/// Search results for `query`, newest first.
+fn results(query: &str) -> Vec<History> {
+    Corpus::new(SEED)
+        .filter(|command| command.contains(query))
+        .take(RESULTS)
+        .enumerate()
+        .map(|(i, command)| {
+            History::import()
+                .timestamp(NEWEST - SignedDuration::from_mins(i64::conv(i)))
+                .command(command)
+                .build()
+                .into()
+        })
+        .collect()
 }
 
-// Changing any of these values will result in irreproducible benchmarks.
-const SEED_RNG: u64 = 42;
-const SEED_NOW: OffsetDateTime = datetime!(2026-01-01 12:59:59 -5);
-
-// Smart sort usually runs on 200 entries, test on a few sizes
-#[divan::bench(args=[100, 200, 400, 800, 1600, 10000])]
-fn smart_sort(bencher: divan::Bencher, lines: usize) {
-    // Generating the history is not part of what we measure, so it happens as an input.
-    bencher.with_inputs(|| history(lines)).bench_values(|commands| sort("curl", commands));
-}
-
-/// Generate a few different sizes of "history". This will use a whole bunch of memory, sorry.
-fn history(lines: usize) -> Vec<History> {
-    // A seeded generator keeps the benchmark deterministic across runs.
-    let mut rng = StdRng::seed_from_u64(SEED_RNG);
-    let now = SEED_NOW.unix_timestamp();
-
-    let possible_commands = ["echo", "ls", "cd", "grep", "atuin", "curl"];
-    let mut commands = Vec::<History>::with_capacity(lines);
-
-    for _ in 0..lines {
-        let command = possible_commands[rng.gen_range(0..possible_commands.len())];
-
-        let command = History::import()
-            .command(command)
-            .timestamp(OffsetDateTime::from_unix_timestamp(rng.gen_range(0..now)).unwrap())
-            .build()
-            .into();
-
-        commands.push(command);
+fn smart_sort(c: &mut Criterion) {
+    for query in ["git", "cargo"] {
+        let results = results(query);
+        c.bench_function(&format!("history_smart_sort/{RESULTS}_results/{query}"), |b| {
+            b.iter_batched(
+                || results.clone(),
+                |results| sort(black_box(query), results),
+                BatchSize::SmallInput,
+            );
+        });
     }
-
-    commands
 }
+
+criterion_group!(benches, smart_sort);
+criterion_main!(benches);

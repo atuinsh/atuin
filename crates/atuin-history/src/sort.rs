@@ -2,7 +2,7 @@ use atuin_client::history::History;
 
 type ScoredHistory = (f64, History);
 
-// Fuzzy search already comes sorted by minspan
+// Fuzzy search already ranks commands by their match spans.
 // This sorting should be applicable to all search modes, and solve the more "obvious" issues
 // first.
 // Later on, we can pass in context and do some boosts there too.
@@ -12,6 +12,7 @@ pub fn sort(query: &str, input: Vec<History>) -> Vec<History> {
     // We also need to balance sorting db-side with sorting here. SQLite can do a lot,
     // but some things are just much easier/more doable in Rust.
 
+    let now = jiff::Timestamp::now().as_second();
     let mut scored = input
         .into_iter()
         .map(|h| {
@@ -25,8 +26,7 @@ pub fn sort(query: &str, input: Vec<History>) -> Vec<History> {
             };
 
             // calculate how long ago the history was, in seconds
-            let now = time::OffsetDateTime::now_utc().unix_timestamp();
-            let time = h.timestamp.unix_timestamp();
+            let time = h.timestamp.as_second();
             let diff = std::cmp::max(1, now - time); // no /0 please
 
             // prefer newer history, but not hugely so as to offset the other scoring

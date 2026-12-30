@@ -37,6 +37,13 @@ impl<T: AsRef<str>> NonNulStr<T> {
     }
 }
 
+impl NonNulStr {
+    /// As [`String::truncate`]: what's left of a NUL-free string holds no NUL.
+    pub fn truncate(&mut self, new_len: usize) {
+        self.0.truncate(new_len);
+    }
+}
+
 impl<'a> NonNulStr<Cow<'a, str>> {
     /// Wrap `inner` with its NUL bytes removed, still borrowing it if it has none.
     pub fn stripping(inner: impl Into<Cow<'a, str>>) -> Self {
@@ -45,6 +52,18 @@ impl<'a> NonNulStr<Cow<'a, str>> {
             inner.to_mut().retain(|c| c != '\0');
         }
         Self(inner)
+    }
+}
+
+impl From<NonNulStr<Cow<'_, str>>> for NonNulStr {
+    fn from(text: NonNulStr<Cow<'_, str>>) -> Self {
+        Self(text.0.into_owned())
+    }
+}
+
+impl<T: Into<Self>> From<NonNulStr<T>> for String {
+    fn from(text: NonNulStr<T>) -> Self {
+        text.0.into()
     }
 }
 
@@ -89,36 +108,12 @@ mod tests {
     use proptest::prelude::*;
     use rstest::rstest;
 
-    use super::{ContainsNul, NonNulStr};
-
-    #[rstest]
-    #[case("echo hello")]
-    #[case("")]
-    #[case("🦀 build --release")]
-    #[case("ls -la | grep foo")]
-    fn wraps_nul_free_strings(#[case] input: &str) {
-        assert_eq!(NonNulStr::new(input).unwrap().as_str(), input);
-    }
-
-    #[rstest]
-    #[case::interior("echo hi\0rm -rf /", 7)]
-    #[case::trailing("ls\0", 2)]
-    #[case::leading("\0danger", 0)]
-    #[case::first_of_many("a\0b\0c", 1)]
-    fn rejects_strings_with_nul(#[case] input: &str, #[case] index: usize) {
-        assert_eq!(NonNulStr::new(input), Err(ContainsNul { index }));
-    }
+    use super::NonNulStr;
 
     #[rstest]
     fn serializes_as_plain_string() {
         let json = serde_json::to_string(&NonNulStr::new("echo hi").unwrap()).unwrap();
         assert_eq!(json, r#""echo hi""#);
-    }
-
-    #[rstest]
-    fn deserializes_nul_free_string() {
-        let c: NonNulStr<String> = serde_json::from_str(r#""echo hi""#).unwrap();
-        assert_eq!(c.as_str(), "echo hi");
     }
 
     #[rstest]

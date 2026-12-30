@@ -1,9 +1,12 @@
+use std::collections::HashSet;
+
+use atuin_common::harnesstools::kimi::session::UNDO_PREFIX;
 use atuin_common::harnesstools::session::{Content, Role};
 use atuin_common::harnesstools::sync::{LocalTip, Stamp};
 use atuin_domain::record::{HostId, RecordId};
+use jiff::Timestamp;
 use proptest::prelude::*;
 use rstest::rstest;
-use time::OffsetDateTime;
 
 use super::{Analysis, FastForward};
 use crate::ai_session::{
@@ -25,8 +28,12 @@ enum Kind {
     Title,
     /// Context an extension gave the model (pi's `custom_message`): no metadata.
     Custom,
+    /// The files a call changed (a Codex patch's row).
+    Patched,
+    /// A Kimi Code undo marker, named for the tip it withdrew.
+    Undo,
 }
-use Kind::{Custom, Header, Prompt, Reply, Title, Tool};
+use Kind::{Custom, Header, Patched, Prompt, Reply, Title, Tool, Undo};
 
 /// A row: its source id, parent, host, timestamp (ms) and kind.
 type Row<'a> = (&'a str, Option<&'a str>, u8, i64, Kind);
@@ -50,13 +57,22 @@ fn message(harness: HarnessKind, (id, parent, on, at, kind): Row<'_>) -> Message
         Header => (Role::Other("session".to_owned()), Vec::new()),
         Title => (Role::Other("session_info".to_owned()), Vec::new()),
         Custom => (Role::Other("custom".to_owned()), vec![Content::Text(format!("ctx {id}"))]),
+        Patched => (Role::Tool, vec![Content::Patch(atuin_common::harnesstools::session::Patch {
+            call: format!("{id}-call").into(),
+            files: Vec::new(),
+        })]),
+        Undo => (Role::Other("kimi-undo".to_owned()), Vec::new()),
+    };
+    let id = match kind {
+        Undo => format!("{UNDO_PREFIX}{id}"),
+        _ => id.to_owned(),
     };
     Message::builder()
         .id(RecordId(atuin_common::utils::uuid_v7()))
         .session(handle(harness))
-        .source_id(SourceId::from(id.to_owned()))
+        .source_id(SourceId::from(id))
         .parent_source_id(parent.map(|p| SourceId::from(p.to_owned())))
-        .timestamp(OffsetDateTime::UNIX_EPOCH + time::Duration::milliseconds(at))
+        .timestamp(Timestamp::UNIX_EPOCH + jiff::SignedDuration::from_millis(at))
         .role(role)
         .content(content)
         .host(Some(host(on)))
@@ -64,7 +80,7 @@ fn message(harness: HarnessKind, (id, parent, on, at, kind): Row<'_>) -> Message
 }
 
 fn analyse(harness: HarnessKind, rows: &[Row<'_>]) -> Analysis {
-    Analysis::new(harness, rows.iter().map(|&r| message(harness, r)).collect())
+    Analysis::new(harness, rows.iter().map(|&r| message(harness, r)).collect(), &HashSet::new())
 }
 
 /// (tip, messages) of each head, newest first.
@@ -235,6 +251,154 @@ fn codex_heads(
     assert_eq!(analysis.diverged(), diverged);
 }
 
+/// Copilot rows name the row before them in their lane, and Kiro rows the row before them; those
+/// captured before the readers linked them (none) follow on from their host's row before them,
+/// as Codex's do, so the old history of a session two hosts went on with stays on both branches.
+/// Their title rows (`syn-`) are no node: they go with the branch of the host's row before them.
+#[rstest]
+#[case::old_rows_then_two_hosts(
+    &[("p0", None, 1, 0, Prompt), ("r0", None, 1, 1, Reply), ("syn-title", None, 1, 2, Title),
+      ("p1", Some("r0"), 2, 10, Prompt), ("r1", Some("p1"), 2, 11, Reply),
+      ("q1", Some("r0"), 1, 20, Prompt), ("s1", Some("q1"), 1, 21, Reply)],
+    &[("s1", 4), ("r1", 4)],
+    true,
+    "s1",
+    &["p0", "r0", "syn-title", "q1", "s1"]
+)]
+#[case::old_rows_follow_their_host(
+    &[("p0", None, 1, 0, Prompt), ("r0", None, 1, 1, Reply),
+      ("p1", None, 2, 10, Prompt), ("q1", None, 1, 20, Prompt)],
+    &[("q1", 3), ("p1", 3)],
+    true,
+    "q1",
+    &["p0", "r0", "q1"]
+)]
+fn copilot_and_kiro_heads(
+    #[values(HarnessKind::Copilot, HarnessKind::Kiro)] harness: HarnessKind,
+    #[case] rows: &[Row<'static>],
+    #[case] heads: &[(&str, u64)],
+    #[case] diverged: bool,
+    #[case] head: &str,
+    #[case] branch: &[&str],
+) {
+    let analysis = analyse(harness, rows);
+    let want: Vec<(String, u64)> = heads.iter().map(|&(id, n)| (id.to_owned(), n)).collect();
+    assert_eq!(tips(&analysis), want);
+    assert_eq!(analysis.diverged(), diverged);
+    let rows: Vec<_> = analysis
+        .rows_for(&SourceId::from(head.to_owned()))
+        .iter()
+        .map(|m| m.source_id.to_string())
+        .collect();
+    assert_eq!(rows, branch);
+}
+
+/// Two hosts' rows that share a timestamp still part where the hosts went different ways.
+#[rstest]
+fn two_hosts_at_one_time() {
+    let rows: &[Row<'_>] = &[
+        ("atuin-meta-s", None, 1, 0, Title),
+        ("05", Some("atuin-meta-s"), 1, 0, Tool),
+        ("19", Some("05"), 1, 0, Prompt),
+        ("b8", Some("19"), 1, 0, Reply),
+        ("30", Some("b8"), 1, 0, Prompt),
+        ("aa", Some("30"), 1, 0, Reply),
+        ("gk-1", Some("b8"), 2, 0, Prompt),
+        ("gk-2", Some("gk-1"), 2, 0, Reply),
+    ];
+    let analysis = analyse(HarnessKind::Grok, rows);
+    assert_eq!(tips(&analysis), [("gk-2".to_owned(), 4), ("aa".to_owned(), 4)]);
+    assert!(analysis.diverged());
+}
+
+/// A row whose parent isn't stored goes on from a tied row of the line before it, regardless of
+/// their ids.
+#[rstest]
+fn a_row_with_an_unstored_parent_follows_its_tied_line(
+    #[values(CC, CODEX)] harness: HarnessKind,
+    #[values("a", "z")] reply: &str,
+) {
+    let rows: &[Row<'_>] = &[
+        ("u1", None, 1, 0, Prompt),
+        (reply, Some("u1"), 1, 1, Reply),
+        ("q", Some("skipped"), 1, 1, Prompt),
+        ("q2", Some("q"), 1, 2, Reply),
+    ];
+    let analysis = analyse(harness, rows);
+    assert_eq!(tips(&analysis), [("q2".to_owned(), 4)]);
+    assert_eq!(path(&analysis, "q2"), ["u1", reply, "q", "q2"]);
+}
+
+/// opencode and linear sessions don't build their tree from parent links, so rows that share a
+/// timestamp stay in source id order. A prompt that ties with the reply before it still comes
+/// after that reply.
+#[rstest]
+fn opencode_and_linear_rows_at_one_time_keep_their_id_order(
+    #[values(OPENCODE, HarnessKind::Unknown)] harness: HarnessKind,
+) {
+    let rows: &[Row<'_>] = &[
+        ("msg_1", None, 1, 0, Prompt),
+        ("msg_2", Some("msg_1"), 1, 1, Reply),
+        ("msg_3", None, 1, 1, Prompt),
+    ];
+    let analysis = analyse(harness, rows);
+    assert_eq!(tips(&analysis), [("msg_3".to_owned(), 3)]);
+    assert_eq!(path(&analysis, "msg_3"), ["msg_1", "msg_2", "msg_3"]);
+}
+
+/// A row that isn't a node of the tree goes after the tied rows of the tree, so the row goes with
+/// the branch of its host's row before it.
+#[rstest]
+fn a_row_off_the_tree_goes_after_its_tied_rows(
+    #[values(CC, HarnessKind::Pi)] harness: HarnessKind,
+) {
+    let rows: &[Row<'_>] = &[
+        ("a", None, 1, 0, Prompt),
+        ("b", Some("a"), 1, 1, Reply),
+        ("c", Some("b"), 2, 2, Prompt),
+        ("syn-1", None, 2, 2, Custom),
+        ("d", Some("c"), 2, 3, Reply),
+    ];
+    let analysis = analyse(harness, rows);
+    let rows: Vec<String> = analysis
+        .rows_for(&SourceId::from("d".to_owned()))
+        .iter()
+        .map(|m| m.source_id.to_string())
+        .collect();
+    assert_eq!(rows, ["a", "b", "c", "syn-1", "d"]);
+}
+
+/// A long line whose rows all share one timestamp is still one line.
+#[rstest]
+fn a_long_line_at_one_time_has_one_head() {
+    let ids: Vec<String> = (0..20_000_u64)
+        .map(|i| format!("{:016x}", i.wrapping_mul(0x9E37_79B9_7F4A_7C15)))
+        .collect();
+    let rows: Vec<Message> = ids
+        .iter()
+        .enumerate()
+        .map(|(i, id)| {
+            let parent = i.checked_sub(1).map(|p| ids[p].as_str());
+            message(
+                CODEX,
+                (
+                    id.as_str(),
+                    parent,
+                    1,
+                    0,
+                    if i % 2 == 0 {
+                        Prompt
+                    } else {
+                        Reply
+                    },
+                ),
+            )
+        })
+        .collect();
+    let analysis = Analysis::new(CODEX, rows, &HashSet::new());
+    assert_eq!(tips(&analysis), [(ids[19_999].clone(), 20_000)]);
+}
+
 /// opencode is linear: one host carrying on from another continues it, a host coming back after
 /// another's rows is interleaving, parting where it left off. Rows are `r0`, `r1`, ... in time
 /// order, given as (host, kind); the path checked is the newest head's.
@@ -303,6 +467,11 @@ fn opencode_parts_where_hosts_interleave(
 #[case::cycle(
     CC,
     &[("a", Some("c"), 1, 0, Prompt), ("b", Some("a"), 1, 1, Reply), ("c", Some("b"), 1, 2, Prompt)],
+    "c"
+)]
+#[case::cycle_at_one_time(
+    CC,
+    &[("a", Some("c"), 1, 0, Prompt), ("b", Some("a"), 1, 0, Reply), ("c", Some("b"), 1, 0, Prompt)],
     "c"
 )]
 fn odd_sessions_keep_one_head(
@@ -375,11 +544,72 @@ async fn a_stored_sessions_branches_and_their_paths() {
     assert!(empty.heads().is_empty());
 }
 
+#[rstest]
+#[tokio::test]
+async fn deleting_a_middle_line_keeps_the_surviving_branches_separate() {
+    use crate::ai_session::ThreadDeletion;
+
+    let db = AiSessionDatabase::in_memory().await.unwrap();
+    let rows = [
+        ("root", None, 1, 0, Prompt),
+        ("first", Some("root"), 1, 1, Reply),
+        ("second", Some("first"), 1, 2, Prompt),
+        ("other", Some("root"), 1, 3, Prompt),
+        ("tip", Some("second"), 1, 4, Reply),
+    ];
+    for row in rows {
+        db.append(&message(CC, row)).await.unwrap();
+    }
+    for row in [rows[1], rows[2]] {
+        let msg = message(CC, row);
+        db.apply_deletion(ThreadDeletion::Message {
+            session: msg.session,
+            source_id: msg.source_id,
+            parent_source_id: msg.parent_source_id,
+            atuin_id: None,
+            cwd_at: None,
+            calls: Vec::new(),
+        })
+        .await
+        .unwrap();
+    }
+    let analysis = db.analyse(&handle(CC)).await.unwrap();
+    assert_eq!(path(&analysis, "tip"), ["root", "tip"]);
+    assert_eq!(path(&analysis, "other"), ["root", "other"]);
+}
+
+/// Once their shared root is gone, neither host continues the other host's branch.
+#[rstest]
+#[tokio::test]
+async fn deleting_a_shared_root_keeps_chained_branches_separate(
+    #[values(CODEX, HarnessKind::Copilot)] harness: HarnessKind,
+) {
+    let db = AiSessionDatabase::in_memory().await.unwrap();
+    let root = message(harness, ("root", None, 1, 0, Prompt));
+    db.append(&root).await.unwrap();
+    for row in [
+        ("left", Some("root"), 1, 1, Reply),
+        ("right", Some("root"), 2, 2, Reply),
+        ("next", None, 2, 3, Prompt), // A legacy row still follows its host's previous row.
+    ] {
+        db.append(&message(harness, row)).await.unwrap();
+    }
+    let id = root.id.0.simple().to_string();
+    let mut targets = db.message_deletions(&root.session, &id).await.unwrap();
+    db.apply_deletion(targets.pop().unwrap().1).await.unwrap();
+
+    let analysis = db.analyse(&root.session).await.unwrap();
+    assert!(analysis.diverged());
+    assert_eq!(path(&analysis, "left"), ["left"]);
+    assert_eq!(path(&analysis, "next"), ["right", "next"]);
+}
+
 /// An arbitrary forest of rows: each row's parent is an earlier one (or none, or one not
-/// stored), on one of three hosts, of any kind.
+/// stored), on one of three hosts, of any kind. With a coarse clock, rows share timestamps.
 fn arb_rows() -> impl Strategy<Value = Vec<(String, Option<String>, u8, i64, Kind)>> {
     let kind = prop_oneof![Just(Prompt), Just(Reply), Just(Tool)];
-    prop::collection::vec((0..8_usize, 1..4_u8, kind, 0..4_i64, 0..6_u8), 1..24).prop_map(|specs| {
+    let specs = prop::collection::vec((0..8_usize, 1..4_u8, kind, 0..4_i64, 0..6_u8), 1..24);
+    (specs, 1..=16_i64).prop_map(|(specs, tick)| {
         specs
             .into_iter()
             .enumerate()
@@ -389,7 +619,7 @@ fn arb_rows() -> impl Strategy<Value = Vec<(String, Option<String>, u8, i64, Kin
                     1 => Some("missing".to_owned()),
                     _ => i.checked_sub(up + 1).map(|p| format!("n{p:02}")),
                 };
-                let at = i64::try_from(i).unwrap() * 4 + jitter;
+                let at = (i64::try_from(i).unwrap() * 4 + jitter) / tick;
                 (format!("n{i:02}"), parent, on, at, kind)
             })
             .collect()
@@ -397,7 +627,15 @@ fn arb_rows() -> impl Strategy<Value = Vec<(String, Option<String>, u8, i64, Kin
 }
 
 fn arb_harness() -> impl Strategy<Value = HarnessKind> {
-    prop_oneof![Just(CC), Just(CODEX), Just(OPENCODE), Just(HarnessKind::Copilot)]
+    prop_oneof![
+        Just(CC),
+        Just(CODEX),
+        Just(OPENCODE),
+        Just(HarnessKind::Copilot),
+        Just(HarnessKind::Grok),
+        Just(HarnessKind::Kiro),
+        Just(HarnessKind::Amp),
+    ]
 }
 
 fn messages(
@@ -411,6 +649,24 @@ fn messages(
         .collect()
 }
 
+/// `rows` in an order that `seed` picks.
+fn shuffled(mut rows: Vec<Message>, mut seed: u64) -> Vec<Message> {
+    for i in (1..rows.len()).rev() {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        rows.swap(i, usize::try_from((seed >> 33) % (i as u64 + 1)).unwrap());
+    }
+    rows
+}
+
+/// Ten distinct hex ids, like the hashes that Grok Build 2.0's session store uses as ids.
+fn arb_hex_ids() -> impl Strategy<Value = Vec<String>> {
+    prop::collection::vec(any::<u64>(), 10)
+        .prop_filter("distinct ids", |ids| {
+            ids.iter().collect::<std::collections::HashSet<_>>().len() == ids.len()
+        })
+        .prop_map(|ids| ids.into_iter().map(|id| format!("{id:016x}")).collect())
+}
+
 proptest! {
     /// Heads depend only on the rows, never on the order they are handed over in; each head's
     /// path ends at it and holds as many messages as it says, and every substantive row is on some
@@ -422,22 +678,16 @@ proptest! {
         seed in any::<u64>(),
     ) {
         let rows = messages(harness, &rows);
-        let analysis = Analysis::new(harness, rows.clone());
-        let mut shuffled = rows;
-        let mut seed = seed;
-        for i in (1..shuffled.len()).rev() {
-            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
-            shuffled.swap(i, usize::try_from((seed >> 33) % (i as u64 + 1)).unwrap());
-        }
-        let again = Analysis::new(harness, shuffled);
+        let analysis = Analysis::new(harness, rows.clone(), &HashSet::new());
+        let again = Analysis::new(harness, shuffled(rows, seed), &HashSet::new());
         prop_assert_eq!(analysis.heads(), again.heads());
         prop_assert_eq!(analysis.diverged(), again.diverged());
 
         prop_assert!(!analysis.heads().is_empty());
+        // Newest first: in reverse of the rows' time order.
+        let at = |head: &super::Head| analysis.rows.iter().position(|m| m.source_id == head.source_id);
         for pair in analysis.heads().windows(2) {
-            prop_assert!(
-                (pair[0].last_at, pair[0].source_id.as_ref()) >= (pair[1].last_at, pair[1].source_id.as_ref())
-            );
+            prop_assert!(at(&pair[0]) > at(&pair[1]), "{:?}", analysis.heads());
         }
         for head in analysis.heads() {
             let path = analysis.path_to(&head.source_id);
@@ -461,6 +711,34 @@ proptest! {
         if analysis.diverged() {
             prop_assert!(analysis.heads().len() > 1, "{:?}", analysis.heads());
         }
+    }
+
+    /// A chained session's line whose rows all share one timestamp has one head, at its last row,
+    /// regardless of the rows' ids and of the order that they arrive in.
+    #[rstest]
+    fn a_chained_line_at_one_time_has_one_head(
+        ids in arb_hex_ids(),
+        harness in prop_oneof![
+            Just(HarnessKind::Grok), Just(CODEX), Just(HarnessKind::Copilot), Just(HarnessKind::Kiro)
+        ],
+        seed in any::<u64>(),
+    ) {
+        // A system prompt and context, then two turns: a prompt, a call, its result and a reply.
+        let kinds = [Tool, Tool, Prompt, Tool, Tool, Reply, Prompt, Tool, Tool, Reply];
+        let mut rows = vec![("atuin-meta-s".to_owned(), None, 1, 0, Title)];
+        let mut parent = "atuin-meta-s".to_owned();
+        for (id, kind) in ids.iter().zip(kinds) {
+            rows.push((id.clone(), Some(parent), 1, 0, kind));
+            parent = id.clone();
+        }
+        let rows = messages(harness, &rows);
+        let analysis = Analysis::new(harness, rows.clone(), &HashSet::new());
+        prop_assert_eq!(tips(&analysis), [(ids[9].clone(), 4)]);
+        let want: Vec<&str> =
+            std::iter::once("atuin-meta-s").chain(ids.iter().map(String::as_str)).collect();
+        prop_assert_eq!(path(&analysis, &ids[9]), want);
+        let again = Analysis::new(harness, shuffled(rows, seed), &HashSet::new());
+        prop_assert_eq!(analysis.heads(), again.heads());
     }
 }
 
@@ -516,6 +794,55 @@ fn a_copy_fast_forwards_only_along_the_heads_line(
         FastForward::Behind(rows) => Some(rows.into_iter().map(|r| r.source_id).collect()),
     };
     assert_eq!(found, behind.map(|rows| rows.iter().map(|r| (*r).to_owned()).collect::<Vec<_>>()));
+}
+
+/// A Codex session's rows with a patch beside the line, hanging from its call.
+const PATCHED: &[Row<'static>] = &[
+    ("u1", None, 1, 0, Prompt),
+    ("a1", Some("u1"), 1, 1, Reply),
+    ("c1", Some("a1"), 1, 2, Tool),
+    ("patch", Some("c1"), 1, 3, Patched),
+    ("o1", Some("c1"), 1, 4, Tool),
+    ("a2", Some("o1"), 1, 5, Reply),
+];
+
+/// A copy fast-forwarded past a call gets the patch beside it too, unless it holds it already.
+#[rstest]
+#[case::behind_the_call(local(&["u1", "a1"], None, &[]), &["c1", "patch", "o1", "a2"][..])]
+#[case::at_the_call(local(&["u1", "a1", "c1"], None, &[]), &["patch", "o1", "a2"][..])]
+#[case::holding_the_patch(local(&["u1", "a1", "c1", "patch"], Some("c1"), &[]), &["o1", "a2"][..])]
+#[case::up_to_date(local(&["u1", "a1", "c1", "patch", "o1", "a2"], None, &[]), &[][..])]
+fn a_fast_forward_takes_the_patches_beside_the_line(
+    #[case] local: LocalTip,
+    #[case] behind: &[&str],
+) {
+    let analysis = analyse(CODEX, PATCHED);
+    let found = match analysis.fast_forward(&SourceId::from("a2".to_owned()), &local) {
+        FastForward::Elsewhere => panic!("not on the head's line"),
+        FastForward::NotBehind => Vec::new(),
+        FastForward::Behind(rows) => rows.into_iter().map(|r| r.source_id).collect(),
+    };
+    assert_eq!(found, behind);
+}
+
+/// Rows of one moment sort by id, which can put a row before its parent: a fast-forward keeps
+/// them in the order the line links them.
+#[rstest]
+fn a_fast_forward_keeps_the_lines_order() {
+    let rows: &[Row<'static>] = &[
+        ("u1", None, 1, 0, Prompt),
+        ("a1", Some("u1"), 1, 1, Reply),
+        ("z2", Some("a1"), 1, 2, Tool),
+        ("b3", Some("z2"), 1, 2, Reply),
+    ];
+    let analysis = analyse(CC, rows);
+    let FastForward::Behind(found) =
+        analysis.fast_forward(&SourceId::from("b3".to_owned()), &local(&["u1", "a1"], None, &[]))
+    else {
+        panic!("behind the head");
+    };
+    let found: Vec<String> = found.into_iter().map(|r| r.source_id).collect();
+    assert_eq!(found, ["z2", "b3"]);
 }
 
 /// A copy is held whole by sync only when every row of it is synced, its own line's and those
@@ -602,14 +929,111 @@ fn a_hosts_rows_before_its_first_node_go_with_its_branch(
     assert_eq!(rows, want);
 }
 
-/// With every row a node of the tree, a branch's rows are its path.
+/// A Codex patch's row hangs beside the line, from the call it patched: it goes with the
+/// branch that call is on, and is no head of its own.
 #[rstest]
-#[case::codex(CODEX)]
-#[case::opencode(OPENCODE)]
-#[case::claude_code(CC)]
-fn rows_for_a_branch_of_nodes_are_its_path(#[case] harness: HarnessKind) {
-    let analysis = analyse(harness, GROWN);
-    for head in analysis.heads() {
-        assert_eq!(analysis.rows_for(&head.source_id), analysis.path_to(&head.source_id));
-    }
+#[case::its_branch("r1", &["p0", "r0", "c1", "patch", "o1", "r1"])]
+#[case::the_other("r2", &["p0", "r0", "p2", "r2"])]
+fn a_patch_beside_the_line_goes_with_its_calls_branch(#[case] head: &str, #[case] want: &[&str]) {
+    let rows: &[Row<'static>] = &[
+        ("p0", None, 1, 0, Prompt),
+        ("r0", Some("p0"), 1, 1, Reply),
+        ("c1", Some("r0"), 1, 2, Tool),
+        ("patch", Some("c1"), 1, 3, Patched),
+        ("o1", Some("c1"), 1, 4, Tool),
+        ("r1", Some("o1"), 1, 5, Reply),
+        ("p2", Some("r0"), 2, 6, Prompt),
+        ("r2", Some("p2"), 2, 7, Reply),
+    ];
+    let analysis = analyse(CODEX, rows);
+    let mut heads: Vec<String> = tips(&analysis).into_iter().map(|(tip, _)| tip).collect();
+    heads.sort();
+    assert_eq!(heads, ["r1", "r2"]);
+    let got: Vec<&str> = analysis
+        .rows_for(&SourceId::from(head.to_owned()))
+        .iter()
+        .map(|m| m.source_id.as_ref())
+        .collect();
+    assert_eq!(got, want);
+}
+
+/// A Hermes session `/undo`ne on one host and gone on with. The undone turn, u2 and a2, hangs from
+/// a1 as a dead end. The new turn, from u3 on, hangs from a1 too. One host wrote both, so the
+/// session didn't diverge. A call of the new turn has two results: the second hangs from the call
+/// beside the first, a twig with nothing substantive.
+const UNDONE: &[Row<'static>] = &[
+    ("syn-title", None, 1, 0, Title),
+    ("u1", None, 1, 1, Prompt),
+    ("a1", Some("u1"), 1, 2, Reply),
+    ("u2", Some("a1"), 1, 3, Prompt),
+    ("a2", Some("u2"), 1, 4, Reply),
+    ("u3", Some("a1"), 1, 5, Prompt),
+    ("c3", Some("u3"), 1, 6, Tool),
+    ("t3", Some("c3"), 1, 7, Tool),
+    ("t3b", Some("c3"), 1, 8, Tool),
+    ("a3", Some("t3"), 1, 9, Reply),
+];
+
+/// The branch a harness resuming one branch alone keeps: the newest head's rows, the twig its
+/// path leaves out among them, the title with them, and none of the undone turn.
+#[rstest]
+fn a_branchs_rows_keep_its_twigs_and_leave_the_undone_turn() {
+    let analysis = analyse(HarnessKind::Hermes, UNDONE);
+    assert!(!analysis.diverged(), "a rewind on one host is no divergence");
+    let newest = analysis.heads()[0].source_id.clone();
+    assert_eq!(newest.as_ref(), "a3");
+    let ids = |rows: Vec<&Message>| -> Vec<String> {
+        rows.iter().map(|m| m.source_id.to_string()).collect()
+    };
+    assert_eq!(ids(analysis.path_to(&newest)), ["u1", "a1", "u3", "c3", "t3", "a3"]);
+    assert_eq!(ids(analysis.branch_rows(&newest)), [
+        "syn-title",
+        "u1",
+        "a1",
+        "u3",
+        "c3",
+        "t3",
+        "t3b",
+        "a3"
+    ]);
+    // The undone turn's own branch, and nothing of the new one.
+    assert_eq!(ids(analysis.branch_rows(&SourceId::from("a2".to_owned()))), [
+        "syn-title",
+        "u1",
+        "a1",
+        "u2",
+        "a2"
+    ]);
+    assert!(analysis.branch_rows(&SourceId::from("nope".to_owned())).is_empty());
+}
+
+/// A Kimi Code turn undone with nothing in its place: the undo marker hangs from the turn before
+/// it, so the session goes on from there and the withdrawn reply is no head.
+#[rstest]
+fn a_kimi_undo_without_a_replacement_withdraws_its_tip() {
+    let analysis = analyse(HarnessKind::Kimi, &[
+        ("p1", None, 1, 0, Prompt),
+        ("r1", Some("p1"), 1, 1, Reply),
+        ("p2", Some("r1"), 1, 2, Prompt),
+        ("r2", Some("p2"), 1, 3, Reply),
+        ("r2", Some("r1"), 1, 4, Undo),
+    ]);
+    assert_eq!(tips(&analysis), [(format!("{UNDO_PREFIX}r2"), 2)]);
+}
+
+/// Two Kimi Code turns undone one after the other: the first undo's marker hangs inside the range
+/// the second withdrew, so the session goes on from the first turn.
+#[rstest]
+fn consecutive_kimi_undos_withdraw_every_turn() {
+    let analysis = analyse(HarnessKind::Kimi, &[
+        ("p1", None, 1, 0, Prompt),
+        ("r1", Some("p1"), 1, 1, Reply),
+        ("p2", Some("r1"), 1, 2, Prompt),
+        ("r2", Some("p2"), 1, 3, Reply),
+        ("p3", Some("r2"), 1, 4, Prompt),
+        ("r3", Some("p3"), 1, 5, Reply),
+        ("r3", Some("r2"), 1, 6, Undo),
+        ("r2", Some("r1"), 1, 7, Undo),
+    ]);
+    assert_eq!(tips(&analysis), [(format!("{UNDO_PREFIX}r2"), 2)]);
 }

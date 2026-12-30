@@ -4,16 +4,15 @@ if not set -q ATUIN_SESSION; or test "$ATUIN_SHLVL" != "$SHLVL"
 end
 set --erase ATUIN_HISTORY_ID
 
-if not set -q __atuin_pty_proxy_owns_tty
+if not set -q __atuin_pty_proxy_owns_tty; and set -q ATUIN_PTY_PROXY_ACTIVE
     # The pty-proxy preamble also sets this variable, but make sure it's set here,
     # so a manually started proxy still functions when `pty_proxy.enabled` is false.
-    set -g __atuin_pty_proxy_owns_tty 0
-    if set -q ATUIN_PTY_PROXY_ACTIVE
-        set -l __atuin_pty_proxy_answer (atuin __internal pty-proxy-active 2>/dev/null)
-        set -l __atuin_pty_proxy_status $status
-        if test $__atuin_pty_proxy_status -eq 0; and test "$__atuin_pty_proxy_answer" = 1
-            set -g __atuin_pty_proxy_owns_tty 1
-        end
+    if not set -l __atuin_pty_proxy_answer (atuin __internal pty-proxy-active 2>/dev/null)
+        set -g __atuin_pty_proxy_owns_tty -1
+    else if test "$__atuin_pty_proxy_answer" = 0; or test "$__atuin_pty_proxy_answer" = 1
+        set -g __atuin_pty_proxy_owns_tty "$__atuin_pty_proxy_answer"
+    else
+        set -g __atuin_pty_proxy_owns_tty -1
     end
 end
 
@@ -50,7 +49,7 @@ end
 
 function _atuin_preexec --on-event fish_preexec
     if not test -n "$fish_private_mode"
-        set -g ATUIN_HISTORY_ID (ATUIN_SHELL=fish atuin history start --hook -- "$argv[1]" 2>/dev/null)
+        set -gx ATUIN_HISTORY_ID (ATUIN_SHELL=fish atuin history start --hook -- "$argv[1]" 2>/dev/null)
         _atuin_mark_output_start
     end
 end
@@ -189,7 +188,7 @@ function _atuin_search
     commandline -f repaint
 end
 
-# `atuin ai resume`: pick a captured AI coding-agent session. The result uses
+# `atuin threads resume`: pick a captured AI coding-agent session. The result uses
 # the same protocol as the history search: `__atuin_accept__:` runs it.
 function _atuin_ai_resume
     set -l keymap_mode
@@ -205,7 +204,7 @@ function _atuin_ai_resume
             set keymap_mode emacs
     end
 
-    set -l ATUIN_H (ATUIN_SHELL=fish ATUIN_QUERY=(commandline -b) atuin ai resume --shell-widget --keymap-mode=$keymap_mode $argv 3>&1 1>&2 2>&3 3>&- | string collect)
+    set -l ATUIN_H (ATUIN_SHELL=fish ATUIN_QUERY=(commandline -b) atuin threads resume --shell-widget --keymap-mode=$keymap_mode $argv 3>&1 1>&2 2>&3 3>&- | string collect)
     set -l ATUIN_STATUS $pipestatus[1]
 
     if test "$ATUIN_STATUS" -ne 0

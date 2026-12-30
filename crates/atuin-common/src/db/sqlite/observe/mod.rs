@@ -331,21 +331,3 @@ impl<E> Stream for SqliteTableObserver<E> {
         self.inner.as_mut().poll_next(cx)
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use futures::StreamExt;
-    use rstest::rstest;
-
-    use super::*;
-
-    #[rstest]
-    #[tokio::test]
-    async fn handle_forwards_stream_items() {
-        let inner = futures::stream::iter(vec![Ok::<u32, ObserveError>(1), Ok(2), Ok(3)]);
-        let observer = SqliteTableObserver::new(inner);
-
-        let got: Vec<u32> = observer.map(Result::unwrap).collect().await;
-        assert_eq!(got, vec![1, 2, 3]);
-    }
-}

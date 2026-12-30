@@ -1,0 +1,116 @@
+syntax = "proto3";
+
+package atuin.api.v1;
+
+import "atuin/api/v1/common.proto";
+import "buf/validate/validate.proto";
+import "google/protobuf/timestamp.proto";
+
+// Something a user lets anyone holding its link read, or the members of their organizations.
+message Share {
+  // Client-generated and unique. Not a secret: it names the share in its link, which opens it only
+  // with the link's token, or to the members of its organizations.
+  UuidV7 id = 1 [(buf.validate.field).required = true];
+  // Logically required.
+  ShareOwner owner = 2 [(buf.validate.field).required = true];
+  // What it shares. Logically required.
+  ShareTarget target = 3 [(buf.validate.field).required = true];
+  // When it was shared.
+  google.protobuf.Timestamp create_time = 4;
+  // Set only for its owner, who alone may change who it opens to or delete it.
+  ShareManagement management = 5;
+}
+
+// The user who shared a share.
+message ShareOwner {
+  // Their username now, which they can change.
+  string username = 1 [(buf.validate.field).string.min_len = 1];
+}
+
+// What only a share's owner sees of it.
+message ShareManagement {
+  // Opens the share, with its id, to anyone, signed in or not; unset while it has no link. A
+  // secret: whoever the owner hands it to can read the share.
+  optional string link_token = 1 [(buf.validate.field).string.min_len = 1];
+  // Deprecated: org threads are now owned by the organization rather than shared; always empty.
+  repeated string org_slugs = 2 [deprecated = true];
+}
+
+// Who a share opens to, beside its owner.
+message ShareAudience {
+  // Whether it has a link, which opens it to anyone holding the link's token. Must be true.
+  bool link = 1 [(buf.validate.field).bool.const = true];
+  // Deprecated: org threads are now owned by the organization rather than shared. Must be empty.
+  repeated string org_slugs = 2 [
+    deprecated = true,
+    (buf.validate.field).repeated = {
+      max_items: 100
+      unique: true
+      items: {
+        string: {
+          min_len: 1
+          not_contains: "\x00"
+        }
+      }
+    }
+  ];
+}
+
+// A share to open.
+message ShareRef {
+  // The share, as `Share.id` gives it.
+  UuidV7 id = 1 [(buf.validate.field).required = true];
+  // The share's link token, as `ShareManagement.link_token` gives it. Only its owner, and the
+  // members of its organizations, may leave it out.
+  optional string link_token = 2;
+}
+
+// What a share lets its readers read.
+message ShareTarget {
+  oneof target {
+    option (buf.validate.oneof).required = true;
+
+    // One thread and its subagents.
+    SharedThread thread = 1;
+    // Some of one thread's messages, and the subagents started among them.
+    ThreadExcerpt excerpt = 2;
+  }
+}
+
+// Some of the messages of one of the owner's threads, those its spans hold, and every thread
+// spawned from it as a subagent while a span ran, with all of that thread's messages and
+// subagents. Through an excerpt, the thread has no title, and its counts, usage, preview, last
+// reply and times describe only the messages the excerpt holds.
+message ThreadExcerpt {
+  option (buf.validate.message).cel = {
+    id: "thread_excerpt.not_whole"
+    message: "holds part of the thread; share a whole thread as a thread"
+    expression: "!(size(this.spans) == 1 && !has(this.spans[0].first) && !has(this.spans[0].last))"
+  };
+
+  // The thread, as `Thread.id` gives it.
+  UuidV7 thread_id = 1 [(buf.validate.field).required = true];
+  // In transcript order, apart: each span starts after the one before it ends.
+  repeated MessageSpan spans = 2 [(buf.validate.field).repeated = {
+    min_items: 1
+    max_items: 100
+  }];
+}
+
+// The messages of a thread from `first` through `last` in transcript order, by timestamp then by
+// id, including those stored after the span was shared.
+message MessageSpan {
+  // The first message, as `ThreadMessage.id` gives it; unset, the thread's first.
+  UuidV7 first = 1;
+  // The last message, as `ThreadMessage.id` gives it; unset, every message after `first`, as it
+  // is stored.
+  UuidV7 last = 2;
+}
+
+// One of the owner's threads, its messages as they are stored, and every thread spawned from it
+// as a subagent (`THREAD_PARENT_KIND_SUBAGENT`), and from those in turn. Its forks and
+// continuations are not shared.
+message SharedThread {
+  // The thread, as `Thread.id` gives it.
+  UuidV7 id = 1 [(buf.validate.field).required = true];
+}

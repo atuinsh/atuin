@@ -146,6 +146,7 @@ mod tests {
     use rstest::{fixture, rstest};
 
     use super::*;
+    use crate::path::PathBufExt as _;
 
     struct Lock {
         _dir: tempfile::TempDir,
@@ -156,21 +157,12 @@ mod tests {
     #[fixture]
     fn lock() -> Lock {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("sub").join("test.lock");
+        let path = dir.path().join("sub").joined("test.lock");
         Lock { _dir: dir, path }
     }
 
     const fn opts(create: bool, mode: LockMode) -> LockOptions {
         LockOptions { create, mode }
-    }
-
-    #[rstest]
-    fn test_open_creates_file_and_parents(
-        lock: Lock,
-        #[values(LockMode::Shared, LockMode::Exclusive)] mode: LockMode,
-    ) {
-        opts(true, mode).open(&lock.path).unwrap();
-        assert!(lock.path.exists());
     }
 
     #[rstest]

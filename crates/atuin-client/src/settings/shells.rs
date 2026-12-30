@@ -1,4 +1,7 @@
+use std::borrow::Cow;
+
 use atuin_common::filter::{self, OrFilter};
+use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 /// Controls which shells' commands are included in interactive search.
@@ -28,7 +31,7 @@ impl Shells {
     /// allocating; see [`ShellFilter::as_filter`].
     #[must_use]
     pub fn to_filter(&self) -> ShellFilter<'_> {
-        self.to_filter_with(|| std::env::var("ATUIN_SHELL").ok())
+        self.to_filter_with(|| atuin_common::env::var("ATUIN_SHELL").ok())
     }
 
     /// Like [`Self::to_filter`], but takes the current shell as a parameter.
@@ -77,6 +80,21 @@ impl ShellFilter<'_> {
     #[must_use]
     pub fn to_vec_filter(&self) -> OrFilter<Vec<String>> {
         self.as_filter().to_vec_filter()
+    }
+}
+
+impl JsonSchema for Shells {
+    fn schema_name() -> Cow<'static, str> {
+        "Shells".into()
+    }
+
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "anyOf": [
+                { "enum": ["all", "auto"] },
+                { "type": "array", "items": { "type": "string" } },
+            ],
+        })
     }
 }
 
@@ -147,16 +165,9 @@ mod tests {
         assert_eq!(result.as_ref().ok(), expected.as_ref(), "{result:?}");
     }
 
-    #[test]
-    fn all_and_the_empty_array_are_the_same_value() {
-        assert_eq!(parse(r#""all""#).unwrap(), parse("[]").unwrap());
-        assert_eq!(parse(r#""all""#).unwrap(), Shells::all());
-    }
-
     #[rstest]
     #[case::auto(Shells::Auto, r#""auto""#)]
     #[case::all(Shells::all(), r#""all""#)]
-    #[case::empty_array(fixed(&[]), r#""all""#)]
     #[case::array(fixed(&["zsh", "bash"]), r#"["bash", "zsh"]"#)]
     fn serialize(#[case] shells: Shells, #[case] expected: &str) {
         let toml = toml::Value::try_from(&shells).unwrap().to_string();
@@ -171,8 +182,6 @@ mod tests {
     #[case::fixed_bash_zsh(fixed(&["bash"]), Some("zsh"), &["bash"])]
     #[case::fixed_bash_unknown_zsh(fixed(&["bash", ""]), Some("zsh"), &["", "bash"])]
     #[case::fixed_bash_zsh_none(fixed(&["bash", "zsh"]), None, &["bash", "zsh"])]
-    #[case::fixed_empty_bash(fixed(&[]), Some("bash"), &[])]
-    #[case::fixed_empty_none(fixed(&[]), None, &[])]
     #[case::auto_empty(Shells::Auto, Some(""), &[])]
     fn to_filter(
         #[case] settings: Shells,

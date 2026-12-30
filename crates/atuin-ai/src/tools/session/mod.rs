@@ -1,8 +1,8 @@
-//! MCP tools over AI-agent sessions captured by the daemon: `atuin_ai_session_list`,
-//! `atuin_ai_session_search`, and `atuin_ai_session_read`.
+//! MCP tools for searching captured threads and messaging active agents.
 
 pub mod caller;
 pub mod list;
+pub mod live;
 pub mod read;
 pub mod search;
 
@@ -12,19 +12,20 @@ use std::path::{Path, PathBuf};
 use atuin_client::ai_session::{HarnessKind, HarnessSession, Session, SessionFilter};
 use atuin_client::settings::Settings;
 use atuin_common::harnesstools::session::ParentKind;
-use atuin_common::time::OffsetDateTimeExt;
+use atuin_common::path::PathBufExt as _;
+use atuin_common::time::DateTimeExt as _;
 use atuin_daemon::AiClient;
 use futures::{StreamExt, TryStreamExt};
+use jiff::tz::TimeZone;
 
 use crate::commands::session::{harness_name, one_line};
-use crate::tools::ToolOutcome;
 
-async fn connect(settings: &Settings) -> Result<AiClient, ToolOutcome> {
+async fn connect(settings: &Settings) -> Result<AiClient, String> {
     AiClient::from_settings(settings).await.map_err(|e| {
-        ToolOutcome::Error(format!(
-            "AI sessions are unavailable: could not connect to the Atuin daemon ({e}). Shell \
-             history search still works."
-        ))
+        format!(
+            "Threads are unavailable: could not connect to the Atuin daemon ({e}). Shell history \
+             search still works."
+        )
     })
 }
 
@@ -33,7 +34,7 @@ async fn connect(settings: &Settings) -> Result<AiClient, ToolOutcome> {
 pub async fn list_sessions(
     client: &mut AiClient,
     harness: Option<HarnessKind>,
-    updated_since: Option<time::OffsetDateTime>,
+    updated_since: Option<jiff::Timestamp>,
 ) -> Result<Vec<Session>, String> {
     let filter = SessionFilter {
         harness,
@@ -58,11 +59,11 @@ pub async fn list_sessions(
 /// project is, and `.` would silently match nearly everything, so that is an error.
 ///
 /// `None`, or a blank string (models often pass `""` for "no filter"), is no filter.
-fn resolve_cwd(cwd: Option<&str>) -> Result<Option<PathBuf>, ToolOutcome> {
+fn resolve_cwd(cwd: Option<&str>) -> Result<Option<PathBuf>, String> {
     let Some(cwd) = cwd.map(str::trim).filter(|c| !c.is_empty()) else {
         return Ok(None);
     };
-    let path = crate::tools::expand_path(cwd);
+    let path = PathBuf::from(shellexpand::tilde(cwd).into_owned());
     let joined = if path.is_absolute() {
         path
     } else {
@@ -71,12 +72,12 @@ fn resolve_cwd(cwd: Option<&str>) -> Result<Option<PathBuf>, ToolOutcome> {
             .ok()
             .filter(|dir| dir.parent().is_some() && home.as_ref().is_none_or(|home| dir != home));
         let Some(dir) = dir else {
-            return Err(ToolOutcome::Error(format!(
+            return Err(format!(
                 "cwd {cwd:?} is relative, but this MCP server was not started in a project \
                  directory, so it cannot be resolved. Pass the project's absolute path."
-            )));
+            ));
         };
-        dir.join(path)
+        dir.joined(path)
     };
     Ok(Some(normalise(&joined)))
 }
@@ -160,20 +161,19 @@ fn elsewhere_note<'a>(
 
 /// A subagent: a fragment of the session that spawned it, only meaningful as part of it. Not any
 /// session with a parent: forks and continuations have one too, and those are sessions a person
-/// ran. A parent of unknown kind (records captured before the kind was) counts as a subagent,
-/// the cautious reading, since most sessions with a parent are subagents.
+/// ran. A child of a kind this build does not know (a newer build's) is taken for one, as the
+/// sidecar does.
 fn is_subagent(s: &Session) -> bool {
-    s.parent.is_some()
-        && !matches!(s.parent_kind, Some(ParentKind::Fork | ParentKind::Continuation))
+    s.parent.is_some() && matches!(s.parent_kind, Some(ParentKind::Subagent) | None)
 }
 
-/// How a session relates to its parent, phrased to precede the parent's id.
+/// How a session relates to its parent, phrased to precede the parent's id. A kind this build
+/// does not know reads as a subagent, as in [`is_subagent`].
 const fn relation(kind: Option<ParentKind>) -> &'static str {
     match kind {
-        Some(ParentKind::Subagent) => "subagent of",
+        Some(ParentKind::Subagent) | None => "subagent of",
         Some(ParentKind::Fork) => "forked from",
         Some(ParentKind::Continuation) => "continues from",
-        None => "started from",
     }
 }
 
@@ -218,20 +218,19 @@ fn label(s: &Session) -> String {
         .map_or_else(String::new, |text| one_line(text, 120))
 }
 
-fn timestamp(ts: time::OffsetDateTime, offset: time::UtcOffset) -> String {
-    ts.checked_to_offset(offset)
-        .map_or_else(|| "unknown time".to_owned(), |local| local.display().ymd_hm().to_string())
+fn timestamp(ts: jiff::Timestamp, tz: &TimeZone) -> String {
+    tz.to_datetime(ts).display().ymd_hm().to_string()
 }
 
 /// The compact per-session line shared by list and search results:
 /// `[harness] <updated>  <atuin id>  (<n> msgs)` then the directory/branch and title on their own
 /// lines.
-fn render_session_summary(out: &mut String, index: usize, s: &Session, offset: time::UtcOffset) {
+fn render_session_summary(out: &mut String, index: usize, s: &Session, tz: &TimeZone) {
     let _ = writeln!(
         out,
         "{index}. [{}] {}  {}  ({} msgs)",
         harness_name(s.handle.harness),
-        timestamp(s.updated_at, offset),
+        timestamp(s.updated_at, tz),
         s.atuin_id,
         s.message_count,
     );
@@ -262,7 +261,7 @@ pub(super) mod fixtures {
     use atuin_client::ai_session::{HarnessKind, HarnessSession, NativeSessionId, Session};
     use atuin_common::harnesstools::session::Usage;
 
-    pub fn session(id: &str, cwd: Option<&str>, started: time::OffsetDateTime) -> Session {
+    pub fn session(id: &str, cwd: Option<&str>, started: jiff::Timestamp) -> Session {
         Session::builder()
             .handle(HarnessSession {
                 harness: HarnessKind::ClaudeCode,
@@ -285,7 +284,6 @@ mod tests {
 
     #[rstest]
     #[case::absolute("{root}/a/b/../c", "{root}/a/c")]
-    #[case::trailing_dot("{root}/a/./b", "{root}/a/b")]
     #[case::whitespace("  {root}/a/b  ", "{root}/a/b")]
     fn resolve_cwd_normalises(#[case] input: &str, #[case] want: &str) {
         // `/a` is only absolute on Unix; Windows needs a drive.
@@ -302,7 +300,7 @@ mod tests {
     fn resolve_cwd_expands_home() {
         let home = std::env::home_dir().unwrap();
         assert_eq!(resolve_cwd(Some("~")).ok().unwrap(), Some(home.clone()));
-        assert_eq!(resolve_cwd(Some("~/src/x")).ok().unwrap(), Some(home.join("src/x")));
+        assert_eq!(resolve_cwd(Some("~/src/x")).ok().unwrap(), Some(home.joined("src/x")));
     }
 
     #[rstest]
@@ -313,14 +311,13 @@ mod tests {
 
     #[rstest]
     #[case::subagent(Some(ParentKind::Subagent), true)]
-    #[case::unknown_kind(None, true)]
     #[case::fork(Some(ParentKind::Fork), false)]
     #[case::continuation(Some(ParentKind::Continuation), false)]
     fn subagents_are_children_not_known_to_be_forks(
         #[case] kind: Option<ParentKind>,
         #[case] subagent: bool,
     ) {
-        let mut s = fixtures::session("child", None, time::OffsetDateTime::UNIX_EPOCH);
+        let mut s = fixtures::session("child", None, jiff::Timestamp::UNIX_EPOCH);
         s.parent = Some(HarnessSession {
             harness: HarnessKind::Codex,
             session: NativeSessionId::from("p".to_owned()),
@@ -335,7 +332,6 @@ mod tests {
     #[case::subagent(Some(ParentKind::Subagent), "subagent of")]
     #[case::fork(Some(ParentKind::Fork), "forked from")]
     #[case::continuation(Some(ParentKind::Continuation), "continues from")]
-    #[case::unknown_kind(None, "started from")]
     fn relation_names_the_parent_kind(#[case] kind: Option<ParentKind>, #[case] want: &str) {
         assert_eq!(relation(kind), want);
     }
@@ -345,7 +341,7 @@ mod tests {
     #[rstest]
     fn a_summary_names_links_by_atuin_id() {
         let id = |n: u128| AtuinSessionId::from(uuid::Uuid::from_u128(n));
-        let mut s = fixtures::session("child", None, time::OffsetDateTime::UNIX_EPOCH);
+        let mut s = fixtures::session("child", None, jiff::Timestamp::UNIX_EPOCH);
         s.parent = Some(HarnessSession {
             harness: HarnessKind::ClaudeCode,
             session: NativeSessionId::from("p".to_owned()),
@@ -356,7 +352,7 @@ mod tests {
         s.child_atuin_ids = (3..8).map(id).collect();
 
         let mut out = String::new();
-        render_session_summary(&mut out, 1, &s, time::UtcOffset::UTC);
+        render_session_summary(&mut out, 1, &s, &TimeZone::UTC);
         assert!(out.contains(&format!("   forked from p (atuin id {})\n", id(1))), "{out}");
         assert!(out.contains(&format!("   root {}\n", id(2))), "{out}");
         assert!(
@@ -369,14 +365,14 @@ mod tests {
         s.parent_atuin_id = None;
         s.child_atuin_ids.clear();
         let mut out = String::new();
-        render_session_summary(&mut out, 1, &s, time::UtcOffset::UTC);
+        render_session_summary(&mut out, 1, &s, &TimeZone::UTC);
         assert!(out.contains("   forked from p\n"), "{out}");
         assert!(!out.contains("root ") && !out.contains("children "), "{out}");
     }
 
     #[rstest]
     fn a_root_that_is_the_parent_is_named_once() {
-        let mut s = fixtures::session("child", None, time::OffsetDateTime::UNIX_EPOCH);
+        let mut s = fixtures::session("child", None, jiff::Timestamp::UNIX_EPOCH);
         s.parent_atuin_id = Some(AtuinSessionId::from(uuid::Uuid::from_u128(1)));
         s.root_atuin_id = s.parent_atuin_id;
         assert!(link_lines(&s).is_empty());
@@ -384,7 +380,7 @@ mod tests {
 
     #[rstest]
     fn elsewhere_note_puts_the_same_project_first() {
-        let at = |cwd: &str| fixtures::session("s", Some(cwd), time::OffsetDateTime::UNIX_EPOCH);
+        let at = |cwd: &str| fixtures::session("s", Some(cwd), jiff::Timestamp::UNIX_EPOCH);
         let others = [
             at("/work/atuin/crates"),
             at("/Users/e/scratch"),

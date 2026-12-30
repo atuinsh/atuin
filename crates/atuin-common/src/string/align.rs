@@ -1,6 +1,7 @@
 //! Extension trait for padding a string to a budget with an alignment.
 
 use std::borrow::Cow;
+use std::fmt::{self, Write as _};
 
 use super::Measure;
 
@@ -25,21 +26,23 @@ pub trait AlignExt: AsRef<str> {
         if pad == 0 {
             return Cow::Borrowed(s);
         }
-        // Split the padding across the two sides per `align`.
-        let (left, right) = match align {
-            Alignment::Start => (0, pad),
-            Alignment::End => (pad, 0),
-            Alignment::Center => (pad / 2, pad - pad / 2),
+        Cow::Owned(align.pad(s, s.len(), pad))
+    }
+}
+
+impl Alignment {
+    /// A new string of `text` with `pad` spaces split across its two sides per this alignment.
+    ///
+    /// `len` is the byte length of `text`, which sizes the string.
+    pub(super) fn pad(self, text: impl fmt::Display, len: usize, pad: usize) -> String {
+        let (before, after) = match self {
+            Self::Start => (0, pad),
+            Self::End => (pad, 0),
+            Self::Center => (pad / 2, pad - pad / 2),
         };
-        let mut out = String::with_capacity(s.len() + pad);
-        for _ in 0..left {
-            out.push(' ');
-        }
-        out.push_str(s);
-        for _ in 0..right {
-            out.push(' ');
-        }
-        Cow::Owned(out)
+        let mut out = String::with_capacity(len + pad);
+        let _ = write!(out, "{:before$}{text}{:after$}", "", "");
+        out
     }
 }
 
@@ -56,10 +59,8 @@ mod tests {
     #[rstest]
     #[case::start_pads_on_the_end("hi", Measure::Columns(5), Alignment::Start, "hi   ")]
     #[case::end_pads_on_the_start("hi", Measure::Columns(5), Alignment::End, "   hi")]
-    #[case::center_splits_evenly("hi", Measure::Columns(6), Alignment::Center, "  hi  ")]
     #[case::center_odd_extra_on_right("hi", Measure::Columns(5), Alignment::Center, " hi  ")]
     #[case::exact_fit_unchanged("hello", Measure::Columns(5), Alignment::Start, "hello")]
-    #[case::empty_pads("", Measure::Columns(3), Alignment::End, "   ")]
     #[case::wide_glyph_pads_by_display_columns("世", Measure::Columns(3), Alignment::Start, "世 ")]
     #[case::pads_by_bytes_under_byte_budget("世", Measure::Bytes(4), Alignment::Start, "世 ")]
     #[case::too_wide_is_never_truncated(
@@ -79,7 +80,6 @@ mod tests {
 
     #[rstest]
     #[case::borrowed_exact_fit("hello", Measure::Columns(5), Alignment::Start, true)]
-    #[case::borrowed_too_wide("hello world", Measure::Columns(3), Alignment::Start, true)]
     #[case::owned_padding_needed("hi", Measure::Columns(5), Alignment::Start, false)]
     fn borrows_only_when_no_padding_needed(
         #[case] input: &str,

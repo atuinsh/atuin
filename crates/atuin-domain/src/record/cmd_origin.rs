@@ -22,7 +22,7 @@ impl<T: Into<String>> CmdHost<T> {
 
 impl CmdHost<String> {
     pub fn probe_current() -> Self {
-        std::env::var("ATUIN_HOST_NAME")
+        atuin_common::env::var("ATUIN_HOST_NAME")
             .ok()
             .or_else(|| whoami::hostname().ok())
             .map(Self)
@@ -60,7 +60,7 @@ impl<T: Into<String>> CmdUser<T> {
 
 impl CmdUser<String> {
     pub fn probe_current() -> Self {
-        std::env::var("ATUIN_HOST_USER")
+        atuin_common::env::var("ATUIN_HOST_USER")
             .ok()
             .or_else(|| whoami::username().ok())
             .map(Self)
@@ -174,10 +174,16 @@ impl TryFrom<String> for CmdOrigin {
     }
 }
 
-impl TryFrom<&str> for CmdOrigin {
-    type Error = CmdOriginParseError;
+impl std::str::FromStr for CmdOrigin {
+    type Err = CmdOriginParseError;
 
-    fn try_from(value: &str) -> Result<Self, Self::Error> {
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
         Self::try_from(value.to_string())
+    }
+}
+
+impl serde::Serialize for CmdOrigin {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
     }
 }

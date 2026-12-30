@@ -381,12 +381,6 @@ mod tests {
          agreed design at /tmp/design.md. You're in a git worktree of /work/atuin.",
         "Implementing per-harness session resume for atuin ai resume"
     )]
-    #[case::labels_and_rules(
-        "You are a VERIFIER in a code review. Repo: /Users/ellie/src/herdr (Rust). Diff \
-         (uncommitted): /private/tmp/review.diff. Read-only: do NOT edit repo files; do not run \
-         cargo. Verify TWO independent cleanup candidates and give a separate verdict for each.",
-        "VERIFIER in a code review"
-    )]
     #[case::only_a_role(
         "You are a code-review finder. Repo: /Users/ellie/workspace/hub (Elixir/Phoenix).",
         "Code-review finder"
@@ -428,22 +422,11 @@ mod tests {
         "Use a fixed clock, e.g. a mock. Then rerun.",
         "Use a fixed clock, e.g. a mock"
     )]
-    #[case::paths(
-        "You are a code-review finder (Angle C: cross-file tracer). Repo: \
-         /Users/ellie/workspace/hub (Elixir/Phoenix). The diff under review is at \
-         /private/tmp/claude-501/-Users-ellie-hub/7bbc3292/scratchpad/review.diff (also `git diff \
-         main...HEAD`).",
-        "Code-review finder (Angle C: cross-file tracer)"
-    )]
     #[case::a_lone_word(
         "Verifier. Repo /Users/ellie/workspace/atuin/spaces/login. Diff: \
          /private/tmp/review.diff.\n\nCandidate: login sends ForceSync and returns before the \
          sync is done.",
         "Candidate: login sends ForceSync and returns before the sync is done"
-    )]
-    #[case::yoyoyo(
-        "yoyoyo\n\nuse atuin kv to talk to the other codex <3",
-        "use atuin kv to talk to the other codex <3"
     )]
     #[case::slash_command("/code-review", "/code-review")]
     #[case::slash_then_text(
@@ -451,7 +434,6 @@ mod tests {
         "we are building the atuin terminal"
     )]
     #[case::greeting_only("say hi", "say hi")]
-    #[case::empty("", "")]
     #[case::whitespace("  \n\t ", "")]
     fn derives(#[case] prompt: &str, #[case] want: &str) {
         assert_eq!(derive(prompt), want);

@@ -45,8 +45,8 @@ atuin search --delete "^curl https://internal"
 You can combine `--delete` with any search filter:
 
 ```shell
-# Delete all failed commands run from a specific directory
-atuin search --delete --exit 1 --cwd /home/user/experiments
+# Delete the failed make commands that ran in a specific directory
+atuin search --delete --exit 1 --cwd /home/user/experiments make
 
 # Delete commands matching a pattern that ran before a certain date
 atuin search --delete --before "2024-01-01" "^tmp-script"
@@ -56,7 +56,21 @@ atuin search --delete --exit 0 --after "yesterday 3pm" cargo
 ```
 
 !!! warning
-    `--delete` requires a query or filter. It won't run without one. This is intentional to prevent accidental bulk deletion.
+    `--delete` requires a query, or `--limit` to delete only the newest entries. Filters such as `--exit` don't replace the query. This is intentional to prevent accidental bulk deletion.
+
+### Deleting the most recent entries
+
+Pass `--limit` to delete only the newest matches. Pass `--offset` to keep the newest matches and delete the ones before them. These windows count every history entry, so they require `--include-duplicates`. A search with `--include-duplicates` then lists the same entries that `--delete` removes.
+
+```shell
+# Step 1: preview - list the 3 most recent entries
+atuin search --limit 3 --include-duplicates
+
+# Step 2: delete them
+atuin search --delete --limit 3 --include-duplicates
+```
+
+With `--limit`, `--delete` doesn't need a query. The window leaves out the `atuin search --delete` command itself. Commands that you run between the preview and the delete take places in the window, and the preview command can be one of them.
 
 ## Deleting all history
 
@@ -67,7 +81,7 @@ atuin search --delete-it-all
 ```
 
 !!! danger
-    This deletes every entry in your local history database. It can't be combined with a query or filters. This action is irreversible.
+    This deletes every entry in your local history database. It can't be combined with a query, `--limit` or `--offset`. This action is irreversible.
 
 ### Starting fresh with sync
 
@@ -79,14 +93,13 @@ The cleaner approach is to delete your sync account and start over:
 # Delete your sync account and all server-side data
 atuin account delete
 
-# Register a new account
-atuin register
-
-# Import your shell history fresh (optional)
-atuin import auto
+# Sign in to Atuin Cloud with a new account
+atuin setup --sync cloud
 ```
 
-This leaves no leftover records on the server. Your other machines can then register with the new account and start fresh too.
+Setup opens your browser, where you can create the new account. If Atuin has no history on this machine, setup also imports your shell history fresh. On a self-hosted server, run `atuin register` to create the new account instead.
+
+This leaves no leftover records on the server. Your other machines can then sign in to the new account with `atuin setup --sync cloud` and start fresh too.
 
 !!! tip
     If you only want to delete specific entries and keep the rest, `atuin search --delete` is the right tool. The account reset approach is only better when you want to wipe everything and start over.
@@ -160,7 +173,7 @@ This removes your account and all synchronized history from the server. **Local 
 | Delete one entry (TUI) | ++ctrl+o++ then ++ctrl+d++, or ++ctrl+a++ then ++d++ |
 | Delete entries by query | `atuin search --delete <query>` |
 | Delete all history | `atuin search --delete-it-all` |
-| Start fresh (with sync) | `atuin account delete` then re-register |
+| Start fresh (with sync) | `atuin account delete` then `atuin setup --sync cloud` |
 | Remove filtered entries | `atuin history prune` |
 | Remove undecryptable local store records | `atuin store verify` then `atuin store purge` |
 | Remove duplicates | `atuin history dedup --before <date> --dupkeep <n>` |

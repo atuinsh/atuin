@@ -2,6 +2,999 @@
 
 All notable changes to this project will be documented in this file.
 
+## 18.30.0
+
+### Upgrade Notes
+
+- After this version has opened your history, 18.29.0 can't open it anymore. If you might want to go back, first back up your Atuin data directory.
+- `%`, `_`, `*`, `?` and `[` match literally in fulltext and fuzzy search. For patterns, use a regex such as `r/^git (push|pull)/`.
+- `atuin search` rejects `--limit 0`, and negative values of `--limit` and `--offset`. To get every match, leave `--limit` out.
+- `[threads.resume]` templates now expand `~` and environment variables. If a template needs a literal `$`, as in `sh -c '... "$1"'`, put it in single quotes. A variable that isn't set is an error, unless you give it a default such as `${VAR:-default}`.
+- You can log in to Atuin Hub with an API token, for example on a server or in CI: `atuin login --token - < token.txt`, or set `ATUIN_API_TOKEN`. You still need your encryption key. A token gives full access to your account and doesn't expire, so keep it secret.
+
+
+### Bug Fixes
+
+- *(atuin-pty-proxy)* Restore Ghostty zsh integration inside the PTY proxy ([#4556](https://github.com/atuinsh/atuin/issues/4556))
+- *(common)* Lock SQLite migrations across processes ([#4736](https://github.com/atuinsh/atuin/issues/4736))
+- *(doctor)* Report the configured sync target in auth_state ([#5072](https://github.com/atuinsh/atuin/issues/5072))
+- *(hooks)* Support native Copilot tool events ([#5073](https://github.com/atuinsh/atuin/issues/5073))
+- *(login)* Ignore an empty ATUIN_API_TOKEN ([#5104](https://github.com/atuinsh/atuin/issues/5104))
+- *(pty-proxy)* Keep Ghostty's Zsh integration off if it was off ([#5103](https://github.com/atuinsh/atuin/issues/5103))
+- *(resume)* Expand shell syntax in resume templates ([#4984](https://github.com/atuinsh/atuin/issues/4984))
+- *(search)* Match `[`, `*` and `?` literally in uppercase terms ([#5024](https://github.com/atuinsh/atuin/issues/5024))
+- *(search)* Keep every match when paging a fuzzy search ([#5099](https://github.com/atuinsh/atuin/issues/5099))
+- *(threads)* Keep the summary and conversation when continuing a long thread in another agent ([#5044](https://github.com/atuinsh/atuin/issues/5044))
+- *(threads)* Capture Antigravity Desktop and Gemini for Mac sessions ([#5056](https://github.com/atuinsh/atuin/issues/5056))
+- *(threads)* Close a damaged database before replacing it on Windows
+- *(threads)* Limit how deep a Codex exec script can nest ([#5081](https://github.com/atuinsh/atuin/issues/5081))
+- *(threads)* Resolve a session id without listing every session ([#4935](https://github.com/atuinsh/atuin/issues/4935))
+- *(threads)* Limit redaction by size, not by time ([#5094](https://github.com/atuinsh/atuin/issues/5094))
+- *(threads)* Replace a smolqlite database whose schema is damaged ([#5097](https://github.com/atuinsh/atuin/issues/5097))
+- *(threads)* Wait for a VACUUM before recovering threads ([#5100](https://github.com/atuinsh/atuin/issues/5100))
+- *(threads)* Match nothing when a search has only punctuation ([#5102](https://github.com/atuinsh/atuin/issues/5102))
+- *(watchers)* Fall back to polling when file notifications fail ([#5054](https://github.com/atuinsh/atuin/issues/5054))
+- *(windows)* Give release builds an 8 MiB stack ([#5105](https://github.com/atuinsh/atuin/issues/5105))
+- *(zsh)* Set the session id before Zsh 5.3 ([#5101](https://github.com/atuinsh/atuin/issues/5101))
+- Stack overflow on Windows ([#5062](https://github.com/atuinsh/atuin/issues/5062))
+- Daemon autostart on Windows blocking first command ([#4328](https://github.com/atuinsh/atuin/issues/4328))
+- Support macOS 12 and stop editing smolqlite's checkpoints ([#5076](https://github.com/atuinsh/atuin/issues/5076))
+- Exit quietly when the reader of stdout goes away ([#5108](https://github.com/atuinsh/atuin/issues/5108))
+
+
+### Documentation
+
+- *(threads)* Put the installer and quickstart on the Threads page
+- Give shell history and Atuin Threads separate quickstarts ([#5036](https://github.com/atuinsh/atuin/issues/5036))
+- Leave Atuin Hub out of public docs until general availability ([#5038](https://github.com/atuinsh/atuin/issues/5038))
+
+
+### Features
+
+- *(login)* Log in to Atuin Hub with an API token ([#5095](https://github.com/atuinsh/atuin/issues/5095))
+- *(search)* Add --filter-modes for ordered multi-mode history search ([#3535](https://github.com/atuinsh/atuin/issues/3535))
+- *(search)* Support passing `--limit` to `atuin search --delete` ([#3184](https://github.com/atuinsh/atuin/issues/3184))
+- *(threads)* Replace SQLite FTS with a rebuildable Tantivy index ([#5011](https://github.com/atuinsh/atuin/issues/5011))
+- *(threads)* Sync personal thread and message deletions ([#5053](https://github.com/atuinsh/atuin/issues/5053))
+- *(threads)* Let active agents message each other locally ([#5055](https://github.com/atuinsh/atuin/issues/5055))
+- *(threads)* Support Kimi Code sessions ([#5040](https://github.com/atuinsh/atuin/issues/5040))
+
+
+### Miscellaneous Tasks
+
+- Refresh stable docs without cutting a CLI release ([#5037](https://github.com/atuinsh/atuin/issues/5037))
+- Abort on panic in the released client ([#5078](https://github.com/atuinsh/atuin/issues/5078))
+- Bump openssl-src to 400.1.1 and notify to 9.0.1 ([#5107](https://github.com/atuinsh/atuin/issues/5107))
+
+
+### Performance
+
+- *(bash)* Generate UUIDv7 ATUIN_SESSION in-shell on Bash 5.1+ ([#5084](https://github.com/atuinsh/atuin/issues/5084))
+- *(client)* Speed up live history count and user-filtered search ([#5028](https://github.com/atuinsh/atuin/issues/5028))
+- *(client)* Stop directory and session searches from rescanning their rows ([#5082](https://github.com/atuinsh/atuin/issues/5082))
+- *(daemon)* Build the fuzzy search at opt-level "s" ([#5106](https://github.com/atuinsh/atuin/issues/5106))
+- *(record)* Avoid full index scan in sqlite status ([#4998](https://github.com/atuinsh/atuin/issues/4998))
+- *(release)* Optimise cold crates for size ([#5083](https://github.com/atuinsh/atuin/issues/5083))
+- *(search)* Show recent commands as they load ([#5043](https://github.com/atuinsh/atuin/issues/5043))
+- *(search)* Find the shortest fuzzy match without a prefix table ([#5057](https://github.com/atuinsh/atuin/issues/5057))
+- *(search)* Avoid rescanning overlapping fuzzy matches ([#5059](https://github.com/atuinsh/atuin/issues/5059))
+- *(threads)* Reclaim free pages after large sidecar migrations ([#5010](https://github.com/atuinsh/atuin/issues/5010))
+- *(threads)* Build the harness tools' blocking and watcher code once
+- *(threads)* Index turn ids only on rows that have one ([#4972](https://github.com/atuinsh/atuin/issues/4972))
+- *(threads)* Store model calls without a rowid ([#4976](https://github.com/atuinsh/atuin/issues/4976))
+- *(zsh)* Generate UUIDv7 ATUIN_SESSION in-shell ([#5091](https://github.com/atuinsh/atuin/issues/5091))
+- Stop exporting symbols from the macOS binary ([#5074](https://github.com/atuinsh/atuin/issues/5074))
+
+
+### Refactor
+
+- *(deps)* Bump debian from bookworm-20261123-slim to bookworm-20261218-slim ([#5070](https://github.com/atuinsh/atuin/issues/5070))
+
+
+### Testing
+
+- *(wrapped)* Fix player tests under cargo test --release and one test thread ([#5050](https://github.com/atuinsh/atuin/issues/5050))
+
+
+### Bench
+
+- *(client)* Search the history database ([#5096](https://github.com/atuinsh/atuin/issues/5096))
+- *(daemon)* Fuzzy search with criterion and CodSpeed ([#5085](https://github.com/atuinsh/atuin/issues/5085))
+- Result ranking, history records and encryption ([#5086](https://github.com/atuinsh/atuin/issues/5086))
+
+
+## 18.29.0
+
+### Bug Fixes
+
+- *(common)* Retry opening database when locked by another connection ([#5006](https://github.com/atuinsh/atuin/issues/5006))
+- *(daemon)* Keep history available while the threads database migrates ([#5014](https://github.com/atuinsh/atuin/issues/5014))
+- *(history)* ANALYZE on rebuild ([#5012](https://github.com/atuinsh/atuin/issues/5012))
+- *(mcp)* Forward complete thread results and capture OpenCode tool errors ([#4968](https://github.com/atuinsh/atuin/issues/4968))
+- *(mcp)* Search threads selectively and bound transcript pages
+- *(mcp)* Recover from daemon version mismatches without dropping the session ([#4981](https://github.com/atuinsh/atuin/issues/4981))
+- *(search)* Rank exact terms above spread-out fuzzy matches ([#5019](https://github.com/atuinsh/atuin/issues/5019))
+- *(setup)* Warn when an agent's existing MCP server can't be updated ([#4979](https://github.com/atuinsh/atuin/issues/4979))
+- *(threads)* Keep messages written after a delete from looking idle ([#5022](https://github.com/atuinsh/atuin/issues/5022))
+- *(threads)* Truncate the WAL once readers let go of it ([#5021](https://github.com/atuinsh/atuin/issues/5021))
+
+
+### Documentation
+
+- *(atuin)* Fix Vale spelling error in the MCP guide
+- *(readme)* Introduce shell history and Atuin Threads side by side ([#5009](https://github.com/atuinsh/atuin/issues/5009))
+
+
+### Features
+
+- *(daemon)* Native Atuin Interrupt engine in atuin-daemon
+- *(threads)* Add atuin threads setup to connect MCP, install the mod and import conversations ([#5000](https://github.com/atuinsh/atuin/issues/5000))
+- *(threads)* Compress message content with smolqlite ([#4957](https://github.com/atuinsh/atuin/issues/4957))
+- *(threads)* Runtime feature-flag smolqlite ([#5020](https://github.com/atuinsh/atuin/issues/5020))
+
+
+### Miscellaneous Tasks
+
+- Run macOS jobs on Buildkite hosted queues again ([#4985](https://github.com/atuinsh/atuin/issues/4985))
+- Say "in `PATH`" instead of "on `PATH`" ([#4980](https://github.com/atuinsh/atuin/issues/4980))
+
+
+### Performance
+
+- *(mcp,hub)* Use buffered I/O when writing to tool cache ([#5003](https://github.com/atuinsh/atuin/issues/5003))
+- *(threads)* Drop the unused index on message ids ([#4975](https://github.com/atuinsh/atuin/issues/4975))
+
+
+### Refactor
+
+- *(client)* Add/improve time range parsing utilities ([#4971](https://github.com/atuinsh/atuin/issues/4971))
+- *(deps)* Bump interim from 0.2.1 to 0.2.3 ([#4993](https://github.com/atuinsh/atuin/issues/4993))
+- *(deps)* Bump prost-types from 0.14.3 to 0.14.6 ([#4992](https://github.com/atuinsh/atuin/issues/4992))
+- *(deps)* Bump sqlx from 0.9.0 to 0.9.1 ([#4995](https://github.com/atuinsh/atuin/issues/4995))
+
+
+### Testing
+
+- Trim redundant tests ([#5017](https://github.com/atuinsh/atuin/issues/5017))
+
+
+### Build
+
+- *(deps)* Bump serde to 1.0.230 ([#5016](https://github.com/atuinsh/atuin/issues/5016))
+
+
+## 18.28.0
+
+### Bug Fixes
+
+- *(bash)* Silence stty error when stdin isn't a terminal ([#4950](https://github.com/atuinsh/atuin/issues/4950))
+- *(hermes)* Emit usage rows for cache_write and reasoning tokens ([#4929](https://github.com/atuinsh/atuin/issues/4929))
+- *(login)* Hide the encryption key while it is typed ([#4967](https://github.com/atuinsh/atuin/issues/4967))
+- *(opencode)* Handle pre-1.3 imports, untitled v2 sessions, and JSONC MCP configs ([#4921](https://github.com/atuinsh/atuin/issues/4921))
+- *(sync)* Index gaps result in repeated uploads of the same record ([#4953](https://github.com/atuinsh/atuin/issues/4953))
+- *(threads)* Ordering of rows with the same timestamp ([#4946](https://github.com/atuinsh/atuin/issues/4946))
+- *(threads)* Checkpoint 16 KiB-page sidecars as often as 4 KiB ones ([#4966](https://github.com/atuinsh/atuin/issues/4966))
+- *(wrapped)* Show oldest and youngest habits for ages in the middle ([#4948](https://github.com/atuinsh/atuin/issues/4948))
+- Cli command errors being printed twice ([#4943](https://github.com/atuinsh/atuin/issues/4943))
+
+
+### Features
+
+- *(ai)* Capture and resume Grok Build 2.0 unified sessions ([#4909](https://github.com/atuinsh/atuin/issues/4909))
+- *(client)* Replace atuin.lua's orgs with one org that may be a function ([#4947](https://github.com/atuinsh/atuin/issues/4947))
+- *(common)* Report available disk space ([#4949](https://github.com/atuinsh/atuin/issues/4949))
+- *(mcp)* Add a setting to turn off the feedback tool ([#4960](https://github.com/atuinsh/atuin/issues/4960))
+- Reset your account and start over with a new key ([#4886](https://github.com/atuinsh/atuin/issues/4886))
+
+
+### Miscellaneous Tasks
+
+- Exclude screenshot requirement from greptile rules ([#4952](https://github.com/atuinsh/atuin/issues/4952))
+
+
+### Performance
+
+- *(threads)* Reduce future threads.db usage by 3%. ([#4964](https://github.com/atuinsh/atuin/issues/4964))
+- *(threads)* Save 8.8% of storage in threads.db via binary UUIDs ([#4958](https://github.com/atuinsh/atuin/issues/4958))
+
+
+### Refactor
+
+- *(common)* Add `shell::login_shell_name` ([#4944](https://github.com/atuinsh/atuin/issues/4944))
+- *(deps)* Bump notify from 8.2.0 to 8.2.2 ([#4899](https://github.com/atuinsh/atuin/issues/4899))
+- *(deps)* Bump tree-sitter from 0.27.0 to 0.27.2 ([#4898](https://github.com/atuinsh/atuin/issues/4898))
+- *(deps)* Bump indicatif from 0.18.4 to 0.18.6 ([#4896](https://github.com/atuinsh/atuin/issues/4896))
+
+
+## 18.27.0
+
+### Bug Fixes
+
+- *(amp)* Map summary and redacted thinking blocks in push plugin ([#4919](https://github.com/atuinsh/atuin/issues/4919))
+- *(common)* Split FTS5 match terms at NUL bytes ([#4871](https://github.com/atuinsh/atuin/issues/4871))
+- *(copilot)* Keep interleaved call usage and match patches by path ([#4920](https://github.com/atuinsh/atuin/issues/4920))
+- *(daemon)* Recognize `sh.brew.` Homebrew service labels ([#4872](https://github.com/atuinsh/atuin/issues/4872))
+- *(daemon)* Retry loading the search index on failure ([#4884](https://github.com/atuinsh/atuin/issues/4884))
+- *(hooks)* Support Claude Code PowerShell tool ([#4828](https://github.com/atuinsh/atuin/issues/4828))
+- *(nu)* Avoid multiline keybinding commands ([#3880](https://github.com/atuinsh/atuin/issues/3880))
+- *(pty-proxy)* Skip fish pty-proxy exec when invoked with -c, -C, or script ([#4879](https://github.com/atuinsh/atuin/issues/4879))
+- *(pty-proxy)* Percent-decode a `unix://` REX_SERVER path ([#4903](https://github.com/atuinsh/atuin/issues/4903))
+- *(pty-proxy)* Never replace the shell in a Rex terminal ([#4911](https://github.com/atuinsh/atuin/issues/4911))
+- *(search)* Show ultracompact prompt for empty results ([#3588](https://github.com/atuinsh/atuin/issues/3588))
+- *(wrapped)* Show the logotype in VS Code with its images off
+- *(wrapped-gfx)* Match the cell film's top command titles and Escape in the game
+- *(wrapped-gfx)* Keep collage art whole on big grids
+- *(wrapped-gfx)* Play the cell film where the shader film would look or play badly
+- *(wrapped-gfx)* Play the gfx film only in known-good terminals
+- *(wrapped-gfx)* Refuse a tmux pane with several clients in gfx mode
+- *(xonsh)* Ignore empty $ATUIN_HISTORY_ID in postcommand ([#3562](https://github.com/atuinsh/atuin/issues/3562))
+- Retry transient record upload failures ([#3956](https://github.com/atuinsh/atuin/issues/3956))
+- Create output dir (if not exists) for `gen_completions` command ([#3519](https://github.com/atuinsh/atuin/issues/3519))
+- Honour store_failed for negative exit codes and daemon mode ([#3495](https://github.com/atuinsh/atuin/issues/3495))
+
+
+### Documentation
+
+- *(search)* What's new notes for 18.27.0 ([#4922](https://github.com/atuinsh/atuin/issues/4922))
+- *(threads)* Fix statement about Vibe's hooks ([#4890](https://github.com/atuinsh/atuin/issues/4890))
+- Require screenshots in pull requests that change the UI
+
+
+### Features
+
+- *(pty-proxy)* Read a Rex tab's output from Rex instead of proxying ([#4885](https://github.com/atuinsh/atuin/issues/4885))
+- *(threads)* Interpret `since` durations in `atuin_threads_list` as "ago" ([#4873](https://github.com/atuinsh/atuin/issues/4873))
+- *(wrapped-gfx)* Play atuin wrapped with GPU shaders over kitty graphics and sixel
+- *(wrapped-gfx)* Draw kitty frames at the window's own pixels
+- Add native mcfly import support ([#2847](https://github.com/atuinsh/atuin/issues/2847))
+- Revamped end-of-year summary ([#4915](https://github.com/atuinsh/atuin/issues/4915))
+
+
+### Miscellaneous Tasks
+
+- Remove dead dotfiles, AI-agent, and unused helper code ([#4894](https://github.com/atuinsh/atuin/issues/4894))
+- Run macOS jobs on the atuin-mac-small queue ([#4910](https://github.com/atuinsh/atuin/issues/4910))
+- Build the Cachix-pushing macOS Nix build on hosted macos-large ([#4913](https://github.com/atuinsh/atuin/issues/4913))
+
+
+### Performance
+
+- *(deps)* Drop zstd's and tiny-bip39's unused default features
+- *(history)* Lazily compile secret regexes and filter start in daemon ([#4907](https://github.com/atuinsh/atuin/issues/4907))
+- *(search)* Highlight PowerShell on Windows only
+- *(threads)* Speed up thread search and resume picker
+
+
+### Refactor
+
+- *(ai)* Make tool argument errors generic across tool definitions ([#4892](https://github.com/atuinsh/atuin/issues/4892))
+- *(common)* Move shared helpers into atuin-common ([#4875](https://github.com/atuinsh/atuin/issues/4875))
+- *(common)* Replace `duration_schema` bool with enum ([#4891](https://github.com/atuinsh/atuin/issues/4891))
+- *(common)* Add `process::is_alive_u32` ([#4893](https://github.com/atuinsh/atuin/issues/4893))
+- *(daemon)* Group services into a struct, and stop components when startup fails ([#4880](https://github.com/atuinsh/atuin/issues/4880))
+- *(daemon)* Move output capture's GC and flusher into modules ([#4881](https://github.com/atuinsh/atuin/issues/4881))
+- *(deps)* Bump palette from 0.7.6 to 0.7.7 ([#4900](https://github.com/atuinsh/atuin/issues/4900))
+- *(hooks)* Split JSON hook edits into reusable steps ([#4877](https://github.com/atuinsh/atuin/issues/4877))
+- *(hooks)* Replace string harness name with `AnyHarness` ([#4878](https://github.com/atuinsh/atuin/issues/4878))
+- *(secrets)* Add `BuiltinSecrets` enum and read the clock less ([#4876](https://github.com/atuinsh/atuin/issues/4876))
+- *(setup)* Split code into separate modules/functions, replace bool params with enums ([#4882](https://github.com/atuinsh/atuin/issues/4882))
+- *(test)* Fix macOS clippy warning in `e2e_ai_resume_picker` ([#4889](https://github.com/atuinsh/atuin/issues/4889))
+
+
+## 18.26.0
+
+### Bug Fixes
+
+- *(agent-integration)* Avoid race conditions and better rendering
+- *(ai)* Link Antigravity workflow subagents to their parent ([#4864](https://github.com/atuinsh/atuin/issues/4864))
+- *(ai-harness)* Call `atuin hub unshare` and `atuin hub share`
+- *(ai-harness)* A close still queued names its orgs as @org links
+- *(ci)* Record cache misses in the agent's current log format
+- *(config)* Print parsed string values ([#4424](https://github.com/atuinsh/atuin/issues/4424))
+- *(daemon)* Keep the octavo client open once octavo has been on here
+- *(import)* Check ZDOTDIR when locating zsh history ([#4833](https://github.com/atuinsh/atuin/issues/4833))
+- *(import)* Keep a literal \n in fish history commands ([#4825](https://github.com/atuinsh/atuin/issues/4825))
+- *(import)* Convert Nushell SQLite durations to nanoseconds ([#4677](https://github.com/atuinsh/atuin/issues/4677))
+- *(nu)* Preserve multiline Up navigation ([#4140](https://github.com/atuinsh/atuin/issues/4140))
+- *(pty-proxy)* Errors when started in inaccessible cwd ([#4809](https://github.com/atuinsh/atuin/issues/4809))
+- *(search)* Fuzzy ranking operator coverage ([#3818](https://github.com/atuinsh/atuin/issues/3818))
+- *(search)* Handle narrow terminal widths ([#4682](https://github.com/atuinsh/atuin/issues/4682))
+- *(search)* Show previews for commands truncated by custom columns ([#3601](https://github.com/atuinsh/atuin/issues/3601))
+- *(secrets)* Redact credentials carried in cookies, API key headers and URL parameters ([#4697](https://github.com/atuinsh/atuin/issues/4697))
+- *(setup)* Remember if a user disabled sync ([#4800](https://github.com/atuinsh/atuin/issues/4800))
+- *(setup)* Show threads.db rebuild progress instead of waiting silently ([#4861](https://github.com/atuinsh/atuin/issues/4861))
+- *(theme)* Fix low-contrast annotation color in default and autumn themes ([#3646](https://github.com/atuinsh/atuin/issues/3646))
+- *(threads)* `atuin resume` confirmation dialog ([#4796](https://github.com/atuinsh/atuin/issues/4796))
+- *(threads)* Drop doubled newlines from Vibe edit patches ([#4799](https://github.com/atuinsh/atuin/issues/4799))
+- *(threads)* Read opencode 2.4 assistant parts from session_part rows ([#4813](https://github.com/atuinsh/atuin/issues/4813))
+- *(threads)* Pair Copilot subagent events by agent id ([#4798](https://github.com/atuinsh/atuin/issues/4798))
+- *(threads)* Keep Codex voice transcripts written as frames ([#4797](https://github.com/atuinsh/atuin/issues/4797))
+- *(threads)* Status says Atuin Hub, and nothing about sharing when it is off
+- *(threads)* Read Vibe transcript chunks stored gzip-compressed ([#4827](https://github.com/atuinsh/atuin/issues/4827))
+- *(threads)* Count Copilot 1.0.115+ tokens by the usage record's accounting.usageId ([#4826](https://github.com/atuinsh/atuin/issues/4826))
+- *(threads)* Use tempfile for OpenCode imports ([#4742](https://github.com/atuinsh/atuin/issues/4742))
+- *(threads)* Skip Codex guardian-review sessions ([#4746](https://github.com/atuinsh/atuin/issues/4746))
+- *(threads)* Keep each step's own time when continuing in another agent ([#4663](https://github.com/atuinsh/atuin/issues/4663))
+- *(threads)* Recover lost Claude Code rows, Hermes tokens and Antigravity subagents ([#4863](https://github.com/atuinsh/atuin/issues/4863))
+- *(threads)* Carry Codex exec script calls into other agents as their own tools ([#4664](https://github.com/atuinsh/atuin/issues/4664))
+- Fix wrapped command if not full year ([#2557](https://github.com/atuinsh/atuin/issues/2557))
+- Keep resume clipboard alive on X11 ([#4836](https://github.com/atuinsh/atuin/issues/4836))
+- Defer early Bash binds like macro chain ([#2969](https://github.com/atuinsh/atuin/issues/2969)) ([#2970](https://github.com/atuinsh/atuin/issues/2970))
+- Saturate the cache_creation sum in the Claude Code usage parser ([#4272](https://github.com/atuinsh/atuin/issues/4272))
+
+
+### Documentation
+
+- *(search)* Document the date format for `--before`/`--after` ([#3909](https://github.com/atuinsh/atuin/issues/3909))
+- *(threads)* Add optimization note for future threads migrations ([#4862](https://github.com/atuinsh/atuin/issues/4862))
+- Improve the README ([#4808](https://github.com/atuinsh/atuin/issues/4808))
+- README adjustments ([#4822](https://github.com/atuinsh/atuin/issues/4822))
+- Point canonical URLs at /latest/ and fix llms.txt links ([#4845](https://github.com/atuinsh/atuin/issues/4845))
+- Fix the secret links in the server setup page ([#4846](https://github.com/atuinsh/atuin/issues/4846))
+
+
+### Features
+
+- *(account)* Ask for the new password twice on register and change-password ([#4858](https://github.com/atuinsh/atuin/issues/4858))
+- *(ai)* Ask agents for feedback on every Atuin tool result ([#4855](https://github.com/atuinsh/atuin/issues/4855))
+- *(ai-harness)* Native agent integrations
+- *(ai-harness)* The /atuin pane
+- *(ai-harness)* Improve statusbar
+- *(ai-harness)* Communicate when threads are private
+- *(ai-harness)* Generally useful /atuin pane
+- *(ai-harness)* Thread search in the /atuin pane + resume in place
+- *(docs)* Rebuild the docs site on Astro Starlight
+- *(history)* Add --style json and ndjson to history list, last and search ([#4857](https://github.com/atuinsh/atuin/issues/4857))
+- *(mcp)* Add atuin_submit_feedback tool ([#4782](https://github.com/atuinsh/atuin/issues/4782))
+- *(search)* Index tool output and tool input as their own fields, split compound words, skip Atuin's own search calls
+- *(setup)* Optional, experimental harness integration
+- *(setup)* Install agent mods by default
+- *(sync)* Add sync.mode config and setup flag ([#4850](https://github.com/atuinsh/atuin/issues/4850))
+- *(threads)* `atuin threads status` and gRPC octavo service
+- *(threads)* Who a new thread will be shared with, before its first message
+- *(threads)* Add Google Antigravity CLI support ([#4851](https://github.com/atuinsh/atuin/issues/4851))
+- *(workspace)* Show which orgs a directory's threads are shared with
+- `atuin doctor` prints feature flags ([#4810](https://github.com/atuinsh/atuin/issues/4810))
+- Standardize keybinding config and enable ctrl-t by default ([#4817](https://github.com/atuinsh/atuin/issues/4817))
+- Add a bunch more secret patterns ([#3872](https://github.com/atuinsh/atuin/issues/3872))
+- More accurate time in inspector ([#4622](https://github.com/atuinsh/atuin/issues/4622))
+
+
+### Miscellaneous Tasks
+
+- *(atuin)* Build atuin's main only on the nightly schedule
+- *(atuin)* Check feature combinations on Linux only in PR builds
+- *(atuin)* Check --all-features in the macOS tests job
+- *(nix)* Enable aarch64-linux aarch64-darwin cachix ([#4829](https://github.com/atuinsh/atuin/issues/4829))
+- Check that atuin builds without the ai feature ([#4811](https://github.com/atuinsh/atuin/issues/4811))
+- Cache GitHub release downloads and commit Vale's packages, so GitHub rate limits can't fail CI ([#4849](https://github.com/atuinsh/atuin/issues/4849))
+- Run cargo-deny only when a manifest or the lockfile changes
+- Pin GitHub Actions dependencies in actions.lock ([#4859](https://github.com/atuinsh/atuin/issues/4859))
+
+
+### Performance
+
+- *(powershell)* Use native Guid.CreateVersion7 on PS 7.5+ for ATUIN_SESSION ([#4823](https://github.com/atuinsh/atuin/issues/4823))
+
+
+### Refactor
+
+- *(ai-harness)* Commonize utilities
+- *(deps)* Bump rusqlite from 0.32 to 0.39 (bundled SQLite 3.51.3) ([#4814](https://github.com/atuinsh/atuin/issues/4814))
+- *(deps)* Bump prost from 0.14.3 to 0.14.6 ([#4805](https://github.com/atuinsh/atuin/issues/4805))
+- *(deps)* Bump libc from 0.2.190 to 0.2.191 ([#4806](https://github.com/atuinsh/atuin/issues/4806))
+- *(deps)* Bump ref-cast from 1.0.25 to 1.0.27 ([#4751](https://github.com/atuinsh/atuin/issues/4751))
+- *(deps)* Bump debian from bookworm-20261020-slim to bookworm-20261123-slim ([#4843](https://github.com/atuinsh/atuin/issues/4843))
+- *(deps)* Bump tar from 7.5.23 to 7.5.24 in /integrations/ai-harness in the npm_and_yarn group across 1 directory ([#4854](https://github.com/atuinsh/atuin/issues/4854))
+- *(deps)* Bump arboard from 3.6.1 to 3.7.0 ([#4629](https://github.com/atuinsh/atuin/issues/4629))
+- *(deps)* Bump actions/setup-node from 6 to 7 ([#4844](https://github.com/atuinsh/atuin/issues/4844))
+- *(deps)* Bump minijinja from 2.18.0 to 3.1.0 ([#4749](https://github.com/atuinsh/atuin/issues/4749))
+- Fix `clippy -p atuin-common` warnings ([#4807](https://github.com/atuinsh/atuin/issues/4807))
+
+
+### Testing
+
+- *(common)* Use F_DUPFD in close_fds tests ([#4740](https://github.com/atuinsh/atuin/issues/4740))
+- *(daemon)* Await rebuild progress via channel  ([#4739](https://github.com/atuinsh/atuin/issues/4739))
+- *(threads)* Delay Grok turn-end test writes ([#4741](https://github.com/atuinsh/atuin/issues/4741))
+
+
+### Build
+
+- *(atuin,ai)* Remove the clipboard feature ([#4812](https://github.com/atuinsh/atuin/issues/4812))
+  - **BREAKING**: remove the clipboard feature ([#4812](https://github.com/atuinsh/atuin/issues/4812))
+
+
+### Dist
+
+- Release a native Windows ARM64 build ([#4575](https://github.com/atuinsh/atuin/issues/4575))
+
+
+## 18.25.1
+
+### Bug Fixes
+
+- *(config)* Rename `threads.capture` to `threads.enabled` ([#4785](https://github.com/atuinsh/atuin/issues/4785))
+- *(setup)* Contrast on default Terminal.app ([#4780](https://github.com/atuinsh/atuin/issues/4780))
+- *(setup)* Preserve line breaks in error messages ([#4784](https://github.com/atuinsh/atuin/issues/4784))
+- *(setup)* Show the sign-in code to match against the Hub ([#4791](https://github.com/atuinsh/atuin/issues/4791))
+- *(setup,common)* Keep stray log lines off the setup screen
+
+
+### Features
+
+- *(threads)* Support Mistral Vibe threads and MCP ([#4778](https://github.com/atuinsh/atuin/issues/4778))
+- *(threads)* Change ctrl-] binding to ctrl-t ([#4786](https://github.com/atuinsh/atuin/issues/4786))
+
+
+### Miscellaneous Tasks
+
+- Enable `debug-embed` in `rust-embed` ([#4777](https://github.com/atuinsh/atuin/issues/4777))
+- Update AGENTS.md disclosure instructions ([#4789](https://github.com/atuinsh/atuin/issues/4789))
+- Fix/debug macOS tests ([#4790](https://github.com/atuinsh/atuin/issues/4790))
+
+
+### Refactor
+
+- *(deps)* Bump rmcp from 3.9.0 to 3.10.0 ([#4752](https://github.com/atuinsh/atuin/issues/4752))
+- *(deps)* Bump tonic-prost from 0.14.6 to 0.14.9 ([#4750](https://github.com/atuinsh/atuin/issues/4750))
+
+
+## 18.25.0
+
+### Bug Fixes
+
+- *(ai)* Parse SKILL.md frontmatter with CRLF line endings ([#4758](https://github.com/atuinsh/atuin/issues/4758))
+- *(ai)* Resolve in-flight tools when the chat stream fails ([#4759](https://github.com/atuinsh/atuin/issues/4759))
+- *(ai)* Don't re-prompt the model after server-side tool calls ([#4310](https://github.com/atuinsh/atuin/issues/4310))
+- *(daemon)* Search index race conditions ([#4730](https://github.com/atuinsh/atuin/issues/4730))
+- *(mcp)* Keep the Atuin for Teams tool list cached from the daemon, and keep it through a failed call ([#4726](https://github.com/atuinsh/atuin/issues/4726))
+- *(mcp)* Tell Atuin for Teams which thread is calling, and load atuin_history up front ([#4768](https://github.com/atuinsh/atuin/issues/4768))
+- *(nushell)* Make keybindings work in helix mode ([#4738](https://github.com/atuinsh/atuin/issues/4738))
+- *(opencode)* Write handed-off tool calls as opencode 2's own shell, read, write and edit ([#4665](https://github.com/atuinsh/atuin/issues/4665))
+- *(pty-proxy)* Don't spawn pty when piped ([#4734](https://github.com/atuinsh/atuin/issues/4734))
+- *(pty-proxy)* Propagate outer terminal pixel size to inner PTY ([#4619](https://github.com/atuinsh/atuin/issues/4619))
+- *(setup)* Let enter expand/close submenus ([#4771](https://github.com/atuinsh/atuin/issues/4771))
+- *(setup)* Ignore comments in shell init files ([#4772](https://github.com/atuinsh/atuin/issues/4772))
+- *(threads)* Don't offer agents atuin can't write to as --in targets ([#4662](https://github.com/atuinsh/atuin/issues/4662))
+- *(threads)* Catch a Claude Code copy up past its own turn_duration line ([#4733](https://github.com/atuinsh/atuin/issues/4733))
+- *(threads)* Keep omp background job results and notices ([#4773](https://github.com/atuinsh/atuin/issues/4773))
+- *(userio)* Escape control characters in messages for the user ([#4757](https://github.com/atuinsh/atuin/issues/4757))
+- Standardize path to `atuin` in external config ([#4766](https://github.com/atuinsh/atuin/issues/4766))
+- Create the key file without a hard link on Android/Termux ([#4767](https://github.com/atuinsh/atuin/issues/4767))
+
+
+### Documentation
+
+- *(readme)* Rework the README around rendered demos
+- Adjust readme ([#4747](https://github.com/atuinsh/atuin/issues/4747))
+
+
+### Features
+
+- *(config)* Warn about and avoid setting unknown keys ([#4727](https://github.com/atuinsh/atuin/issues/4727))
+- *(setup)* Make atuin setup the way to set atuin up
+- *(setup)* Further atuin setup improvements
+- *(setup)* Individually select arrow and checkbox ([#4774](https://github.com/atuinsh/atuin/issues/4774))
+- *(threads)* Read content blocks of kinds a newer atuin added ([#4735](https://github.com/atuinsh/atuin/issues/4735))
+- Move datetime handling to jiff, with DST-aware time zones ([#4765](https://github.com/atuinsh/atuin/issues/4765))
+
+
+### Miscellaneous Tasks
+
+- *(ai)* Remove the Atuin AI agent ([#4764](https://github.com/atuinsh/atuin/issues/4764))
+- *(theme)* Remove theme.max_depth and theme.debug ([#4755](https://github.com/atuinsh/atuin/issues/4755))
+- Update agent instructions ([#4754](https://github.com/atuinsh/atuin/issues/4754))
+- Move release skill to `.agents` ([#4775](https://github.com/atuinsh/atuin/issues/4775))
+
+
+### Performance
+
+- *(daemon)* Update the search index in place on delete ([#4743](https://github.com/atuinsh/atuin/issues/4743))
+
+
+### Refactor
+
+- Ensure ai features are gated by "ai" crate feature ([#4756](https://github.com/atuinsh/atuin/issues/4756))
+
+
+### Testing
+
+- *(common)* Keep repo walk proptest clear of Windows device names
+
+
+## 18.24.8
+
+### Bug Fixes
+
+- *(release)* Build musl artifacts with a musl C++ toolchain for Luau ([#4723](https://github.com/atuinsh/atuin/issues/4723))
+
+
+### Documentation
+
+- List the Threads page in the AI section of the nav ([#4722](https://github.com/atuinsh/atuin/issues/4722))
+
+
+### Features
+
+- Update whats-new.txt ([#4724](https://github.com/atuinsh/atuin/issues/4724))
+
+
+## 18.24.7
+
+### Bug Fixes
+
+- *(ai)* Leave no line for a paragraph whose glyphs are all too wide ([#4712](https://github.com/atuinsh/atuin/issues/4712))
+- *(client)* Read history on storage that refuses writes ([#4711](https://github.com/atuinsh/atuin/issues/4711))
+- *(daemon)* Give the launchd agent every harness's home variables ([#4713](https://github.com/atuinsh/atuin/issues/4713))
+- *(hooks)* Follow XDG_CONFIG_HOME for Amp's plugin and MCP detection ([#4714](https://github.com/atuinsh/atuin/issues/4714))
+- *(nix)* Add libstdc++ to atuin's rpath for the luau vm
+- *(nix)* Check atuin starts before generating completions
+- *(threads)* Keep a restored fork's stored parent through a read from the start ([#4702](https://github.com/atuinsh/atuin/issues/4702))
+- *(threads)* Keep an import from deadlocking on capture's locks ([#4708](https://github.com/atuinsh/atuin/issues/4708))
+- *(threads)* Keep messages omp agents send each other ([#4716](https://github.com/atuinsh/atuin/issues/4716))
+
+
+### Features
+
+- *(config)* Read atuin.lua and .atuin.lua config files
+- *(hub)* Open org threads at /<org>/threads/<id>
+- *(hub,client)* Name CLI login tokens for the machine they log in from
+- *(mcp)* Forward thread tools to Atuin for Teams while it is on, from a cached tool list ([#4720](https://github.com/atuinsh/atuin/issues/4720))
+- *(search)* Show hand-written what's new notes once after an upgrade ([#4704](https://github.com/atuinsh/atuin/issues/4704))
+- *(threads)* Hermes Agent harness ([#4689](https://github.com/atuinsh/atuin/issues/4689))
+- *(threads)* Capture Hermes subagents as child sessions ([#4691](https://github.com/atuinsh/atuin/issues/4691))
+- *(threads)* Write, fork and continue into Hermes sessions ([#4701](https://github.com/atuinsh/atuin/issues/4701))
+
+
+### Miscellaneous Tasks
+
+- *(release)* Publish stable releases to WinGet ([#4695](https://github.com/atuinsh/atuin/issues/4695))
+
+
+### Performance
+
+- *(daemon)* Reduce index rebuilds on startup from shell mismatch ([#4698](https://github.com/atuinsh/atuin/issues/4698))
+- *(daemon)* Cap fuzzy matcher at 8 threads ([#4703](https://github.com/atuinsh/atuin/issues/4703))
+
+
+### Refactor
+
+- *(deps)* Bump proptest from 1.11.0 to 1.12.0 ([#4628](https://github.com/atuinsh/atuin/issues/4628))
+
+
+
+## 18.24.6
+
+### Bug Fixes
+
+- *(api)* Move to the fixed cowboy, cowlib and grpc_server
+- *(copilot)* Register the hook as exec/args so PowerShell can run it ([#4634](https://github.com/atuinsh/atuin/issues/4634))
+- *(daemon)* Close inherited fds before autostarting, fixing indefinite pty-proxy hang on shell exit ([#4668](https://github.com/atuinsh/atuin/issues/4668))
+- *(daemon)* Don't manage the socket with launchd ([#4669](https://github.com/atuinsh/atuin/issues/4669))
+- *(deps)* Bump rmcp for three advisories, and hold the SQLite one until sqlx allows the fix ([#4690](https://github.com/atuinsh/atuin/issues/4690))
+- *(setup)* Don't warn about uninstalled harnesses ([#4680](https://github.com/atuinsh/atuin/issues/4680))
+- *(threads)* Capture Claude Code shell edits' diffs, and keep the patch of a write that names atuin key ([#4670](https://github.com/atuinsh/atuin/issues/4670))
+- *(threads)* Fix mislabeling of omp child transcripts as Pi ([#4694](https://github.com/atuinsh/atuin/issues/4694))
+- Include workaround for buggy VTE versions ([#4679](https://github.com/atuinsh/atuin/issues/4679))
+
+
+### Features
+
+- *(search)* Support jj workspace filters ([#4457](https://github.com/atuinsh/atuin/issues/4457))
+- *(setup)* Sharper capture and search labels, and give sync its own section ([#4659](https://github.com/atuinsh/atuin/issues/4659))
+
+
+### Miscellaneous Tasks
+
+- Add "Writing style" section to AGENTS.md ([#4675](https://github.com/atuinsh/atuin/issues/4675))
+- Prefer `cfg!()` over `#[cfg()]` in AGENTS.md ([#4676](https://github.com/atuinsh/atuin/issues/4676))
+- Prefer `let _ = ...` over `_ = ...` in AGENTS.md ([#4678](https://github.com/atuinsh/atuin/issues/4678))
+
+
+### Refactor
+
+- *(deps)* Bump hyper-util from 0.1.20 to 0.1.21 ([#4626](https://github.com/atuinsh/atuin/issues/4626))
+- *(deps)* Bump unicode-normalization from 0.1.25 to 0.1.26 ([#4686](https://github.com/atuinsh/atuin/issues/4686))
+
+
+### Build
+
+- *(atuin)* Make octavo a default feature, still off at runtime ([#4693](https://github.com/atuinsh/atuin/issues/4693))
+- *(release)* Compile octavo into release artifacts, still off by default ([#4671](https://github.com/atuinsh/atuin/issues/4671))
+
+## 18.24.5
+
+### Bug Fixes
+
+- *(daemon)* Include pre-session history in session-preload search ([#4536](https://github.com/atuinsh/atuin/issues/4536))
+- *(deps)* Bump pulldown-cmark to 0.13.6 for RUSTSEC-2026-0433 ([#4631](https://github.com/atuinsh/atuin/issues/4631))
+- *(mcp)* Show the input schema on bad arguments, and accept query and a string as search terms ([#4640](https://github.com/atuinsh/atuin/issues/4640))
+- *(scripts)* Run scripts with process's original umask ([#4651](https://github.com/atuinsh/atuin/issues/4651))
+- *(threads)* Open written pi and omp sessions on one root, and on a model omp can use ([#4649](https://github.com/atuinsh/atuin/issues/4649))
+- *(threads)* Key a Grok tool result by its call, not its output ([#4652](https://github.com/atuinsh/atuin/issues/4652))
+
+
+### Features
+
+- *(ai)* Remove TERMINAL.md user context ([#4646](https://github.com/atuinsh/atuin/issues/4646))
+- *(api)* Delete a thread with its descendants, and refuse threads under a deleted one
+- *(client)* Load ai-session records by id
+- *(daemon)* Upload captured threads to octavo
+- *(devenv)* A dev shell with CI's toolchain and a sandboxed Atuin ([#4616](https://github.com/atuinsh/atuin/issues/4616))
+- *(setup)* New onboarding that asks what to capture and how to search it ([#4637](https://github.com/atuinsh/atuin/issues/4637))
+- *(setup)* Ask what to import on a screen of its own, with checkboxes and a button to continue ([#4650](https://github.com/atuinsh/atuin/issues/4650))
+- *(threads)* Add Grok Build session capture, resume, and sync ([#4583](https://github.com/atuinsh/atuin/issues/4583))
+- *(threads)* Capture Amp threads through a generic atuin threads push, and import them ([#4635](https://github.com/atuinsh/atuin/issues/4635))
+- *(threads)* Kiro CLI harness ([#4611](https://github.com/atuinsh/atuin/issues/4611))
+- *(threads)* Capture Kiro subagents as child sessions ([#4612](https://github.com/atuinsh/atuin/issues/4612))
+- *(threads)* Write, fork, continue into and sync Kiro sessions ([#4614](https://github.com/atuinsh/atuin/issues/4614))
+- *(threads)* Carry Kiro's write, edit and search tools, and fix its read offset ([#4633](https://github.com/atuinsh/atuin/issues/4633))
+- *(web)* Derive thread state and transcripts, and fake thread rpcs
+
+
+### Miscellaneous Tasks
+
+- Remove vestigial mentions of TERMINAL.md ([#4648](https://github.com/atuinsh/atuin/issues/4648))
+
+
+### Refactor
+
+- *(threads)* Replace manual enum dispatches with `enum_dispatch` ([#4639](https://github.com/atuinsh/atuin/issues/4639))
+
+
+### Testing
+
+- Keep two tests from reading the real environment ([#4617](https://github.com/atuinsh/atuin/issues/4617))
+
+## 18.24.4
+
+### Bug Fixes
+
+- *(ai-session)* Keep the objective of an opencode /goal ([#4599](https://github.com/atuinsh/atuin/issues/4599))
+- *(hooks)* Honour CLAUDE_CONFIG_DIR when installing Claude Code hooks ([#4597](https://github.com/atuinsh/atuin/issues/4597))
+- *(threads)* Open pi and omp sessions on the agent's default model ([#4598](https://github.com/atuinsh/atuin/issues/4598))
+- *(threads)* Take `claude` and `claude-code` alike wherever a harness is named ([#4602](https://github.com/atuinsh/atuin/issues/4602))
+- *(threads)* Restore a non-diverged session with no row before its parent ([#4604](https://github.com/atuinsh/atuin/issues/4604))
+
+
+### Features
+
+- *(cli)* Spooky atuin ([#4605](https://github.com/atuinsh/atuin/issues/4605))
+- *(threads)* Capture, search and resume GitHub Copilot CLI sessions ([#4567](https://github.com/atuinsh/atuin/issues/4567))
+- *(threads)* Capture Copilot subagents as child sessions ([#4568](https://github.com/atuinsh/atuin/issues/4568))
+- *(threads)* Write Copilot sessions: restore, catch up, switch, fork, continue ([#4580](https://github.com/atuinsh/atuin/issues/4580))
+- *(threads)* Name the recording host in threads JSON and atuin info ([#4600](https://github.com/atuinsh/atuin/issues/4600))
+- *(server)* Add support for X-Forwarded-For ([#4595](https://github.com/atuinsh/atuin/issues/4595))
+
+## 18.24.3
+
+### Bug Fixes
+
+- *(ai)* Parse history and output tool arguments with serde and reject unknown ones ([#4554](https://github.com/atuinsh/atuin/issues/4554))
+- *(client)* Keep the logging guard alive until the command finishes ([#4528](https://github.com/atuinsh/atuin/issues/4528))
+- *(daemon)* Build kv and scripts after a sync, not only history ([#4544](https://github.com/atuinsh/atuin/issues/4544))
+- *(daemon,sync)* Rebuild search index after `atuin sync` ([#4574](https://github.com/atuinsh/atuin/issues/4574))
+- *(deps)* Bump ctutils and tokio for RUSTSEC-2026-0385 and -0386 ([#4525](https://github.com/atuinsh/atuin/issues/4525))
+- *(deps)* Bump bandit to 1.14.0 and zstd to 0.14 for the open security advisories
+- *(deps)* Bump docs gitpython to 3.2.1 for GHSA-83vg-56qc-22m7 ([#4559](https://github.com/atuinsh/atuin/issues/4559))
+- *(deps)* Bump pulldown-cmark to 0.13.5 ([#4581](https://github.com/atuinsh/atuin/issues/4581))
+- *(docker)* Ship patched ca-certificates in the server image ([#4522](https://github.com/atuinsh/atuin/issues/4522))
+- *(i18n)* Say force *pull* in the store pull --force help ([#4523](https://github.com/atuinsh/atuin/issues/4523))
+- *(login)* Restart the daemon on the new key when login changes it ([#4555](https://github.com/atuinsh/atuin/issues/4555))
+- *(mcp)* Reject arguments a tool doesn't take instead of ignoring them ([#4553](https://github.com/atuinsh/atuin/issues/4553))
+- *(pty-proxy)* Don't auto-spawn on Linux virtual consoles ([#4564](https://github.com/atuinsh/atuin/issues/4564))
+- *(release)* Regenerate CONTRIBUTORS on every release ([#4561](https://github.com/atuinsh/atuin/issues/4561))
+- *(scripts)* Name the editor when launching it fails ([#4533](https://github.com/atuinsh/atuin/issues/4533))
+- *(server)* Check the password before deleting an account ([#4572](https://github.com/atuinsh/atuin/issues/4572))
+- *(sync)* Stop re-downloading history the server doesn't have
+- *(threads)* Stop reading claude code api-request blobs as messages ([#4538](https://github.com/atuinsh/atuin/issues/4538))
+- *(threads)* Keep opencode subagent prompts and other dropped content ([#4546](https://github.com/atuinsh/atuin/issues/4546))
+- *(threads)* Keep Claude Code recaps, safeguard notices, retried API errors and skill prompts ([#4547](https://github.com/atuinsh/atuin/issues/4547))
+- *(threads)* Keep omp python runs, file mentions, narration and subagent links ([#4548](https://github.com/atuinsh/atuin/issues/4548))
+- *(threads)* Keep codex subagent answers and voice transcripts, read compressed rollouts ([#4549](https://github.com/atuinsh/atuin/issues/4549))
+- *(threads)* Ignore enter_accept for resume ([#4573](https://github.com/atuinsh/atuin/issues/4573))
+- Undo i18n of `__internal` docs ([#4560](https://github.com/atuinsh/atuin/issues/4560))
+
+
+### Features
+
+- *(cli)* Categorized help via clap-couture ([#4384](https://github.com/atuinsh/atuin/issues/4384))
+- *(common)* Userio::log macros and sinks for user messages ([#4562](https://github.com/atuinsh/atuin/issues/4562))
+- *(dist)* Add a Windows MSI installer for atuin ([#4527](https://github.com/atuinsh/atuin/issues/4527))
+- *(mcp)* Install for all configured agents with `atuin mcp install` ([#4557](https://github.com/atuinsh/atuin/issues/4557))
+- *(search)* Add shell-up-key-binding keybinding condition ([#4552](https://github.com/atuinsh/atuin/issues/4552))
+- *(server)* Add admin commands to create, reset and delete users ([#4526](https://github.com/atuinsh/atuin/issues/4526))
+- *(threads)* Say how long writing the session file took before starting the harness ([#4537](https://github.com/atuinsh/atuin/issues/4537))
+- More correct numeric math ([#4585](https://github.com/atuinsh/atuin/issues/4585))
+
+
+### Miscellaneous Tasks
+
+- Skip nix build, illumos and package on mono's land/* builds ([#4551](https://github.com/atuinsh/atuin/issues/4551))
+- Move the Windows jobs to Buildkite ([#4571](https://github.com/atuinsh/atuin/issues/4571))
+
+
+### Performance
+
+- Improve search index performance ([#4586](https://github.com/atuinsh/atuin/issues/4586))
+
+
+### Refactor
+
+- *(client)* Report a wrong encryption key through a typed error ([#4529](https://github.com/atuinsh/atuin/issues/4529))
+- *(deps)* Bump axoupdater from 0.10.0 to 0.10.3 ([#4539](https://github.com/atuinsh/atuin/issues/4539))
+- *(deps)* Bump futures-util from 0.3.33 to 0.3.34 ([#4540](https://github.com/atuinsh/atuin/issues/4540))
+- *(deps)* Bump serde_json from 1.0.151 to 1.0.154 ([#4541](https://github.com/atuinsh/atuin/issues/4541))
+- *(deps)* Bump tokio-util from 0.7.19 to 0.7.20 ([#4542](https://github.com/atuinsh/atuin/issues/4542))
+- *(deps)* Bump serde_with from 3.21.0 to 3.24.0 ([#4543](https://github.com/atuinsh/atuin/issues/4543))
+- *(pty-proxy)* Clean up tty ownership checks ([#4565](https://github.com/atuinsh/atuin/issues/4565))
+
+
+### Testing
+
+- *(secrets)* Remove the redaction timing tests ([#4566](https://github.com/atuinsh/atuin/issues/4566))
+
+
+
+## 18.24.2
+
+### Bug Fixes
+
+- *(ai)* Import IntoStaticStr from strum_macros, not strum ([#4480](https://github.com/atuinsh/atuin/issues/4480))
+- *(ai)* Improve detection of git repositories ([#4450](https://github.com/atuinsh/atuin/issues/4450))
+- *(client)* Resolve relative config paths beside config.toml, not the cwd ([#4479](https://github.com/atuinsh/atuin/issues/4479))
+- *(config)* Don't print errors twice ([#4501](https://github.com/atuinsh/atuin/issues/4501))
+- *(daemon)* Fetch the server's capabilities until a fetch succeeds
+- *(daemon)* Spare a stale pidfile's PID when evicting ([#4512](https://github.com/atuinsh/atuin/issues/4512))
+- *(daemon)* Handle daemons not spawned by atuin ([#4516](https://github.com/atuinsh/atuin/issues/4516))
+- *(output)* Keep quoted words together in output search ([#4502](https://github.com/atuinsh/atuin/issues/4502))
+- *(packfile)* Load only the records inside a manifest's range
+- *(pty-proxy)* Standalone init with `atuin pty-proxy init` ([#4449](https://github.com/atuinsh/atuin/issues/4449))
+- *(pty-proxy)* Wait for input on a non-blocking inherited stdin ([#4486](https://github.com/atuinsh/atuin/issues/4486))
+- *(pty-proxy)* Don't re-exec shells running commands from a string or file ([#4414](https://github.com/atuinsh/atuin/issues/4414))
+- *(search)* Don't panic when copying with no results ([#4426](https://github.com/atuinsh/atuin/issues/4426))
+- *(server)* Let `ATUIN_*` environment variables override server.toml ([#4456](https://github.com/atuinsh/atuin/issues/4456))
+- *(update)* Accept ATUIN_GITHUB_TOKEN ([#4262](https://github.com/atuinsh/atuin/issues/4262))
+- Remove duplicated word in the no-history stats message ([#4451](https://github.com/atuinsh/atuin/issues/4451))
+- Error printing in `?` handler ([#4448](https://github.com/atuinsh/atuin/issues/4448))
+- Normalize relative gitdir paths in worktree resolution ([#4506](https://github.com/atuinsh/atuin/issues/4506))
+- Upgrade regressions found in release QA ([#4519](https://github.com/atuinsh/atuin/issues/4519))
+
+
+### Documentation
+
+- Fix ctrl_n_shortcuts default value ([#4458](https://github.com/atuinsh/atuin/issues/4458))
+- List all history list --format variables ([#4460](https://github.com/atuinsh/atuin/issues/4460))
+- Fix the --reverse default for history list ([#4472](https://github.com/atuinsh/atuin/issues/4472))
+- Mention December default in wrapped --year help ([#4476](https://github.com/atuinsh/atuin/issues/4476))
+
+
+### Features
+
+- *(common)* AbsPath and AbsPathBuf, Path and PathBuf checked to be absolute ([#4481](https://github.com/atuinsh/atuin/issues/4481))
+- *(common)* Find a process's cgroup under cgroup v1 and v2 ([#4513](https://github.com/atuinsh/atuin/issues/4513))
+- *(daemon)* Run the daemon as a launchd agent on macOS ([#4517](https://github.com/atuinsh/atuin/issues/4517))
+- *(pty-proxy)* Window title follows child process ([#4447](https://github.com/atuinsh/atuin/issues/4447))
+- *(secrets)* Keep HashiCorp tokens out of history ([#4445](https://github.com/atuinsh/atuin/issues/4445))
+
+
+### Miscellaneous Tasks
+
+- Give mono its own nixfmt step and scope atuin's to atuin/
+- Say a /merge's landed commit gets CI on main
+- Rebuild the apt .deb cache for Ubuntu 24.04 ([#4504](https://github.com/atuinsh/atuin/issues/4504))
+- Remove the benchmarks ([#4511](https://github.com/atuinsh/atuin/issues/4511))
+
+
+### Performance
+
+- *(common)* Compile the vendor regexes once ([#4485](https://github.com/atuinsh/atuin/issues/4485))
+- *(common)* Drop the tree watcher's file-id cache ([#4492](https://github.com/atuinsh/atuin/issues/4492))
+- *(common)* Release a line reader's buffer at the end of the file ([#4494](https://github.com/atuinsh/atuin/issues/4494))
+- *(common)* Keep no tree watcher entry for a rejected file ([#4493](https://github.com/atuinsh/atuin/issues/4493))
+- *(daemon)* Warm up only a resumed session's unanswered calls ([#4490](https://github.com/atuinsh/atuin/issues/4490))
+- *(packfile)* Compress packs in one shot ([#4484](https://github.com/atuinsh/atuin/issues/4484))
+
+
+### Refactor
+
+- *(daemon)* Managed daemon service with multiple backends ([#4488](https://github.com/atuinsh/atuin/issues/4488))
+- *(daemon)* Move daemon startup into the service module ([#4503](https://github.com/atuinsh/atuin/issues/4503))
+- *(daemon)* Keep where the daemon listens behind service::address ([#4514](https://github.com/atuinsh/atuin/issues/4514))
+- *(daemon)* Take up the daemon's socket in SocketHolder, not Backend ([#4515](https://github.com/atuinsh/atuin/issues/4515))
+- *(deps)* Bump clap_complete_nushell from 4.6.0 to 4.6.2 ([#4473](https://github.com/atuinsh/atuin/issues/4473))
+- *(deps)* Bump clap_complete from 4.6.9 to 4.6.11 ([#4396](https://github.com/atuinsh/atuin/issues/4396))
+- *(deps)* Bump ratatui from 0.30.0 to 0.30.2 ([#4474](https://github.com/atuinsh/atuin/issues/4474))
+- *(deps)* Bump certifi from 2025.11.12 to 2026.10.19 in /docs in the uv group across 1 directory ([#4500](https://github.com/atuinsh/atuin/issues/4500))
+- *(pty-proxy)* Run on tokio with the parser on its own runtime ([#4482](https://github.com/atuinsh/atuin/issues/4482))
+- *(pty-proxy)* Forward captures to the daemon on the proxy's runtime ([#4487](https://github.com/atuinsh/atuin/issues/4487))
+- *(pty-proxy)* Rename the screen's parser to Emulator ([#4510](https://github.com/atuinsh/atuin/issues/4510))
+- *(pty-proxy)* Migrate output parsing to vte ([#4518](https://github.com/atuinsh/atuin/issues/4518))
+
+
+### Testing
+
+- *(daemon)* Run the output index tests under rstest ([#4496](https://github.com/atuinsh/atuin/issues/4496))
+
+
+## 18.24.1
+
+### Bug Fixes
+
+- *(daemon)* Verify daemon version in HTTP headers ([#4431](https://github.com/atuinsh/atuin/issues/4431))
+
+
+### Features
+
+- *(ai-session)* Support omp threads and keep reply providers for resume ([#4441](https://github.com/atuinsh/atuin/issues/4441))
+- *(config)* Insert new keys where they're documented ([#4432](https://github.com/atuinsh/atuin/issues/4432))
+
+
+## 18.24.0
+
+### Bug Fixes
+
+- *(ai)* Saturate file-tracker mtimes and rebuild on new migrations ([#4250](https://github.com/atuinsh/atuin/issues/4250))
+- *(ai)* Start the daemon before ai commands if autostart is enabled ([#4269](https://github.com/atuinsh/atuin/issues/4269))
+- *(ai)* Add MCP list cache fields and a since filter for session list ([#4294](https://github.com/atuinsh/atuin/issues/4294))
+- *(ai)* Only look up repos for this host's sessions in the resume picker ([#4400](https://github.com/atuinsh/atuin/issues/4400))
+- *(ai)* Fit the resume picker's title to the version so a prerelease isn't cut off ([#4406](https://github.com/atuinsh/atuin/issues/4406))
+- *(ai)* Correct large-file read guidance ([#4355](https://github.com/atuinsh/atuin/issues/4355))
+- *(ai-session)* Read an unknown parent kind as None ([#4301](https://github.com/atuinsh/atuin/issues/4301))
+- *(ai-session)* Count content-derived calls once per session lineage ([#4314](https://github.com/atuinsh/atuin/issues/4314))
+- *(ai-session)* Keep compacted Claude and Pi sessions whole when restored from sync ([#4357](https://github.com/atuinsh/atuin/issues/4357))
+- *(ai-session)* Link a Claude compaction that kept messages to the line before it ([#4370](https://github.com/atuinsh/atuin/issues/4370))
+- *(ai-session)* Harden capture, sync and resume across agents ([#4387](https://github.com/atuinsh/atuin/issues/4387))
+- *(ai-session)* Fix opencode 1.x resume capture, A→B→A catch-up, synced tail, and picker tty, keys and idle CPU ([#4398](https://github.com/atuinsh/atuin/issues/4398))
+- *(ai-session)* Switch inside a merged run past a failed call without losing the run's earlier text ([#4402](https://github.com/atuinsh/atuin/issues/4402))
+- *(build)* Drop atuin's implicit arboard feature so nix builds again ([#610](https://github.com/atuinsh/atuin/issues/610))
+- *(config)* Don't let a default ~/.atuin/config.toml hide the legacy config, and warn when one does ([#4420](https://github.com/atuinsh/atuin/issues/4420))
+- *(config)* Avoid shadowing data dir, fix gaps in avoidance logic ([#4421](https://github.com/atuinsh/atuin/issues/4421))
+- *(daemon)* Recover ai sessions in the background at boot ([#4293](https://github.com/atuinsh/atuin/issues/4293))
+- *(daemon)* Pick up ai.capture_sessions changes without a restart ([#4362](https://github.com/atuinsh/atuin/issues/4362))
+- *(daemon)* Run the daemonized daemon from / ([#4358](https://github.com/atuinsh/atuin/issues/4358))
+- *(daemon)* Write the record store before history.db when a command finishes ([#4361](https://github.com/atuinsh/atuin/issues/4361))
+- *(daemon)* Time out shell hook calls to an unresponsive daemon ([#4360](https://github.com/atuinsh/atuin/issues/4360))
+- *(daemon)* Only restart a daemon older than the client ([#4359](https://github.com/atuinsh/atuin/issues/4359))
+- *(doctor)* Fix sqlite error in `atuin doctor` ([#4354](https://github.com/atuinsh/atuin/issues/4354))
+- *(hook)* Write absolute executable path to agent configs ([#4044](https://github.com/atuinsh/atuin/issues/4044))
+- *(pty-proxy)* Fix forwarding of output to parent terminal under load ([#4217](https://github.com/atuinsh/atuin/issues/4217))
+- *(pty-proxy)* Fix PTY proxy initialization in fish ([#4224](https://github.com/atuinsh/atuin/issues/4224))
+- *(pty-proxy)* Preserve login shell status in init script ([#4271](https://github.com/atuinsh/atuin/issues/4271))
+- *(pty-proxy)* Periodically touch the socket to prevent automatic deletion ([#4366](https://github.com/atuinsh/atuin/issues/4366))
+- *(scripts)* Correct shebang prefix handling ([#4416](https://github.com/atuinsh/atuin/issues/4416))
+- *(sync)* Give sync errors their full cause and HTTP status, and flag a non-Atuin `sync_address` ([#4423](https://github.com/atuinsh/atuin/issues/4423))
+- *(systemd)* Stop pulling in systemd-networkd-wait-online ([#4415](https://github.com/atuinsh/atuin/issues/4415))
+- *(vendor)* Find the repository root from the script's location
+- Timezone awareness during atuin search ([#3762](https://github.com/atuinsh/atuin/issues/3762))
+- Handling of OSC 133 sequences in prompt ([#4221](https://github.com/atuinsh/atuin/issues/4221))
+- Don't (re)start daemon on history end ([#4229](https://github.com/atuinsh/atuin/issues/4229))
+- Fall back to saving history locally when the daemon can't be started ([#4234](https://github.com/atuinsh/atuin/issues/4234))
+- Use github release proxy ([#4297](https://github.com/atuinsh/atuin/issues/4297))
+- Improve "output capture disabled" message ([#4296](https://github.com/atuinsh/atuin/issues/4296))
+- Literal out of range for usize ([#4295](https://github.com/atuinsh/atuin/issues/4295))
+- Meaning of today in mcp since ([#4300](https://github.com/atuinsh/atuin/issues/4300))
+- Atuin update --prerelease ([#4429](https://github.com/atuinsh/atuin/issues/4429))
+
+
+### Documentation
+
+- *(ai)* Describe continuing in another agent as carrying tool calls over ([#4403](https://github.com/atuinsh/atuin/issues/4403))
+- *(zinit)* Fix bpick pattern, add wait/lucid ices ([#3492](https://github.com/atuinsh/atuin/issues/3492))
+- Limit installation methods to those that install the latest version ([#4219](https://github.com/atuinsh/atuin/issues/4219))
+- Remove information about dotfiles in support matrix ([#4298](https://github.com/atuinsh/atuin/issues/4298))
+
+
+### Features
+
+- *(ai)* List, read and richer search MCP tools for sessions ([#4280](https://github.com/atuinsh/atuin/issues/4280))
+- *(ai)* Add `atuin ai resume`, a picker over agent sessions ([#4311](https://github.com/atuinsh/atuin/issues/4311))
+- *(ai)* Resume sessions recorded on other machines ([#4315](https://github.com/atuinsh/atuin/issues/4315))
+- *(ai)* Give every AI session a fixed UUIDv7 atuin id ([#4326](https://github.com/atuinsh/atuin/issues/4326))
+- *(ai)* Show parent, root and children links as atuin ids ([#4337](https://github.com/atuinsh/atuin/issues/4337))
+- *(ai)* Continue a session in another agent from `atuin ai resume` ([#4325](https://github.com/atuinsh/atuin/issues/4325))
+- *(ai)* Fork a session from `atuin ai resume` ([#4340](https://github.com/atuinsh/atuin/issues/4340))
+- *(ai)* Work out a session's heads on demand, with Codex rows linked to the row before ([#4341](https://github.com/atuinsh/atuin/issues/4341))
+- *(ai)* Catch sessions up with sync on resume, and fork from another machine's branch ([#4345](https://github.com/atuinsh/atuin/issues/4345))
+- *(ai)* Switch a diverged session's copy to another machine's branch on resume ([#4350](https://github.com/atuinsh/atuin/issues/4350))
+- *(ai)* Capture tool calls as well as messages ([#4352](https://github.com/atuinsh/atuin/issues/4352))
+- *(ai)* Capture and restore the diffs of agents' edits ([#4369](https://github.com/atuinsh/atuin/issues/4369))
+- *(ai)* Filter session reads by query and role, rank substring history matches first ([#4367](https://github.com/atuinsh/atuin/issues/4367))
+- *(ai)* Add `atuin resume` as short for `atuin ai resume` ([#4382](https://github.com/atuinsh/atuin/issues/4382))
+- *(ai)* List forks as a tree under their root in the session picker, mark running forks, and name the provider in Codex rollouts ([#4399](https://github.com/atuinsh/atuin/issues/4399))
+- *(ai)* Show the atuin id as ID and the harness's own as Harness ID in the resume picker's Inspect tab ([#4401](https://github.com/atuinsh/atuin/issues/4401))
+- *(ai)* Session picker reader pane, two-line rows grouped by day, visible scopes, per-session actions and an in-list resume chooser ([#4383](https://github.com/atuinsh/atuin/issues/4383))
+- *(ai)* Show atuin's MCP tool calls as 🐢 atuin <tool> in the session reader ([#4411](https://github.com/atuinsh/atuin/issues/4411))
+- *(ai)* Rename AI sessions to threads: atuin threads, [threads] and threads.db ([#4418](https://github.com/atuinsh/atuin/issues/4418))
+- *(ai-session)* Faster sidecar rebuilds, session grouping, and one search API ([#4302](https://github.com/atuinsh/atuin/issues/4302))
+- *(ai-session)* Fast-forward a behind transcript to its synced head ([#4344](https://github.com/atuinsh/atuin/issues/4344))
+- *(ai-session)* Search by message role and without subagents, and know a stateless MCP caller's own session ([#4385](https://github.com/atuinsh/atuin/issues/4385))
+- *(ai-session)* Show short session ids, and select text with the mouse in the resume picker ([#4404](https://github.com/atuinsh/atuin/issues/4404))
+- *(ai-session)* Capture sessions from when it's turned on, and atuin config enable ai-sessions ([#4389](https://github.com/atuinsh/atuin/issues/4389))
+- *(api-client)* Add the atuin.api.v1 protos ([#4312](https://github.com/atuinsh/atuin/issues/4312))
+- *(common)* Add BlockingPool, a cap on concurrent blocking work ([#4242](https://github.com/atuinsh/atuin/issues/4242))
+- *(daemon)* Store daemon socket path in pidfile ([#4253](https://github.com/atuinsh/atuin/issues/4253))
+- *(i18n)* Localize user-facing text with Fluent ([#4233](https://github.com/atuinsh/atuin/issues/4233))
+- *(mcp)* Add `atuin mcp install <agent>` and per-agent setup docs ([#4417](https://github.com/atuinsh/atuin/issues/4417))
+- *(output)* Add command_filter to drop output but keep history ([#4268](https://github.com/atuinsh/atuin/issues/4268))
+- *(pty-proxy)* Switch from OSC 133 to Atuin-specific sequence ([#4291](https://github.com/atuinsh/atuin/issues/4291))
+- *(search)* Add accept-cd and return-cd keymap actions ([#4319](https://github.com/atuinsh/atuin/issues/4319))
+- *(secrets)* Add several new known secrets formats ([#4364](https://github.com/atuinsh/atuin/issues/4364))
+- *(server)* Read the database password from db_password_file ([#4425](https://github.com/atuinsh/atuin/issues/4425))
+- Read login password and key from env or stdin ([#3498](https://github.com/atuinsh/atuin/issues/3498))
+- Enable workspaces by default ([#1838](https://github.com/atuinsh/atuin/issues/1838))
+- Capture ai agent sessions into the store ([#4212](https://github.com/atuinsh/atuin/issues/4212))
+- Automatically open login link ([#4351](https://github.com/atuinsh/atuin/issues/4351))
+- Send atuin register's login link to the hub's signup page ([#4353](https://github.com/atuinsh/atuin/issues/4353))
+- Config disable ([#4349](https://github.com/atuinsh/atuin/issues/4349))
+- Unify all data in `~/.atuin` (customizable with `ATUIN_HOME`) ([#4380](https://github.com/atuinsh/atuin/issues/4380))
+
+
+### Miscellaneous Tasks
+
+- *(buildkite)* Fix the installer hang and address #4274 review ([#4275](https://github.com/atuinsh/atuin/issues/4275))
+- *(buildkite)* Build tests once, split test jobs by timing ([#4278](https://github.com/atuinsh/atuin/issues/4278))
+- *(nix)* Build with crane and cache to atuin.cachix.org ([#4348](https://github.com/atuinsh/atuin/issues/4348))
+- *(nix)* Set USER so cachix runs in the CI container
+- *(nix)* Use stdenv.hostPlatform.isDarwin in atuin.nix ([#4391](https://github.com/atuinsh/atuin/issues/4391))
+- Sccache for codegen jobs, rust-cache for the rest ([#4214](https://github.com/atuinsh/atuin/issues/4214))
+- Fix Clippy warning about `time::Duration` ([#4231](https://github.com/atuinsh/atuin/issues/4231))
+- Rename `Backoff::Linear` to `Backoff::Constant` ([#4238](https://github.com/atuinsh/atuin/issues/4238))
+- Reduce record store disk usage ([#4249](https://github.com/atuinsh/atuin/issues/4249))
+- Run CI on Buildkite ([#4274](https://github.com/atuinsh/atuin/issues/4274))
+- Remove the GitHub Actions workflows Buildkite replaced ([#4277](https://github.com/atuinsh/atuin/issues/4277))
+- Use internal session ids ([#4279](https://github.com/atuinsh/atuin/issues/4279))
+- Tell hub when main moves
+- Tiny bit of CONTRIBUTING.md formatting ([#4317](https://github.com/atuinsh/atuin/issues/4317))
+- Land pull requests with /merge
+- One check per pipeline, and a merge status for /merge
+- Skip CI on the update /merge makes, and keep other repos' links as text
+- Keep lockfiles, vendored code and fixtures out of rg results
+- Gate each deploy on its own checks and skip unchanged subtrees
+
+
+### Performance
+
+- *(ai)* Make AI session rebuilds fast ([#4343](https://github.com/atuinsh/atuin/issues/4343))
+- *(ai-session)* Import existing sessions in batches, off the daemon's runtime ([#4408](https://github.com/atuinsh/atuin/issues/4408))
+- *(daemon)* Load the search index with a linear history scan ([#4347](https://github.com/atuinsh/atuin/issues/4347))
+- *(dotfiles)* Remove defunct bind feature detection for fish ([#2532](https://github.com/atuinsh/atuin/issues/2532))
+- Build the bundled SQLite with SQLITE_DEFAULT_MEMSTATUS=0 ([#4342](https://github.com/atuinsh/atuin/issues/4342))
+- Share Settings through Arc instead of deep-cloning it ([#4410](https://github.com/atuinsh/atuin/issues/4410))
+
+
+### Refactor
+
+- *(ai-session)* Squash sidecar migrations, intern repeated message text, drop session transcript ([#4371](https://github.com/atuinsh/atuin/issues/4371))
+- *(ai-session)* Drop compatibility with records, checkpoints and daemons from earlier builds ([#4373](https://github.com/atuinsh/atuin/issues/4373))
+- *(deps)* Bump vmactions/omnios-vm from 1.3.4 to 1.3.6 ([#4029](https://github.com/atuinsh/atuin/issues/4029))
+- *(deps)* Bump debian from bookworm-20260713-slim to bookworm-20260918-slim ([#4025](https://github.com/atuinsh/atuin/issues/4025))
+- *(deps)* Bump lukemathwalker/cargo-chef from `e406ad0` to `9a2089c` ([#4026](https://github.com/atuinsh/atuin/issues/4026))
+- *(deps)* Bump urllib3 from 2.7.0 to 2.8.0 in /docs in the uv group across 1 directory ([#4313](https://github.com/atuinsh/atuin/issues/4313))
+- *(deps)* Bump xxhash-rust from 0.8.15 to 0.8.16 in the cargo group across 1 directory ([#4322](https://github.com/atuinsh/atuin/issues/4322))
+- *(deps)* Bump tokio-util from 0.7.18 to 0.7.19 ([#4289](https://github.com/atuinsh/atuin/issues/4289))
+- *(deps)* Bump rustix from 1.1.4 to 1.1.5 ([#4288](https://github.com/atuinsh/atuin/issues/4288))
+- *(deps)* Bump colored from 2.2.0 to 3.1.1 ([#4339](https://github.com/atuinsh/atuin/issues/4339))
+- *(deps)* Bump async-trait from 0.1.89 to 0.1.92 ([#4338](https://github.com/atuinsh/atuin/issues/4338))
+- *(deps)* Bump mozilla-actions/sccache-action from 0.0.9 to 0.0.11 ([#4287](https://github.com/atuinsh/atuin/issues/4287))
+- *(deps)* Bump thiserror from 2.0.19 to 2.0.21 ([#4284](https://github.com/atuinsh/atuin/issues/4284))
+- *(deps)* Bump libc from 0.2.186 to 0.2.190 ([#4397](https://github.com/atuinsh/atuin/issues/4397))
+- *(deps)* Bump lukemathwalker/cargo-chef from `9a2089c` to `b4b459d` ([#4394](https://github.com/atuinsh/atuin/issues/4394))
+- *(deps)* Bump debian from bookworm-20260918-slim to bookworm-20261005-slim ([#4393](https://github.com/atuinsh/atuin/issues/4393))
+- Hold secrets in secrecy types ([#4237](https://github.com/atuinsh/atuin/issues/4237))
+- Improve `Shell::default_shell`; fixes hanging test under Nextest ([#4267](https://github.com/atuinsh/atuin/issues/4267))
+- Switch from `directories` to `dirs` ([#4306](https://github.com/atuinsh/atuin/issues/4306))
+- Clean up atuin-common crate features ([#4323](https://github.com/atuinsh/atuin/issues/4323))
+- Add `PathBufExt::joined` to avoid unnecessary cloning of `PathBuf`s ([#4409](https://github.com/atuinsh/atuin/issues/4409))
+
+
+### Testing
+
+- *(ai-session)* E2e tests for capture, sync and resume; scan new dirs in the tree watcher ([#4368](https://github.com/atuinsh/atuin/issues/4368))
+- Deflake the e2e shell tests
+
+
 ## 18.23.0
 
 ### Bug Fixes

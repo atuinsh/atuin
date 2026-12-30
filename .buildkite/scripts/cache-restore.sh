@@ -9,16 +9,18 @@ log=$(mktemp)
 status=0
 buildkite-agent cache restore "$@" 2>&1 | tee "$log" || status=$?
 
-# The agent logs one outcome per cache:
-#   Cache restored cache_id=target ... fallback_used=false   (exact entry)
-#   Cache restored cache_id=target ... fallback_used=true    (older entry)
-#   Cache not restored (not found) cache_id=target ...
-# (with colour codes, stripped first). If this format ever changes, nothing
-# is recorded and branches just don't save, as before.
+# The agent logs each cache's name, then its outcome:
+#   ... INFO   Restoring cache: target
+#   Cache restored using exact key target-... from pipeline=..., branch=...
+#   Cache restored using fallback key target-... from ...   (older entry)
+#   Cache miss
+# (with colour codes, stripped first). The outcome line doesn't name the
+# cache, so the name comes from the line before it. If this format ever
+# changes, nothing is recorded and branches just don't save, as before.
 esc=$(printf '\033')
-sed -E "s/${esc}\[[0-9;]*m//g" "$log" | sed -n -E \
-  -e 's/.*Cache restored cache_id=([^ ]+) .*fallback_used=true.*/\1/p' \
-  -e 's/.*Cache not restored .*cache_id=([^ ]+).*/\1/p' \
-  >>"${TMPDIR:-/tmp}/cache-inexact"
+sed -E "s/${esc}\[[0-9;]*m//g" "$log" | awk '
+  /Restoring cache: / { name = $NF }
+  /Cache restored using fallback key / || /Cache miss/ { print name }
+' >>"${TMPDIR:-/tmp}/cache-inexact"
 rm -f "$log"
 exit "$status"

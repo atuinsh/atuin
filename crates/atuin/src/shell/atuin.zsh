@@ -28,23 +28,41 @@ else
 fi
 
 if [[ -z "${ATUIN_SESSION:-}" || "${ATUIN_SHLVL:-}" != "$SHLVL" ]]; then
-    export ATUIN_SESSION=$(atuin uuid)
+    # Build a UUIDv7 in-shell to avoid spawning `atuin uuid`. The random bits
+    # aren't from $RANDOM, as shells started together can share its sequence.
+    __atuin_set_session() {
+        emulate -L zsh -o no_multibyte
+        local bytes hex session
+        local -i i ms=$((EPOCHREALTIME * 1000))
+        # Without -u 0, an interactive shell reads the keyboard instead.
+        ((ms)) && read -r -k 10 -u 0 bytes </dev/urandom || return
+        for ((i = 1; i <= 10; i++)); do
+            printf -v hex '%s%02x' "$hex" "'${bytes[i]}"
+        done
+        printf -v session '%012x7%s%x%s' "$ms" \
+            "${hex[1,3]}" "$((0x${hex[4]} & 3 | 8))" "${hex[5,19]}"
+        # Before Zsh 5.3, `printf -v` prints its arguments and succeeds.
+        [[ ${#session} -eq 32 ]] || return
+        ATUIN_SESSION=$session
+    }
+    __atuin_set_session >/dev/null 2>&1 || ATUIN_SESSION=$(atuin uuid)
+    unset -f __atuin_set_session
+    export ATUIN_SESSION
     export ATUIN_SHLVL=$SHLVL
 fi
 ATUIN_HISTORY_ID=""
 
-if [[ -z ${__atuin_pty_proxy_owns_tty-} ]]; then
+if [[ -z ${__atuin_pty_proxy_owns_tty-} ]] && [[ -n ${ATUIN_PTY_PROXY_ACTIVE-} ]]; then
     # The pty-proxy preamble also sets this variable, but make sure it's set here,
     # so a manually started proxy still functions when `pty_proxy.enabled` is false.
-    __atuin_pty_proxy_owns_tty=0
-    if [[ -n ${ATUIN_PTY_PROXY_ACTIVE-} ]]; then
-        if __atuin_pty_proxy_answer=$(atuin __internal pty-proxy-active 2>/dev/null) &&
-            [[ $__atuin_pty_proxy_answer = 1 ]]
-        then
-            __atuin_pty_proxy_owns_tty=1
-        fi
-        unset __atuin_pty_proxy_answer
+    if __atuin_pty_proxy_answer=$(atuin __internal pty-proxy-active 2>/dev/null) &&
+      [[ $__atuin_pty_proxy_answer = [01] ]]
+    then
+      __atuin_pty_proxy_owns_tty=$__atuin_pty_proxy_answer
+    else
+      __atuin_pty_proxy_owns_tty=-1
     fi
+    unset -v __atuin_pty_proxy_answer
 fi
 
 __atuin_mark_output_start() {
@@ -240,14 +258,14 @@ _atuin_up_search_viins() {
     _atuin_up_search --keymap-mode=vim-insert
 }
 
-# `atuin ai resume`: pick a captured AI coding-agent session. The result uses
+# `atuin threads resume`: pick a captured AI coding-agent session. The result uses
 # the same protocol as the history search: `__atuin_accept__:` runs it.
 _atuin_ai_resume() {
     emulate -L zsh
     zle -I
 
     local output __atuin_status
-    output=$(ATUIN_SHELL=zsh ATUIN_QUERY=$BUFFER atuin ai resume --shell-widget "$@" 3>&1 1>&2 2>&3 3>&-)
+    output=$(ATUIN_SHELL=zsh ATUIN_QUERY=$BUFFER atuin threads resume --shell-widget "$@" 3>&1 1>&2 2>&3 3>&-)
     __atuin_status=$?
 
     zle reset-prompt

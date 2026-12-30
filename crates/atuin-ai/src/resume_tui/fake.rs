@@ -10,7 +10,8 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use atuin_client::ai_session::{
-    AiSessionDatabase, Analysis, HarnessKind, HarnessSession, Message, NativeSessionId, SourceId,
+    AiSessionDatabase, Analysis, AtuinSessionId, HarnessKind, HarnessSession, Message,
+    NativeSessionId, SourceId,
 };
 use atuin_common::harnesstools::Harness as _;
 use atuin_common::harnesstools::continuation::Flattened;
@@ -19,16 +20,19 @@ use atuin_common::harnesstools::resume::CwdRequirement;
 use atuin_common::harnesstools::session::{Content, Role as Said, Usage};
 use atuin_common::harnesstools::sync::{LocalTip, Stamp};
 use atuin_domain::record::{HostId, RecordId};
+use jiff::{SignedDuration, Timestamp};
 use parking_lot::Mutex;
-use time::{Duration, OffsetDateTime};
 
 use super::ResumeContext;
 use super::catchup::CatchUp;
 use super::resumer::{
-    Continued, ForkFrom, Forked, NotResumable, Restore, Resume, ResumeError, ResumePlan,
+    Continued, ForkFrom, Forked, NotResumable, Restore, Restored, Resume, ResumeError, ResumePlan,
     ResumeTarget, Resumer, Switched,
 };
-use super::source::{Relation, SessionFilter, SessionPreview, SessionRow, SessionSource, Snippet};
+use super::source::{
+    Relation, SessionFilter, SessionPreview, SessionRow, SessionSource, Snippet, Transcript,
+    TranscriptBuilder,
+};
 
 pub const THIS_HOST_ID: &str = "01900000000070008000000000000001";
 pub const REPO: &str = "/home/ellie/src/atuin";
@@ -36,8 +40,8 @@ pub const REPO: &str = "/home/ellie/src/atuin";
 pub const DELETED_WORKTREE: &str = "/home/ellie/src/atuin/.claude/worktrees/theme-preview";
 
 /// The fixed "now" the fake sessions are relative to, so renders are deterministic.
-pub fn now() -> OffsetDateTime {
-    time::macros::datetime!(2026-09-27 15:00:00 UTC)
+pub fn now() -> Timestamp {
+    "2026-09-27T15:00:00Z".parse::<Timestamp>().unwrap()
 }
 
 /// Where the fake picker runs: in the atuin repo on the `ai-resume` branch.
@@ -52,9 +56,9 @@ pub fn context() -> ResumeContext {
 
 /// A bare row with sensible defaults, for tests.
 pub fn row(harness: HarnessKind, id: &str, title: &str) -> SessionRow {
-    let started_at = now() - Duration::hours(1);
+    let started_at = now() - SignedDuration::from_hours(1);
     SessionRow {
-        atuin_id: handle(harness, id).atuin_id(started_at),
+        atuin_id: atuin_id(harness, id, started_at),
         handle: handle(harness, id),
         parent: None,
         relation: Relation::Root,
@@ -65,12 +69,15 @@ pub fn row(harness: HarnessKind, id: &str, title: &str) -> SessionRow {
         model: None,
         host_id: THIS_HOST_ID.to_owned(),
         started_at,
-        updated_at: now() - Duration::minutes(30),
-        active_at: now() - Duration::minutes(30),
+        updated_at: now() - SignedDuration::from_mins(30),
+        active_at: now() - SignedDuration::from_mins(30),
         messages: 10,
         usage: Usage::default(),
         children: 0,
         matched: None,
+        matched_at: None,
+        tree: String::new(),
+        forks_at: None,
     }
 }
 
@@ -79,6 +86,16 @@ fn handle(harness: HarnessKind, id: &str) -> HarnessSession {
         harness,
         session: NativeSessionId::from(id.to_owned()),
     }
+}
+
+/// A fake session's atuin id: a UUIDv7 at its start, like a minted one, but with its other bits
+/// from its handle, so renders are deterministic.
+fn atuin_id(harness: HarnessKind, id: &str, started_at: Timestamp) -> AtuinSessionId {
+    let millis = u64::try_from(started_at.as_millisecond()).unwrap_or(0);
+    let hash = xxhash_rust::xxh3::xxh3_128(format!("{harness:?}:{id}").as_bytes()).to_le_bytes();
+    let mut bits = [0; 10];
+    bits.copy_from_slice(&hash[..10]);
+    uuid::Builder::from_unix_timestamp_millis(millis, &bits).into_uuid().into()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -162,7 +179,7 @@ pub fn synced_row(
         .session(handle.clone())
         .source_id(SourceId::from(id.to_owned()))
         .parent_source_id(parent.map(|p| SourceId::from(p.to_owned())))
-        .timestamp(now() - Duration::hours(1) + Duration::minutes(minutes))
+        .timestamp(now() - SignedDuration::from_hours(1) + SignedDuration::from_mins(minutes))
         .role(role)
         .content(vec![Content::Text(format!("message {id}"))])
         .build();
@@ -178,8 +195,8 @@ struct Spec {
     branch: Option<&'static str>,
     model: &'static str,
     host: &'static str,
-    age: Duration,
-    duration: Duration,
+    age: SignedDuration,
+    duration: SignedDuration,
     msgs: u64,
     messages: Vec<(Role, &'static str)>,
 }
@@ -210,7 +227,7 @@ fn build(spec: Spec, relation: Relation, parent: Option<&SessionRow>) -> FakeSes
     };
     FakeSession {
         row: SessionRow {
-            atuin_id: handle(spec.harness, spec.id).atuin_id(updated_at - spec.duration),
+            atuin_id: atuin_id(spec.harness, spec.id, updated_at - spec.duration),
             handle: handle(spec.harness, spec.id),
             parent: parent.map(|p| p.handle.clone()),
             relation,
@@ -233,6 +250,9 @@ fn build(spec: Spec, relation: Relation, parent: Option<&SessionRow>) -> FakeSes
             },
             children: 0,
             matched: None,
+            matched_at: None,
+            tree: String::new(),
+            forks_at: None,
         },
         parent: parent.map(|p| p.handle.clone()),
         root: None,
@@ -253,9 +273,9 @@ impl FakeSource {
         use Role::{Assistant as A, User as U};
 
         let mut sessions = Vec::new();
-        let m = Duration::minutes;
-        let h = Duration::hours;
-        let d = Duration::days;
+        let m = SignedDuration::from_mins;
+        let h = SignedDuration::from_hours;
+        let d = |days: i64| SignedDuration::from_hours(24 * days);
 
         let resume = build(
             Spec {
@@ -266,7 +286,7 @@ impl FakeSource {
                 branch: Some("ai-resume"),
                 model: "claude-opus-4-5",
                 host: HERE,
-                age: Duration::seconds(30),
+                age: SignedDuration::from_secs(30),
                 duration: h(3),
                 msgs: 142,
                 messages: vec![
@@ -415,7 +435,7 @@ impl FakeSource {
                 branch: Some("main"),
                 model: "gpt-5-codex",
                 host: HERE,
-                age: Duration::seconds(95),
+                age: SignedDuration::from_secs(95),
                 duration: m(20),
                 msgs: 27,
                 messages: vec![
@@ -889,6 +909,12 @@ impl SessionSource for FakeSource {
                     .iter()
                     .flat_map(|g| g.messages.iter().map(|(_, t)| *t))
                     .find_map(|t| snippet(t, &terms));
+                // As the database does: only a match in the session's own messages has a place.
+                row.matched_at = s
+                    .messages
+                    .iter()
+                    .position(|(_, t)| snippet(t, &terms).is_some())
+                    .and_then(|i| u64::try_from(i).ok());
             }
             rows.push((score, row));
         }
@@ -906,7 +932,9 @@ impl SessionSource for FakeSource {
             .sessions
             .iter()
             .filter(|s| {
-                s.row.handle.session.as_ref().starts_with(id) || s.row.atuin_id.has_prefix(id)
+                s.row.handle.session.as_ref().starts_with(id)
+                    || s.row.atuin_id.has_prefix(id)
+                    || s.row.atuin_id.has_suffix(id)
             })
             .map(|s| s.row.clone())
             .collect())
@@ -929,6 +957,21 @@ impl SessionSource for FakeSource {
                 .find(|(r, _)| *r == Role::Assistant)
                 .map(|(_, t)| (*t).to_owned()),
         })
+    }
+
+    async fn transcript(&self, session: &HarnessSession) -> eyre::Result<Transcript> {
+        let mut transcript = TranscriptBuilder::default();
+        if let Some(s) = self.sessions.iter().find(|s| &s.row.handle == session) {
+            transcript.counted(s.row.messages);
+            for (index, (role, text)) in (0u64..).zip(&s.messages) {
+                transcript.at(index);
+                match role {
+                    Role::User => transcript.prompt(text),
+                    Role::Assistant => transcript.reply(text),
+                }
+            }
+        }
+        Ok(transcript.finish())
     }
 
     async fn children(&self, session: &HarnessSession) -> eyre::Result<Vec<SessionRow>> {
@@ -994,6 +1037,8 @@ pub struct FakeResumer {
     pub forks: Arc<Mutex<Vec<ForkFrom>>>,
     /// The head each switch went to.
     pub switches: Arc<Mutex<Vec<SourceId>>>,
+    /// The head each continuation followed, if one was named.
+    pub continues: Arc<Mutex<Vec<Option<SourceId>>>>,
 }
 
 impl Default for FakeResumer {
@@ -1003,6 +1048,7 @@ impl Default for FakeResumer {
             catch_up: None,
             forks: Arc::default(),
             switches: Arc::default(),
+            continues: Arc::default(),
         }
     }
 }
@@ -1044,7 +1090,10 @@ impl Resumer for FakeResumer {
             let ago = now() - session.active_at;
             return Ok(Resume {
                 catch_up: self.catch_up.is_some(),
-                live: ago < Duration::seconds(i64::try_from(super::state::LIVE_SECS).unwrap_or(0)),
+                live: ago
+                    < SignedDuration::from_secs(
+                        i64::try_from(super::state::LIVE_SECS).unwrap_or(0),
+                    ),
                 ..Resume::ready(plan)
             });
         }
@@ -1075,13 +1124,16 @@ impl Resumer for FakeResumer {
         _source: &dyn SessionSource,
         session: &SessionRow,
         _restore: &Restore,
-    ) -> Result<ResumePlan, NotResumable> {
+    ) -> Result<Restored, NotResumable> {
         let native = PathBuf::from(format!("/restored/{}.jsonl", session.handle.session));
-        self.plan_for(session, Some(native))
+        Ok(Restored {
+            plan: self.plan_for(session, Some(native))?,
+            status: "restored the thread from sync".to_owned(),
+        })
     }
 
-    /// Every other harness is installed. A session of a harness atuin can't read back (Copilot)
-    /// can't be continued anywhere.
+    /// Every other harness is installed. A session of a harness atuin doesn't know can't be
+    /// continued anywhere.
     fn continue_targets(&self, session: &SessionRow) -> Vec<HarnessKind> {
         if session.handle.harness.harness().is_none() {
             return Vec::new();
@@ -1099,7 +1151,9 @@ impl Resumer for FakeResumer {
         _source: &dyn SessionSource,
         session: &SessionRow,
         target: HarnessKind,
+        head: Option<&SourceId>,
     ) -> Result<Continued, NotResumable> {
+        self.continues.lock().push(head.cloned());
         let mut row = session.clone();
         row.handle = HarnessSession {
             harness: target,
@@ -1112,13 +1166,13 @@ impl Resumer for FakeResumer {
             flattened: Flattened {
                 tool_calls: 42,
                 tool_results: 42,
-                reasoning: 7,
             },
+            along: None,
             note: None,
         })
     }
 
-    /// Every harness atuin writes is installed.
+    /// Every harness is installed.
     fn can_fork(&self, session: &SessionRow) -> bool {
         session.handle.harness.harness().is_some()
     }

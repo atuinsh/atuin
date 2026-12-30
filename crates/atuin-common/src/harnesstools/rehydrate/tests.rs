@@ -8,10 +8,11 @@ fn row(id: &str, role: Role, content: Vec<Content>) -> RehydrateMessage {
     RehydrateMessage {
         source_id: id.to_owned(),
         parent_source_id: None,
-        timestamp: OffsetDateTime::UNIX_EPOCH,
+        timestamp: Timestamp::UNIX_EPOCH,
         role,
         content,
         model: None,
+        provider: None,
         usage: None,
         stop_reason: None,
         turn_id: None,
@@ -44,6 +45,36 @@ fn contents(rows: &[RehydrateMessage]) -> Vec<(&str, Vec<Content>)> {
     rows.iter().map(|m| (m.source_id.as_str(), m.content.clone())).collect()
 }
 
+/// Sync hands rows over in timestamp order, and a continuation from a machine whose clock is
+/// behind sorts before the rows it follows (`a_turn_behind`); the transcript has each row after
+/// its parent again, and what followed the continuation along with it. Rows naming no parent, or
+/// one that isn't there, keep their place; rows waiting for each other come last, as given.
+#[rstest]
+#[case::a_turn_behind(&[("u2", "a1"), ("a2", "u2"), ("u1", ""), ("a1", "u1")], &["u1", "a1", "u2", "a2"])]
+#[case::in_order(&[("u1", ""), ("a1", "u1"), ("u2", "a1"), ("a2", "u2")], &["u1", "a1", "u2", "a2"])]
+#[case::followers_come_along(
+    &[("a2", "u2"), ("u3", "a2"), ("u2", "a1"), ("u1", ""), ("a1", "u1")],
+    &["u1", "a1", "u2", "a2", "u3"]
+)]
+#[case::unlinked_rows_keep_their_place(
+    &[("title", ""), ("a1", "u1"), ("u1", ""), ("note", "gone")],
+    &["title", "u1", "a1", "note"]
+)]
+#[case::waiting_on_each_other(&[("a", "b"), ("b", "a"), ("c", "")], &["c", "a", "b"])]
+#[case::its_own_parent(&[("a", "a"), ("b", "a")], &["a", "b"])]
+fn no_row_precedes_its_parent(#[case] rows: &[(&str, &str)], #[case] expected: &[&str]) {
+    let rows = rows
+        .iter()
+        .map(|(id, parent)| RehydrateMessage {
+            parent_source_id: (!parent.is_empty()).then(|| (*parent).to_owned()),
+            ..row(id, Role::User, vec![])
+        })
+        .collect();
+    let ordered = parent_order(rows);
+    let ids: Vec<&str> = ordered.iter().map(|m| m.source_id.as_str()).collect();
+    assert_eq!(ids, expected);
+}
+
 /// A Claude Code turn as capture syncs it: its text, calls without their input, each result on a
 /// line of its own, and the answer after them.
 fn turn() -> Vec<RehydrateMessage> {
@@ -67,14 +98,15 @@ fn turn() -> Vec<RehydrateMessage> {
     rows
 }
 
-/// Merged by runs, a turn is one assistant row, the first, holding the text and the notes in
-/// order (repeats counted), and the rows merged into it and the results are left empty.
+/// Merged by runs, a turn is one assistant row, the last, holding the text and the notes in
+/// order (repeats counted), and the rows merged into it and the results are left empty. The
+/// turn's tip keeps its id: what goes on from it on another machine goes on from the same row.
 #[rstest]
-fn runs_merge_into_their_first_row() {
+fn runs_merge_into_their_last_row() {
     let rows = flatten_uncaptured_calls(&turn(), &Flatten::Runs);
     assert_eq!(contents(&rows), vec![
         ("u1", vec![text("fix the tests")]),
-        ("a1", vec![text("Looking.\n\n[ran a shell command] ×2\n[edited a file]\n\nFixed.")]),
+        ("a1", vec![]),
         ("a2", vec![]),
         ("t1", vec![]),
         ("a3", vec![]),
@@ -82,11 +114,10 @@ fn runs_merge_into_their_first_row() {
         ("a4", vec![]),
         ("a5", vec![]),
         ("t3", vec![]),
-        ("a6", vec![]),
+        ("a6", vec![text("Looking.\n\n[ran a shell command] ×2\n[edited a file]\n\nFixed.")]),
         ("u2", vec![text("thanks")]),
     ]);
-    // The turn no longer ends on a call.
-    assert_eq!(rows[1].stop_reason, None);
+    assert_eq!(rows[9].stop_reason, None);
 }
 
 /// A run ending on a call it no longer makes ends the turn instead.
@@ -95,8 +126,8 @@ fn a_run_ending_on_a_flattened_call_ends_the_turn() {
     let mut rows = turn();
     rows.truncate(5);
     let rows = flatten_uncaptured_calls(&rows, &Flatten::Runs);
-    assert_eq!(rows[1].content, vec![text("Looking.\n\n[ran a shell command] ×2")]);
-    assert_eq!(rows[1].stop_reason, Some(StopReason::EndTurn));
+    assert_eq!(rows[4].content, vec![text("Looking.\n\n[ran a shell command] ×2")]);
+    assert_eq!(rows[4].stop_reason, Some(StopReason::EndTurn));
 }
 
 /// Joined as notes, each note goes to the text before it in the turn, and the rows after it stay
@@ -220,9 +251,9 @@ fn a_failed_row_is_not_merged() {
     ];
     let rows = flatten_uncaptured_calls(&rows, &Flatten::Runs);
     assert_eq!(contents(&rows), vec![
-        ("a1", vec![text("trying\n\n[read a file]")]),
+        ("a1", vec![]),
         ("a2", vec![text("[ran a shell command]"), Content::Error("overloaded".to_owned())]),
-        ("a3", vec![]),
+        ("a3", vec![text("trying\n\n[read a file]")]),
     ]);
 }
 

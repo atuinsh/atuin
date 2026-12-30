@@ -1,23 +1,34 @@
+use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use atuin_common::encryption::paseto_v4::{EncryptedData, Key};
+use atuin_common::harnesstools::session::synthetic::SYNTHETIC;
+use atuin_common::harnesstools::session::{Content, Role};
 use atuin_domain::record::{
     DecryptedData, Host, HostId, Record, RecordId, RecordIdx, RecordSeriesKey, RecordTag,
     RecordVersion,
 };
-use tracing::warn;
+use itertools::Itertools as _;
+use tracing::{debug, warn};
 use typed_builder::TypedBuilder;
 
-use crate::ai_session::Message;
-use crate::ai_session::database::{AiSessionDatabase, DbError, PreparedMessage, Watermark};
-use crate::record::decode::decode_parallel;
+use crate::ai_session::database::{
+    AiSessionDatabase, ContentFormat, DbError, Generation, NewRow, PreparedMessage, Watermark,
+};
+use crate::ai_session::{HarnessKind, Message, ThreadDeletion};
+use crate::record::decode::{decode_parallel, map_parallel};
 use crate::record::sqlite_store::SqliteStore;
+
+/// The zstd level of a v2 record's body: on captured messages, higher levels shrink them only a
+/// little more, for several times the time.
+const RECORD_ZSTD_LEVEL: i32 = 3;
 
 /// Records read from the record store at a time while reprojecting, each page appended in one
 /// transaction: fewer, larger commits flush and merge the search index far less often. A page
 /// holds capture off for as long as it takes to append (a fraction of a second).
-const REPROJECT_PAGE: u64 = 4096;
+const REPROJECT_PAGE: u16 = 4096;
 
 /// How many times one reprojection starts over after an invalidation lands in the middle of it.
 /// Past that it gives up for now with [`BuildError::Incomplete`]: the invalidation cleared the
@@ -31,27 +42,81 @@ pub struct AiSessionStore {
     key: Key,
 }
 
+/// What capture knows of this host's watermark before it pushes a record, for
+/// [`AiSessionStore::advance_past_capture`] to move it past the record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptureMark {
+    /// Nothing but the invalidation generation, read before the push.
+    Unknown(Generation),
+    /// Where capture last moved it, and the generation it moved it under: no invalidation since
+    /// means it still stands there.
+    Moved {
+        generation: Generation,
+        mark: Watermark,
+    },
+}
+
+#[expect(clippy::large_enum_variant, reason = "nearly every record carries a message")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AiSessionRecord {
     Message(Message),
+    Delete(ThreadDeletion),
+    /// A discarded message's original slot when a store has already removed its payload.
+    Erased,
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum DecodeError {
-    #[error("empty ai-session record")]
+    #[error("empty thread record")]
     Empty,
-    #[error("unknown ai-session record kind {0}")]
+    #[error("unknown thread record kind {0}")]
     UnknownKind(u8),
-    #[error("unknown ai-session record version {}", .0.as_str())]
+    #[error("unknown or empty thread deletion target")]
+    UnknownDeletion,
+    #[error("unknown thread record version {}", .0.as_str())]
     UnknownVersion(RecordVersion),
-    #[error("failed to decode ai-session record body: {0}")]
+    /// Only written by builds from before records stored the session's id.
+    #[error("thread record version {} is no longer read", .0.as_str())]
+    Retired(RecordVersion),
+    #[error("failed to decode thread record body: {0}")]
     Body(#[from] rmp_serde::decode::Error),
+    #[error("failed to decompress thread record body: {0}")]
+    Decompress(#[source] std::io::Error),
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum PushError {
+    #[error("unknown or empty thread deletion target")]
+    InvalidDeletion,
+    #[error("a thread or message identifier is too large for encrypted sync")]
+    DeletionTooLarge,
     #[error(transparent)]
     Store(#[from] eyre::Report),
+}
+
+/// Errors returned by [`AiSessionStore::load`] and [`AiSessionStore::page`].
+#[derive(Debug, thiserror::Error)]
+pub enum LoadError {
+    #[error(transparent)]
+    Store(#[from] eyre::Report),
+}
+
+/// A record [`AiSessionStore::load`] or [`AiSessionStore::page`] read, as the store holds it now.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Loaded {
+    /// Its message, with the host from the record's envelope.
+    Message(Box<Message>),
+    /// Not stored: its push hasn't happened yet, or failed. Only [`AiSessionStore::load`] reports
+    /// it.
+    Missing,
+    /// Stored, but this build can't read it yet: under another key, or of a kind or version from a
+    /// later build. A message that holds a [`Content::Unknown`] block is held too. Octavo keeps
+    /// the first copy of a message that it's given, so the message waits for a build that reads
+    /// all of it.
+    Held,
+    /// Stored, and no build will read it: of another tag, retired, undecodable, or an api-request
+    /// blob.
+    Skipped,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -62,47 +127,138 @@ pub enum BuildError {
     Db(#[from] DbError),
     /// Invalidations kept landing in the middle of it: after `REPROJECT_PASSES` passes the
     /// sidecar may still be missing records. The next reprojection replays what this one left.
-    #[error("the ai-session projection kept being invalidated, and is incomplete")]
+    #[error("the threads projection kept being invalidated, and is incomplete")]
     Incomplete,
     /// Only [`AiSessionStore::reproject_beside_capture`]: the host's series was rewritten or
     /// deleted under its watermark, and forgetting what it projected would delete rows of this
     /// host, which capture dedups against. Nothing was forgotten: the caller must have it
     /// forgotten with capture held off, then replay.
-    #[error("the ai-session records of host {0} were rewritten under capture")]
+    #[error("the thread records of host {0} were rewritten under capture")]
     ForgetHeldOff(HostId),
 }
 
 impl AiSessionRecord {
     const MESSAGE_KIND: u8 = 0;
+    const DELETE_KIND: u8 = 1;
+    const ERASED_KIND: u8 = 2;
 
-    /// v0: named msgpack, without [`Message::atuin_id`]. v1: positional, so any change to
-    /// [`Message`]'s fields needs a new version.
-    pub const VERSION: RecordVersion = RecordVersion::V1;
+    /// v1: positional msgpack, so any change to [`Message`]'s fields needs a new version. v2:
+    /// v1's body, compressed with zstd (captured tool payloads compress about 2.4 times). v0
+    /// (named msgpack, without [`Message::atuin_id`]) is no longer read.
+    pub const VERSION: RecordVersion = RecordVersion::V2;
 
-    /// A kind byte, then the positional msgpack body.
+    /// The version this record is written as, all with the same body: [`Self::VERSION`], or v3
+    /// for a message naming a harness v2 readers don't know (omp), or with a field they don't
+    /// ([`Message::provider`]), v4 for one naming a harness v3 readers don't know (Grok), or v5
+    /// for one naming a harness v4 readers don't know (Amp, and any added since). Readers skip
+    /// what they can't decode for good, and hold a version they don't know until they're
+    /// upgraded. v5 readers read a harness they don't know as [`HarnessKind::Unknown`], so later
+    /// harnesses need no version of their own.
+    ///
+    /// A message that holds a block v5 readers don't know is written as v6. v6 readers read a
+    /// block that they don't know as [`Content::Unknown`]. So later blocks need no version of
+    /// their own either.
     #[must_use]
-    pub fn serialize(&self) -> Vec<u8> {
+    pub fn version(&self) -> RecordVersion {
         match self {
+            Self::Delete(_) | Self::Erased => Self::VERSION,
             Self::Message(msg) => {
-                let mut out = vec![Self::MESSAGE_KIND];
-                out.extend(rmp_serde::to_vec(msg).expect("Message is always serializable"));
-                out
+                let harnesses: Vec<_> = std::iter::once(msg.session.harness)
+                    .chain(msg.parent.as_ref().map(|p| p.harness))
+                    .collect();
+                let v4_knows = |h: &HarnessKind| {
+                    matches!(
+                        h,
+                        HarnessKind::Unknown
+                            | HarnessKind::ClaudeCode
+                            | HarnessKind::Codex
+                            | HarnessKind::Copilot
+                            | HarnessKind::Opencode
+                            | HarnessKind::Pi
+                            | HarnessKind::Omp
+                            | HarnessKind::Grok
+                    )
+                };
+                // This match names every block kind, so a new kind has to be placed in it. v5
+                // readers know no kind added since.
+                let v5_knows = |c: &Content| match c {
+                    Content::Text(_)
+                    | Content::Reasoning(_)
+                    | Content::ToolUse(_)
+                    | Content::ToolResult(_)
+                    | Content::Other(_)
+                    | Content::ReasoningSummary { .. }
+                    | Content::Summary(_)
+                    | Content::Error(_)
+                    | Content::Patch(_) => true,
+                    // A block kept from a newer build's record. v5 readers don't know it either.
+                    Content::Unknown(_) => false,
+                };
+                if !msg.content.iter().all(v5_knows) {
+                    RecordVersion::V6
+                } else if !harnesses.iter().all(v4_knows) {
+                    RecordVersion::V5
+                } else if harnesses.contains(&HarnessKind::Grok) {
+                    RecordVersion::V4
+                } else if harnesses.contains(&HarnessKind::Omp) || msg.provider.is_some() {
+                    RecordVersion::V3
+                } else {
+                    Self::VERSION
+                }
             }
         }
     }
 
+    /// A kind byte, then the zstd-compressed positional msgpack body.
+    #[must_use]
+    pub fn serialize(&self) -> Vec<u8> {
+        let (kind, body) = match self {
+            Self::Message(msg) => (Self::MESSAGE_KIND, rmp_serde::to_vec(msg)),
+            Self::Delete(deletion) => (Self::DELETE_KIND, rmp_serde::to_vec(deletion)),
+            Self::Erased => return vec![Self::ERASED_KIND],
+        };
+        let mut out = vec![kind];
+        let body = body.expect("thread records are always serializable");
+        out.extend(
+            zstd::bulk::compress(&body, RECORD_ZSTD_LEVEL)
+                .expect("compressing to memory cannot fail"),
+        );
+        out
+    }
+
     pub fn deserialize(bytes: &[u8], version: &RecordVersion) -> Result<Self, DecodeError> {
         let (&kind, body) = bytes.split_first().ok_or(DecodeError::Empty)?;
+        if kind == Self::ERASED_KIND && body.is_empty() {
+            return Ok(Self::Erased);
+        }
+        if kind == Self::DELETE_KIND {
+            if version != &Self::VERSION {
+                return Err(DecodeError::UnknownVersion(version.clone()));
+            }
+            let body = zstd::stream::decode_all(body).map_err(DecodeError::Decompress)?;
+            let deletion: ThreadDeletion = rmp_serde::from_slice(&body)?;
+            return if deletion.is_valid() {
+                Ok(Self::Delete(deletion))
+            } else {
+                Err(DecodeError::UnknownDeletion)
+            };
+        }
         if kind != Self::MESSAGE_KIND {
             return Err(DecodeError::UnknownKind(kind));
         }
 
-        // from_slice reads a map by name (v0) or an array by position (v1).
         match version {
-            RecordVersion::V0 | RecordVersion::V1 => {
-                Ok(Self::Message(rmp_serde::from_slice(body)?))
+            RecordVersion::V0 => Err(DecodeError::Retired(RecordVersion::V0)),
+            RecordVersion::V1 => Ok(Self::Message(rmp_serde::from_slice(body)?)),
+            RecordVersion::V2
+            | RecordVersion::V3
+            | RecordVersion::V4
+            | RecordVersion::V5
+            | RecordVersion::V6 => {
+                let body = zstd::stream::decode_all(body).map_err(DecodeError::Decompress)?;
+                Ok(Self::Message(rmp_serde::from_slice(&body)?))
             }
-            other => Err(DecodeError::UnknownVersion(other.clone())),
+            other @ RecordVersion::Other(_) => Err(DecodeError::UnknownVersion(other.clone())),
         }
     }
 }
@@ -119,10 +275,11 @@ impl AiSessionStore {
         Ok(self.store.contains(id).await?)
     }
 
-    pub async fn push(&self, msg: &Message) -> Result<RecordId, PushError> {
+    /// Push `msg` to this host's series, returning where it was stored.
+    pub async fn push(&self, msg: &Message) -> Result<Watermark, PushError> {
         let id = msg.id;
-
-        let bytes = AiSessionRecord::Message(msg.clone()).serialize();
+        let record = AiSessionRecord::Message(msg.clone());
+        let (bytes, version) = (record.serialize(), record.version());
         let series = RecordSeriesKey::new(self.host_id, RecordTag::AiSession);
 
         loop {
@@ -131,67 +288,289 @@ impl AiSessionStore {
             let record = Record::builder()
                 .id(id)
                 .host(Host::new(self.host_id))
-                .version(AiSessionRecord::VERSION)
+                .version(version.clone())
                 .tag(RecordTag::AiSession)
                 .idx(idx)
                 .data(DecryptedData(bytes.clone()))
                 .build();
 
             if self.store.push_unique(&record.encrypt(&self.key)).await? {
-                return Ok(id);
+                return Ok(Watermark { idx, record_id: id });
             }
         }
     }
 
-    /// Decrypt and decode `record` with `key`, and prepare it for the sidecar, which the caller
-    /// appends it to.
-    fn decode(key: &Key, record: &Record<EncryptedData>) -> Result<Projected, DbError> {
+    /// Append the entire selection atomically, normally as one encrypted record. The caller
+    /// holds the local projection lock until the database has applied the deletion. On failure
+    /// the last id tells recovery whether the transaction committed.
+    pub async fn push_deletion(
+        &self,
+        last_id: RecordId,
+        deletion: &ThreadDeletion,
+    ) -> Result<(Watermark, u64), PushError> {
+        if !deletion.is_valid() {
+            return Err(PushError::InvalidDeletion);
+        }
+        let payloads = deletion.payloads().ok_or(PushError::DeletionTooLarge)?;
+        let count = payloads.len() as u64;
+        let series = RecordSeriesKey::new(self.host_id, RecordTag::AiSession);
+        loop {
+            let first = self.store.last(&series).await?.map_or(0, |r| r.idx + 1);
+            let records: Vec<_> = payloads
+                .iter()
+                .enumerate()
+                .map(|(i, payload)| {
+                    let id = if i + 1 == payloads.len() {
+                        last_id
+                    } else {
+                        RecordId(atuin_common::utils::uuid_v7())
+                    };
+                    Record::builder()
+                        .id(id)
+                        .host(Host::new(self.host_id))
+                        .version(AiSessionRecord::VERSION)
+                        .tag(RecordTag::AiSession)
+                        .idx(first + i as u64)
+                        .data(DecryptedData(payload.clone()))
+                        .build()
+                        .encrypt(&self.key)
+                })
+                .collect();
+            if self.store.push_batch_unique(records.iter()).await? {
+                return Ok((
+                    Watermark {
+                        idx: first + count - 1,
+                        record_id: last_id,
+                    },
+                    count,
+                ));
+            }
+            if self.holds(last_id).await? {
+                return Err(eyre::eyre!("a thread deletion already used this record id").into());
+            }
+        }
+    }
+
+    /// [`Self::push`] each of `msgs`, in order and in one transaction: all of them or none.
+    /// Returns where the last was stored, `None` for none.
+    pub async fn push_all(&self, msgs: &Arc<[Message]>) -> Result<Option<Watermark>, PushError> {
+        let Some(last) = msgs.last() else {
+            return Ok(None);
+        };
+        let series = RecordSeriesKey::new(self.host_id, RecordTag::AiSession);
+        let first = self.store.last(&series).await?.map_or(0, |r| r.idx + 1);
+        let (all, host, key) = (Arc::clone(msgs), Host::new(self.host_id), self.key.clone());
+        // Serializing and encrypting each is most of what pushing costs: across cores.
+        let records = map_parallel((0..msgs.len()).collect(), move |i| {
+            let record = AiSessionRecord::Message(all[i].clone());
+            Record::builder()
+                .id(all[i].id)
+                .host(host.clone())
+                .version(record.version())
+                .tag(RecordTag::AiSession)
+                .idx(first + i as u64)
+                .data(DecryptedData(record.serialize()))
+                .build()
+                .encrypt(&key)
+        })
+        .await;
+        if self.store.push_batch_unique(records.iter()).await? {
+            let idx = first + msgs.len() as u64 - 1;
+            return Ok(Some(Watermark {
+                idx,
+                record_id: last.id,
+            }));
+        }
+        // A slot taken meanwhile, or a record stored already: one at a time, as `push` retries
+        // the one and takes the other as done.
+        let mut pushed = None;
+        for msg in msgs.iter() {
+            pushed = Some(self.push(msg).await?);
+        }
+        Ok(pushed)
+    }
+
+    /// Move this host's watermark onto `pushed`, the last of `count` records [`Self::push_all`]
+    /// stored and the caller has since projected, so the next reprojection (each startup's)
+    /// doesn't replay what capture projected as it went. Only when the watermark stands on the
+    /// record just before the first of them (still the record it was, as a reprojection checks),
+    /// no invalidation happened since `known`'s generation, and no reprojection is running, which
+    /// moves it itself.
+    ///
+    /// Returns where it moved it, for the next capture's `known`: one following on from it moves
+    /// it with a single write. `None` if it didn't move it: the next capture reads the generation
+    /// before its push again.
+    pub async fn advance_past_capture(
+        &self,
+        db: &AiSessionDatabase,
+        known: CaptureMark,
+        pushed: Watermark,
+        count: u64,
+    ) -> Result<Option<CaptureMark>, BuildError> {
+        let Some(_running) = db.try_lock_reprojection() else {
+            return Ok(None);
+        };
+        let series = RecordSeriesKey::new(self.host_id, RecordTag::AiSession);
+        let (generation, from) = match known {
+            CaptureMark::Moved { generation, mark } => {
+                if mark.idx + count != pushed.idx {
+                    return Ok(None);
+                }
+                (generation, Some(mark))
+            }
+            CaptureMark::Unknown(generation) => {
+                let from = db.reproject_watermarks().await?.remove(&series);
+                let follows = match from {
+                    None => pushed.idx + 1 == count,
+                    Some(mark) => {
+                        mark.idx + count == pushed.idx
+                            && self
+                                .store
+                                .idx(&series, mark.idx)
+                                .await?
+                                .is_some_and(|record| record.id == mark.record_id)
+                    }
+                };
+                if !follows {
+                    return Ok(None);
+                }
+                (generation, from)
+            }
+        };
+        let moved = db.advance_reproject_watermark(&series, generation, from, pushed).await?;
+        Ok(moved.then_some(CaptureMark::Moved {
+            generation,
+            mark: pushed,
+        }))
+    }
+
+    /// Each of `ids` once, in their order, with what the record store holds of it.
+    pub async fn load(&self, ids: &[RecordId]) -> Result<Vec<(RecordId, Loaded)>, LoadError> {
+        let records = self.store.get_many(ids).await?;
+        let key = self.key.clone();
+        let mut stored: HashMap<RecordId, Loaded> =
+            decode_parallel(records, move |record| (record.id, Self::decode(&key, &record).into()))
+                .await
+                .into_iter()
+                .collect();
+        Ok(ids
+            .iter()
+            .unique()
+            .map(|&id| (id, stored.remove(&id).unwrap_or(Loaded::Missing)))
+            .collect())
+    }
+
+    /// The first `limit` records of `series` in `range`, in order, each with its place in the
+    /// series.
+    ///
+    /// A place with no record (one sync has yet to download) has no entry.
+    pub async fn page(
+        &self,
+        series: &RecordSeriesKey,
+        range: Range<RecordIdx>,
+        limit: u64,
+    ) -> Result<Vec<(RecordIdx, RecordId, Loaded)>, LoadError> {
+        if range.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut records = self.store.next(series, range.start, limit).await?;
+        records.retain(|record| record.idx < range.end);
+        let key = self.key.clone();
+        Ok(decode_parallel(records, move |record| {
+            (record.idx, record.id, Self::decode(&key, &record).into())
+        })
+        .await)
+    }
+
+    /// Decrypt and decode `record` with `key`: its message, with the host from its envelope, or
+    /// whether a later read could get one.
+    fn decode(key: &Key, record: &Record<EncryptedData>) -> Decoded {
         if record.tag != RecordTag::AiSession {
-            return Ok(Projected::Skipped);
+            return Decoded::Skipped;
         }
 
         let id = record.id;
         let host = record.host.id;
 
-        // What a record that cannot be projected does to the watermark:
+        // What becomes of a record that yields no message (for the sidecar, a held one keeps the
+        // watermark below it):
         //
         // - One this key cannot decrypt is held: the key may be the stale one (the daemon loads it
         //   once, and `atuin login` or a rekey can re-encrypt the store under it), and the right
-        //   one projects it later. Passing it would lose it for good. A record no key will ever
+        //   one reads it later. Passing it would lose it for good. A record no key will ever
         //   decrypt (lost key, corrupted ciphertext) is held too, which costs replaying its
         //   series' later records on each reprojection, but never stops them projecting.
         // - One that decrypts but whose kind or version this build does not know is held until
         //   an upgrade.
+        // - One of a version this build no longer reads (from before records stored the
+        //   session's id) is skipped: no later build reads it either. Before it is decrypted,
+        //   which is most of what a replay of a store full of them costs. The version is only
+        //   authenticated by decrypting, so a record's version changed to v0 is skipped rather
+        //   than held: no more than a server can do by withholding the record.
         // - One that decrypts to a known kind but fails to decode is skipped: decryption
         //   authenticates it, so it is exactly what its writer wrote, and no retry reads it.
+        if record.version == RecordVersion::V0 {
+            debug!(id = %id.0, "skipping retired ai-session record");
+            return Decoded::Skipped;
+        }
         let decrypted = match record.decrypt(key) {
             Ok(decrypted) => decrypted,
             Err(err) => {
                 warn!(?err, id = %id.0, "failed to decrypt ai-session record, holding it back");
-                return Ok(Projected::Held);
+                return Decoded::Held;
             }
         };
 
         let decoded = AiSessionRecord::deserialize(&decrypted.data.0, &decrypted.version);
-        let AiSessionRecord::Message(msg) = match decoded {
-            Ok(record) => record,
-            // Written by a newer build, which an upgrade will be able to project.
-            Err(err @ (DecodeError::UnknownKind(_) | DecodeError::UnknownVersion(_))) => {
+        let msg = match decoded {
+            Ok(AiSessionRecord::Message(msg)) => msg,
+            Ok(AiSessionRecord::Delete(deletion)) => return Decoded::Delete(deletion),
+            Ok(AiSessionRecord::Erased) => return Decoded::Skipped,
+            // Written by a newer build, which an upgrade will be able to read.
+            Err(
+                err @ (DecodeError::UnknownKind(_)
+                | DecodeError::UnknownVersion(_)
+                | DecodeError::UnknownDeletion),
+            ) => {
                 warn!(?err, id = %id.0, "unknown ai-session record kind or version, holding it back");
-                return Ok(Projected::Held);
+                return Decoded::Held;
+            }
+            Err(DecodeError::Retired(version)) => {
+                debug!(id = %id.0, version = version.as_str(), "skipping retired ai-session record");
+                return Decoded::Skipped;
             }
             Err(err) => {
                 warn!(?err, id = %id.0, "failed to deserialize ai-session record, skipping");
-                return Ok(Projected::Skipped);
+                return Decoded::Skipped;
             }
         };
 
+        if is_api_request_blob(&msg) {
+            debug!(id = %id.0, "skipping a claude code api-request-blob row");
+            return Decoded::Skipped;
+        }
+
         // The record body never carries the host: its envelope does.
-        let msg = PreparedMessage::new(Message {
+        Decoded::Message(Box::new(Message {
             host: Some(host),
             ..msg
-        })?;
-        Ok(Projected::Append(Box::new(msg)))
+        }))
+    }
+
+    /// [`Self::decode`] `record`, and prepare it for the sidecar, which the caller appends it to.
+    fn project(
+        key: &Key,
+        record: &Record<EncryptedData>,
+        format: ContentFormat,
+    ) -> Result<Projected, DbError> {
+        Ok(match Self::decode(key, record) {
+            Decoded::Message(msg) => {
+                Projected::Append(Box::new(PreparedMessage::new(*msg, format)?))
+            }
+            Decoded::Delete(deletion) => Projected::Delete(deletion),
+            Decoded::Held => Projected::Held,
+            Decoded::Skipped => Projected::Skipped,
+        })
     }
 
     /// Replay every record into the sidecar, whatever it already holds.
@@ -226,7 +605,7 @@ impl AiSessionStore {
         db: &AiSessionDatabase,
         progress: &ReprojectProgress,
     ) -> Result<Reprojected, BuildError> {
-        self.reproject_as(db, progress, Forgetting::HeldOff).await
+        self.reproject_as(db, progress, Forgetting::HeldOff, &mut |_| async {}).await
     }
 
     /// [`Self::reproject`], safe beside live capture, for projecting what a sync downloaded:
@@ -239,35 +618,82 @@ impl AiSessionStore {
     /// added rows to this host's sessions) is skipped, forgetting nothing, and once the other
     /// series are projected this fails with [`BuildError::ForgetHeldOff`] naming its host (the
     /// first, if several).
-    pub async fn reproject_beside_capture(
+    ///
+    /// Each page's rows not projected before are handed to `appended` once committed, until
+    /// something invalidates the projection or forgets a series: what is replayed after that was
+    /// projected before.
+    pub async fn reproject_beside_capture<F: Future<Output = ()>>(
         &self,
         db: &AiSessionDatabase,
+        mut appended: impl FnMut(Vec<NewRow>) -> F,
     ) -> Result<Reprojected, BuildError> {
-        self.reproject_as(db, &ReprojectProgress::default(), Forgetting::BesideCapture).await
+        let progress = ReprojectProgress::default();
+        self.reproject_as(db, &progress, Forgetting::BesideCapture, &mut appended).await
     }
 
-    async fn reproject_as(
+    /// A migration queues only the records whose harness an older build could
+    /// not identify. An interrupted replay can safely append the same rows again.
+    async fn replay_harnesses(&self, db: &AiSessionDatabase) -> Result<(), BuildError> {
+        let generation = db.projection_generation().await?;
+        let ids = db.harness_replay().await?;
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let mut held = false;
+        for page in ids.chunks(usize::from(REPROJECT_PAGE)) {
+            let mut records: HashMap<_, _> =
+                self.store.get_many(page).await?.into_iter().map(|r| (r.id, r)).collect();
+            let ordered = page.iter().filter_map(|id| records.remove(id)).collect();
+            let key = self.key.clone();
+            let format = db.format();
+            let rows = decode_parallel(ordered, move |r| Self::project(&key, &r, format)).await;
+            let mut messages = Vec::new();
+            for row in rows {
+                match row? {
+                    Projected::Append(msg) => messages.push(*msg),
+                    Projected::Held => held = true,
+                    // The migration queues only message ids.
+                    Projected::Delete(_) | Projected::Skipped => {}
+                }
+            }
+            if db.append_all(messages, generation).await?.is_none() {
+                return Err(BuildError::Incomplete);
+            }
+        }
+        if !held {
+            db.finish_harness_replay().await?;
+        }
+        Ok(())
+    }
+
+    async fn reproject_as<F: Future<Output = ()>>(
         &self,
         db: &AiSessionDatabase,
         progress: &ReprojectProgress,
         forgetting: Forgetting,
+        appended: &mut impl FnMut(Vec<NewRow>) -> F,
     ) -> Result<Reprojected, BuildError> {
         let _running = db.lock_reprojection().await;
         if db.check_projection_key(&self.key.key_id().to_string()).await? {
             // Also the first time, on a fresh sidecar or one from before key tracking.
             tracing::info!("ai-session watermarks were not made with this key: replaying all");
         }
+        self.replay_harnesses(db).await?;
+        db.backfill_search_indexes(progress).await?;
 
         let mut stats = Reprojected::default();
         let mut result = None;
+        let mut appended = Some(appended);
         for _ in 0..REPROJECT_PASSES {
-            match self.reproject_pass(db, &mut stats, progress, forgetting).await {
+            let to = appended.as_deref_mut();
+            match self.reproject_pass(db, &mut stats, progress, forgetting, to).await {
                 Ok(Pass::Done) => {
                     result = Some(Ok(()));
                     break;
                 }
                 Ok(Pass::Invalidated) => {
                     warn!("ai-session projection invalidated under reproject, starting over");
+                    appended = None;
                 }
                 Err(err) => {
                     result = Some(Err(err));
@@ -288,12 +714,13 @@ impl AiSessionStore {
         }
     }
 
-    async fn reproject_pass(
+    async fn reproject_pass<F: Future<Output = ()>>(
         &self,
         db: &AiSessionDatabase,
         stats: &mut Reprojected,
         progress: &ReprojectProgress,
         forgetting: Forgetting,
+        mut appended: Option<&mut impl FnMut(Vec<NewRow>) -> F>,
     ) -> Result<Pass, BuildError> {
         let mut marks = db.reproject_watermarks().await?;
         let mut series: Vec<(RecordSeriesKey, RecordIdx)> = self
@@ -327,10 +754,16 @@ impl AiSessionStore {
         let mut held_off = None;
         for (series, last) in series {
             let mark = marks.remove(&series);
-            match self.reproject_series(db, &series, last, mark, stats, progress, forgetting).await
-            {
+            let to = appended.as_deref_mut();
+            let replayed = self
+                .reproject_series(db, &series, last, mark, stats, progress, forgetting, to)
+                .await;
+            match replayed {
                 Ok(Pass::Done) => {}
-                Ok(Pass::Invalidated) => pass = Pass::Invalidated,
+                Ok(Pass::Invalidated) => {
+                    pass = Pass::Invalidated;
+                    appended = None;
+                }
                 Err(BuildError::ForgetHeldOff(host)) => {
                     held_off.get_or_insert(host);
                 }
@@ -401,7 +834,7 @@ impl AiSessionStore {
     /// Replay `series` past `mark`. [`Pass::Invalidated`] when an invalidation stopped it, or it
     /// forgot other hosts' watermarks, so that the reprojection goes round again.
     #[expect(clippy::too_many_arguments)]
-    async fn reproject_series(
+    async fn reproject_series<F: Future<Output = ()>>(
         &self,
         db: &AiSessionDatabase,
         series: &RecordSeriesKey,
@@ -410,6 +843,7 @@ impl AiSessionStore {
         stats: &mut Reprojected,
         progress: &ReprojectProgress,
         forgetting: Forgetting,
+        mut appended: Option<&mut impl FnMut(Vec<NewRow>) -> F>,
     ) -> Result<Pass, BuildError> {
         let mut pass = Pass::Done;
         let (start, mut from) = match mark {
@@ -430,6 +864,7 @@ impl AiSessionStore {
                     if self.forget_host(db, series.host_id, forgetting).await? {
                         pass = Pass::Invalidated;
                     }
+                    appended = None;
                     stats.restarted += 1;
                     (0, None)
                 }
@@ -452,7 +887,7 @@ impl AiSessionStore {
         // read: as every page after the one replaying is, between pages.
         let mut page = {
             let _local = self.lock_if_local(db, series.host_id).await;
-            self.read_page(series, next).await?
+            self.read_page(series, next, db.format()).await?
         };
         while let Some(&(tail, _, _)) = page.last() {
             let page_len = page.len() as u64;
@@ -461,6 +896,7 @@ impl AiSessionStore {
 
             let mut to = None;
             let mut msgs = Vec::with_capacity(page.len());
+            let mut deletions = Vec::new();
             for (idx, record_id, projected) in page {
                 if idx != expected {
                     held = true;
@@ -468,6 +904,7 @@ impl AiSessionStore {
                 expected = idx + 1;
                 match projected? {
                     Projected::Append(msg) => msgs.push(*msg),
+                    Projected::Delete(deletion) => deletions.push(deletion),
                     Projected::Held => held = true,
                     Projected::Skipped => {}
                 }
@@ -479,13 +916,26 @@ impl AiSessionStore {
             // Per page rather than per series, so capture never waits long. The page is appended
             // in one transaction (committing each row alone is most of a replay's cost), while
             // the next one is read and decoded.
-            let local = self.lock_if_local(db, series.host_id).await;
-            let (appended, following) =
-                tokio::join!(db.append_all(msgs, generation), self.read_page(series, next));
+            // A remote deletion changes capture's deduplication keys too. Serialize it with
+            // capture from the deduplication check through the local push.
+            let local = if deletions.is_empty() {
+                self.lock_if_local(db, series.host_id).await
+            } else {
+                Some(db.lock_local_projection().await)
+            };
+            let (new, following) = tokio::join!(
+                db.project_page(msgs, deletions, generation),
+                self.read_page(series, next, db.format())
+            );
             drop(local);
-            if !appended? {
+            let Some(new) = new? else {
                 warn!(host = %series.host_id, "ai-session sidecar invalidated under reproject");
                 return Ok(Pass::Invalidated);
+            };
+            if let Some(appended) = appended.as_mut()
+                && !new.is_empty()
+            {
+                appended(new).await;
             }
             stats.replayed += page_len;
             progress.replayed.fetch_add(page_len, Ordering::Relaxed);
@@ -511,11 +961,12 @@ impl AiSessionStore {
         &self,
         series: &RecordSeriesKey,
         from: RecordIdx,
+        format: ContentFormat,
     ) -> Result<Vec<(RecordIdx, RecordId, Result<Projected, DbError>)>, BuildError> {
-        let records = self.store.next(series, from, REPROJECT_PAGE).await?;
+        let records = self.store.next(series, from, u64::from(REPROJECT_PAGE)).await?;
         let key = self.key.clone();
         Ok(decode_parallel(records, move |record| {
-            (record.idx, record.id, Self::decode(&key, &record))
+            (record.idx, record.id, Self::project(&key, &record, format))
         })
         .await)
     }
@@ -540,9 +991,14 @@ pub struct ReprojectProgress {
 
 impl ReprojectProgress {
     /// A pass begins, with `pending` records to read: counting starts again from none.
-    fn start(&self, pending: u64) {
+    pub(super) fn start(&self, pending: u64) {
         self.replayed.store(0, Ordering::Relaxed);
         self.pending.store(pending, Ordering::Relaxed);
+    }
+
+    /// Record `count` items processed in the current pass.
+    pub(super) fn advance(&self, count: u64) {
+        self.replayed.fetch_add(count, Ordering::Relaxed);
     }
 
     /// Count from none again, before a reprojection that has yet to start its first pass.
@@ -558,10 +1014,48 @@ impl ReprojectProgress {
     }
 }
 
+/// A row capture made, before it knew better, of a Claude Code `api-request-blob` (2.1.300+): a
+/// message of an API request as sent, repeating the conversation. Such a line has no uuid, so its
+/// row has a synthetic id and no parent; title rows, the other id-less lines, have a role of their
+/// own. It has no `cwd` either, which every line atuin writes into a transcript has, even one
+/// whose row has a synthetic id and no parent (a row continued from another harness).
+fn is_api_request_blob(msg: &Message) -> bool {
+    msg.session.harness == HarnessKind::ClaudeCode
+        && msg.source_id.as_ref().starts_with(SYNTHETIC)
+        && msg.parent_source_id.is_none()
+        && msg.cwd.is_none()
+        && matches!(msg.role, Role::User | Role::Assistant | Role::System | Role::Tool)
+}
+
+/// What a stored record holds for this build, as [`AiSessionStore::decode`] reads it.
+#[derive(Debug)]
+enum Decoded {
+    Message(Box<Message>),
+    Delete(ThreadDeletion),
+    Held,
+    Skipped,
+}
+
+impl From<Decoded> for Loaded {
+    fn from(decoded: Decoded) -> Self {
+        match decoded {
+            Decoded::Message(msg)
+                if msg.content.iter().any(|c| matches!(c, Content::Unknown(_))) =>
+            {
+                Self::Held
+            }
+            Decoded::Message(msg) => Self::Message(msg),
+            Decoded::Held => Self::Held,
+            Decoded::Skipped | Decoded::Delete(_) => Self::Skipped,
+        }
+    }
+}
+
 /// What replaying one record does to the sidecar.
 #[derive(Debug)]
 enum Projected {
     Append(Box<PreparedMessage>),
+    Delete(ThreadDeletion),
     /// Can never be projected (not ai-session, or authentic but undecodable): pass over it.
     Skipped,
     /// Cannot be projected with this key or by this build: replay it again (with another key,
@@ -590,20 +1084,20 @@ enum Pass {
 mod tests {
     use std::ops::Range;
 
-    use atuin_common::harnesstools::session::{Content, Role};
+    use atuin_common::harnesstools::session::{Content, Role, UnknownBlock};
     use atuin_domain::record::HostId;
     use futures::TryStreamExt;
+    use jiff::Timestamp;
     use proptest::prelude::*;
     use rstest::*;
-    use time::OffsetDateTime;
 
     use super::{
-        AiSessionRecord, AiSessionStore, BuildError, DecryptedData, Host, Key, Record, RecordId,
-        RecordSeriesKey, RecordTag, RecordVersion, Reprojected, SqliteStore, Watermark,
+        AiSessionRecord, AiSessionStore, BuildError, DecryptedData, Host, Key, Loaded, Record,
+        RecordId, RecordSeriesKey, RecordTag, RecordVersion, Reprojected, SqliteStore, Watermark,
     };
     use crate::ai_session::{
         AiSessionDatabase, HarnessKind, HarnessSession, Message, NativeSessionId, SearchTerms,
-        SessionFilter, SourceId,
+        SessionFilter, SourceId, ThreadDeletion,
     };
     use crate::settings::test_local_timeout;
 
@@ -623,7 +1117,7 @@ mod tests {
                 session: NativeSessionId::from("native-session".to_owned()),
             })
             .source_id(SourceId::from("source-id".to_owned()))
-            .timestamp(OffsetDateTime::UNIX_EPOCH)
+            .timestamp(Timestamp::UNIX_EPOCH)
             .role(Role::User)
             .content(vec![Content::Text("hello".to_owned())])
             .build()
@@ -634,7 +1128,7 @@ mod tests {
             .id(atuin_domain::record::RecordId(atuin_common::utils::uuid_v7()))
             .session(session.clone())
             .source_id(SourceId::from(format!("source-{index}")))
-            .timestamp(OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(index))
+            .timestamp(Timestamp::UNIX_EPOCH + jiff::SignedDuration::from_secs(index))
             .role(Role::User)
             .content(vec![Content::Text(text.to_owned())])
             .build()
@@ -665,7 +1159,7 @@ mod tests {
                         session: NativeSessionId::from(native_session),
                     })
                     .source_id(SourceId::from(source_id))
-                    .timestamp(OffsetDateTime::UNIX_EPOCH)
+                    .timestamp(Timestamp::UNIX_EPOCH)
                     .role(Role::User)
                     .content(content)
                     .build()
@@ -679,16 +1173,23 @@ mod tests {
         let store = SqliteStore::in_memory(test_local_timeout()).await.unwrap();
         let s = AiSessionStore::builder().store(store.clone()).host_id(hid()).key(key()).build();
         let msg = sample_message();
-        let id = s.push(&msg).await.unwrap();
+        let pushed = s.push(&msg).await.unwrap();
 
-        assert_eq!(id, msg.id, "push must return the message's own id, not a re-minted one");
+        assert_eq!(
+            pushed.record_id, msg.id,
+            "push must return the message's own id, not a re-minted one"
+        );
+        assert_eq!(pushed.idx, 0);
 
         let recs = store.all_tagged(&RecordTag::AiSession).await.unwrap();
         assert_eq!(recs.len(), 1);
         assert_eq!(recs[0].id, msg.id, "record envelope id must match the message id");
         let decrypted = recs[0].decrypt(&key()).unwrap();
         let AiSessionRecord::Message(got) =
-            AiSessionRecord::deserialize(&decrypted.data.0, &decrypted.version).unwrap();
+            AiSessionRecord::deserialize(&decrypted.data.0, &decrypted.version).unwrap()
+        else {
+            panic!("expected a message")
+        };
         assert_eq!(got.id, msg.id, "stored record body id must match the message id");
         assert_eq!(got.session, msg.session);
     }
@@ -698,27 +1199,205 @@ mod tests {
         proptest!(|(m in arb_message())| {
             let bytes = AiSessionRecord::Message(m.clone()).serialize();
             let AiSessionRecord::Message(back) =
-                AiSessionRecord::deserialize(&bytes, &AiSessionRecord::VERSION).unwrap();
+                AiSessionRecord::deserialize(&bytes, &AiSessionRecord::VERSION).unwrap() else { panic!("expected a message") };
             prop_assert_eq!(m, back);
         });
     }
 
+    fn with_patch() -> Message {
+        use atuin_common::harnesstools::session::{Change, FilePatch, Hunk, Patch};
+        let mut msg = sample_message();
+        msg.role = Role::Tool;
+        msg.content = vec![Content::Patch(Patch {
+            call: "toolu_1".to_owned().into(),
+            files: vec![FilePatch {
+                path: "/w/a.rs".to_owned(),
+                change: Change::Update,
+                moved_to: None,
+                hunks: vec![Hunk {
+                    old_start: 1,
+                    old_lines: 1,
+                    new_start: 1,
+                    new_lines: 1,
+                    lines: vec!["-b".to_owned(), "+c".to_owned()],
+                }],
+            }],
+        })];
+        msg
+    }
+
+    /// A message holding a patch round-trips through its record.
     #[rstest]
     #[tokio::test]
-    async fn build_reconstructs_sidecar_from_all_records() {
+    async fn a_patch_round_trips() {
+        let store = SqliteStore::in_memory(test_local_timeout()).await.unwrap();
+        let s = AiSessionStore::builder().store(store.clone()).host_id(hid()).key(key()).build();
+        let msg = with_patch();
+        s.push(&msg).await.unwrap();
+        let recs = store.all_tagged(&RecordTag::AiSession).await.unwrap();
+        let decrypted = recs[0].decrypt(&key()).unwrap();
+        let AiSessionRecord::Message(got) =
+            AiSessionRecord::deserialize(&decrypted.data.0, &decrypted.version).unwrap()
+        else {
+            panic!("expected a message")
+        };
+        assert_eq!(got, msg);
+    }
+
+    /// `sample_message`, with a block after its text of a kind that a newer build added.
+    fn with_unknown_block() -> Message {
+        let mut msg = sample_message();
+        msg.content.push(Content::Unknown(UnknownBlock {
+            kind: "Undone".to_owned(),
+            value: Some(serde_json::json!(["u1"])),
+        }));
+        msg
+    }
+
+    /// A message can hold a block of a kind that this build doesn't know, from a newer build's
+    /// record. Such a message is stored as v6, so v5 readers hold it rather than skip it. It reads
+    /// back with the block as it was. It projects into the sidecar the same way. Octavo doesn't
+    /// get the message yet. Octavo keeps the first copy of a message, so the message waits for a
+    /// build that knows the block.
+    #[rstest]
+    #[tokio::test]
+    async fn a_message_with_an_unknown_block_is_kept_whole() {
+        let store = SqliteStore::in_memory(test_local_timeout()).await.unwrap();
+        let s = AiSessionStore::builder().store(store.clone()).host_id(hid()).key(key()).build();
+        let msg = with_unknown_block();
+        s.push(&msg).await.unwrap();
+
+        let recs = store.all_tagged(&RecordTag::AiSession).await.unwrap();
+        let decrypted = recs[0].decrypt(&key()).unwrap();
+        assert_eq!(decrypted.version, RecordVersion::V6);
+        let AiSessionRecord::Message(got) =
+            AiSessionRecord::deserialize(&decrypted.data.0, &decrypted.version).unwrap()
+        else {
+            panic!("expected a message")
+        };
+        assert_eq!(got, msg);
+
+        let db = AiSessionDatabase::in_memory().await.unwrap();
+        s.build(&db).await.unwrap();
+        let projected: Vec<_> = db.messages(&msg.session).try_collect().await.unwrap();
+        assert_eq!(projected.len(), 1);
+        assert_eq!(projected[0].content, msg.content);
+
+        let loaded = s.load(&[msg.id]).await.unwrap();
+        assert_eq!(loaded, vec![(msg.id, Loaded::Held)]);
+    }
+
+    /// A row capture made of a Claude Code `api-request-blob` is not projected; a title row,
+    /// also id-less, still is, and so is a parentless synthetic-id line atuin wrote, which has a
+    /// `cwd`.
+    #[rstest]
+    #[tokio::test]
+    async fn build_skips_api_request_blob_rows() {
         let store = SqliteStore::in_memory(test_local_timeout()).await.unwrap();
         let s = AiSessionStore::builder().store(store).host_id(hid()).key(key()).build();
 
-        let messages = ordered_messages(&sample_handle());
-        for m in &messages {
-            s.push(m).await.unwrap();
+        let handle = sample_handle();
+        let row = |source_id: &str, parent: Option<&str>, role: Role| {
+            let mut m = message_in(&handle, 0, "Tool loaded.");
+            m.source_id = SourceId::from(source_id.to_owned());
+            m.parent_source_id = parent.map(|p| SourceId::from(p.to_owned()));
+            m.role = role;
+            m
+        };
+        for m in [
+            row("u1", None, Role::User),
+            row("u2", Some("u1"), Role::Assistant),
+            row("syn-00000000000000a1", None, Role::Other("ai-title".to_owned())),
+            row("syn-00000000000000b1", None, Role::User),
+            row("syn-00000000000000b2", None, Role::Assistant),
+            row("syn-00000000000000b3", None, Role::System),
+            row("syn-00000000000000b4", None, Role::Tool),
+        ] {
+            s.push(&m).await.unwrap();
         }
+        let mut written = row("syn-00000000000000c1", None, Role::User);
+        written.cwd = Some("/work".into());
+        s.push(&written).await.unwrap();
 
         let db = AiSessionDatabase::in_memory().await.unwrap();
         s.build(&db).await.unwrap();
 
-        let sess = db.get_session(&sample_handle()).await.unwrap().unwrap();
-        assert_eq!(usize::try_from(sess.message_count).unwrap(), messages.len());
+        let rows: Vec<_> = db.messages(&handle).try_collect().await.unwrap();
+        let mut ids: Vec<_> = rows.iter().map(|m| m.source_id.as_ref().to_owned()).collect();
+        ids.sort();
+        assert_eq!(ids, ["syn-00000000000000a1", "syn-00000000000000c1", "u1", "u2"]);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn an_upgrade_recovers_kimi_below_the_watermark() {
+        let store = SqliteStore::in_memory(test_local_timeout()).await.unwrap();
+        let s = AiSessionStore::builder().store(store).host_id(hid()).key(key()).build();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("threads.db");
+        let db = AiSessionDatabase::open(&path).await.unwrap();
+        let mut msg = sample_message();
+        msg.session.harness = HarnessKind::Kimi;
+        s.push(&msg).await.unwrap();
+        let mut child = message_in(&sample_handle(), 1, "continued");
+        child.session.harness = HarnessKind::Codex;
+        child.parent = Some(msg.session.clone());
+        child.parent_kind = Some(atuin_common::harnesstools::session::ParentKind::Continuation);
+        s.push(&child).await.unwrap();
+        let mut grandchild = message_in(&sample_handle(), 2, "again");
+        grandchild.session.harness = HarnessKind::ClaudeCode;
+        grandchild.parent = Some(child.session.clone());
+        grandchild.parent_kind = child.parent_kind;
+        s.push(&grandchild).await.unwrap();
+        let known = sample_message();
+        s.push(&known).await.unwrap();
+        s.reproject(&db).await.unwrap();
+        let marks = db.reproject_watermarks().await.unwrap();
+        let raw = atuin_common::db::sqlite::Sqlite::builder(path.as_os_str()).open().await.unwrap();
+        db.close().await;
+        let pool = raw.pool();
+        atuin_common::db::query("UPDATE sessions SET harness = 0 WHERE harness = 13")
+            .execute(pool)
+            .await
+            .unwrap();
+        atuin_common::db::query("UPDATE messages SET harness = 0 WHERE harness = 13")
+            .execute(pool)
+            .await
+            .unwrap();
+        for sql in [
+            "UPDATE sessions SET parent_harness = 0 WHERE parent_harness = 13",
+            "UPDATE sessions SET root_harness = 0 WHERE root_harness = 13",
+            "UPDATE messages SET parent_harness = 0 WHERE parent_harness = 13",
+        ] {
+            atuin_common::db::query(sql).execute(pool).await.unwrap();
+        }
+        atuin_common::db::query("DROP TABLE harness_replay").execute(pool).await.unwrap();
+        atuin_common::db::query("DROP INDEX sessions_session_id").execute(pool).await.unwrap();
+        atuin_common::db::query("DELETE FROM _sqlx_migrations WHERE version >= 20")
+            .execute(pool)
+            .await
+            .unwrap();
+        let db = AiSessionDatabase::open(&path).await.unwrap();
+        assert_eq!(db.harness_replay().await.unwrap(), [msg.id, child.id]);
+        assert_eq!(s.reproject(&db).await.unwrap().replayed, 0);
+        assert!(db.harness_replay().await.unwrap().is_empty());
+        let handles = db.session_handles().await.unwrap();
+        assert_eq!(handles.len(), 4);
+        let parent = db.get_session(&msg.session).await.unwrap().unwrap();
+        let continued = db.get_session(&child.session).await.unwrap().unwrap();
+        assert_eq!(continued.parent_atuin_id, Some(parent.atuin_id));
+        assert_eq!(continued.group(), &msg.session);
+        let deeper = db.get_session(&grandchild.session).await.unwrap().unwrap();
+        assert_eq!(deeper.group(), &msg.session);
+        let found: Vec<_> = db
+            .search(SearchTerms::All(vec!["continued".into()]), &SessionFilter::default(), 0)
+            .map_ok(|m| m.session.group().clone())
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(found, [msg.session]);
+        assert!(handles.contains(&known.session));
+        assert_eq!(marks, db.reproject_watermarks().await.unwrap());
     }
 
     #[rstest]
@@ -774,6 +1453,83 @@ mod tests {
     async fn mark(db: &AiSessionDatabase, s: &AiSessionStore) -> Option<Watermark> {
         let series = RecordSeriesKey::new(s.host_id, RecordTag::AiSession);
         db.reproject_watermarks().await.unwrap().remove(&series)
+    }
+
+    #[rstest]
+    #[case::delete_first(true)]
+    #[case::capture_first(false)]
+    #[tokio::test]
+    async fn encrypted_deletions_survive_late_imports_and_rebuilds(#[case] delete_first: bool) {
+        let store = SqliteStore::in_memory(test_local_timeout()).await.unwrap();
+        let [a, b] = <[_; 2]>::try_from(writers(&store, 2)).ok().unwrap();
+        let db = AiSessionDatabase::in_memory().await.unwrap();
+        let (one, two, kept) = (session_named("one"), session_named("two"), session_named("three"));
+        let batch = ThreadDeletion::Threads(vec![one.clone(), two.clone()]);
+        let message = ThreadDeletion::Message {
+            session: kept.clone(),
+            source_id: SourceId::from("source-1".to_owned()),
+            parent_source_id: None,
+            atuin_id: None,
+            cwd_at: None,
+            calls: Vec::new(),
+        };
+        let capture = async || {
+            for session in [&one, &two, &kept] {
+                push_range(&a, session, 0..3).await;
+            }
+            a.reproject(&db).await.unwrap();
+        };
+        let delete = async || {
+            let id = || RecordId(atuin_common::utils::uuid_v7());
+            let (first, size) = b.push_deletion(id(), &batch).await.unwrap();
+            assert_eq!(size, 1);
+            assert_eq!(first.idx, 0);
+            let (second, size) = b.push_deletion(id(), &message).await.unwrap();
+            assert_eq!(size, 1);
+            assert_eq!(second.idx, 1);
+            b.reproject(&db).await.unwrap();
+            assert_eq!(mark(&db, &b).await, Some(second));
+        };
+        if delete_first {
+            delete().await;
+            capture().await;
+        } else {
+            capture().await;
+            delete().await;
+        }
+        assert_eq!(store.all_tagged(&RecordTag::AiSession).await.unwrap().len(), 11);
+        assert_eq!(count(&db, &one).await, None);
+        assert_eq!(count(&db, &two).await, None);
+        assert_eq!(count(&db, &kept).await, Some(2));
+
+        // Another installation recaptures the same lines under new record ids.
+        push_range(&b, &one, 0..4).await;
+        push_range(&b, &kept, 0..4).await;
+        for reset in [false, true] {
+            if reset {
+                db.reset().await.unwrap();
+            }
+            a.reproject(&db).await.unwrap();
+            assert_eq!(count(&db, &one).await, None);
+            assert_eq!(count(&db, &two).await, None);
+            assert_eq!(count(&db, &kept).await, Some(3));
+            assert!(
+                !db.contains_message(&kept, &SourceId::from("source-1".to_string())).await.unwrap()
+            );
+            assert_eq!(b.reproject(&db).await.unwrap().replayed, 0);
+        }
+    }
+
+    #[rstest]
+    fn unrecognized_deletion_targets_are_held_for_a_later_build() {
+        let mut unknown = sample_handle();
+        unknown.harness = HarnessKind::Unknown;
+        let record =
+            AiSessionRecord::Delete(ThreadDeletion::Threads(vec![sample_handle(), unknown]));
+        assert!(matches!(
+            AiSessionRecord::deserialize(&record.serialize(), &record.version()),
+            Err(super::DecodeError::UnknownDeletion)
+        ));
     }
 
     #[rstest]
@@ -892,7 +1648,7 @@ mod tests {
             .collect();
         assert_eq!(listed, std::slice::from_ref(&kept));
         let found: Vec<_> = db
-            .search("zebra", SearchTerms::All, &SessionFilter::default(), 0)
+            .search(SearchTerms::All(vec!["zebra".into()]), &SessionFilter::default(), 0)
             .map_ok(|m| m.session.handle)
             .try_collect()
             .await
@@ -1136,7 +1892,10 @@ mod tests {
         .await
         .unwrap();
         assert!(matches!(s.reproject(&db).await, Err(BuildError::Incomplete)));
-        assert!(matches!(s.reproject_beside_capture(&db).await, Err(BuildError::Incomplete)));
+        assert!(matches!(
+            s.reproject_beside_capture(&db, |_| async {}).await,
+            Err(BuildError::Incomplete)
+        ));
         assert_eq!(mark(&db, &s).await, None);
 
         atuin_common::db::query("DROP TRIGGER invalidate").execute(raw.pool()).await.unwrap();
@@ -1174,7 +1933,7 @@ mod tests {
         // Host c's store is reset: its sessions hold no row of `a`, so it is forgotten.
         delete_all_of(c.host_id).await;
         push_range(&c, &session_named("again"), 30..31).await;
-        a.reproject_beside_capture(&db).await.unwrap();
+        a.reproject_beside_capture(&db, |_| async {}).await.unwrap();
         assert_eq!(count(&db, &theirs).await, None);
         assert_eq!(count(&db, &session_named("again")).await, Some(1));
 
@@ -1183,7 +1942,7 @@ mod tests {
         delete_all_of(b.host_id).await;
         push_range(&b, &session_named("anew"), 40..41).await;
         push_range(&c, &session_named("again"), 31..32).await;
-        let err = a.reproject_beside_capture(&db).await.unwrap_err();
+        let err = a.reproject_beside_capture(&db, |_| async {}).await.unwrap_err();
         assert!(matches!(err, BuildError::ForgetHeldOff(host) if host == b.host_id), "{err:?}");
         assert_eq!(count(&db, &shared).await, Some(3), "nothing was forgotten");
         assert_eq!(count(&db, &session_named("anew")).await, None);
@@ -1195,13 +1954,48 @@ mod tests {
         // This host's own series rewritten under its watermark (reset, and pushed again).
         delete_all_of(a.host_id).await;
         push_range(&a, &mine, 0..2).await;
-        let err = a.reproject_beside_capture(&db).await.unwrap_err();
+        let err = a.reproject_beside_capture(&db, |_| async {}).await.unwrap_err();
         assert!(matches!(err, BuildError::ForgetHeldOff(host) if host == a.host_id), "{err:?}");
         assert_eq!(count(&db, &mine).await, Some(2), "nothing was forgotten");
         assert_eq!(count(&db, &shared).await, Some(1));
         a.reproject(&db).await.unwrap();
         assert_eq!(count(&db, &mine).await, Some(2));
         assert_eq!(count(&db, &shared).await, None, "its row went with the old series");
+    }
+
+    /// Beside capture, the rows a reprojection appends are handed on once, as new: not again
+    /// when a series found rewritten is forgotten and replayed.
+    #[rstest]
+    #[tokio::test]
+    async fn beside_capture_rows_replayed_after_a_forget_are_not_new() {
+        let store = SqliteStore::in_memory(test_local_timeout()).await.unwrap();
+        let [a, c] = <[_; 2]>::try_from(writers(&store, 2)).ok().unwrap();
+        let theirs = session_named("theirs");
+        let db = AiSessionDatabase::in_memory().await.unwrap();
+        let reproject = async || {
+            let mut sent = Vec::new();
+            let to = |rows: Vec<super::NewRow>| {
+                sent.extend(rows.into_iter().map(|row| row.message.source_id));
+                async {}
+            };
+            a.reproject_beside_capture(&db, to).await.unwrap();
+            sent.len()
+        };
+
+        push_range(&c, &theirs, 0..2).await;
+        assert_eq!(reproject().await, 2);
+        assert_eq!(reproject().await, 0);
+
+        // Host c's store is reset and pushed again: forgotten, then replayed.
+        for r in store.all_tagged(&RecordTag::AiSession).await.unwrap() {
+            store.delete(r.id).await.unwrap();
+        }
+        push_range(&c, &theirs, 0..2).await;
+        assert_eq!(reproject().await, 0);
+        assert_eq!(count(&db, &theirs).await, Some(2));
+
+        push_range(&c, &theirs, 2..3).await;
+        assert_eq!(reproject().await, 1);
     }
 
     /// Forgetting a host deletes its sessions whole, rows other hosts added included, so those
@@ -1275,7 +2069,7 @@ mod tests {
         let after = db.get_session(&shared).await.unwrap().unwrap();
         assert_eq!(after.message_count, 2);
         assert_eq!(after.title.as_deref(), Some("alpha title"));
-        assert_eq!(after.updated_at, OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(1));
+        assert_eq!(after.updated_at, Timestamp::UNIX_EPOCH + jiff::SignedDuration::from_secs(1));
         assert_eq!(after.usage.output.unwrap_or(0), 0, "b's call went with its row");
         assert_eq!(after.host, Some(a.host_id));
         let bravo = crate::ai_session::SourceId::from("source-10".to_owned());
@@ -1284,8 +2078,7 @@ mod tests {
             let db = db.clone();
             async move {
                 let matches = db.search(
-                    query,
-                    crate::ai_session::SearchTerms::All,
+                    crate::ai_session::SearchTerms::All(vec![query.to_owned()]),
                     &crate::ai_session::SessionFilter::default(),
                     0,
                 );
@@ -1308,7 +2101,7 @@ mod tests {
         let record = Record::builder()
             .id(RecordId(atuin_common::utils::uuid_v7()))
             .host(Host::new(s.host_id))
-            .version(RecordVersion::V0)
+            .version(AiSessionRecord::VERSION)
             .tag(RecordTag::AiSession)
             .idx(1)
             .data(DecryptedData(vec![99]))
@@ -1446,7 +2239,7 @@ mod tests {
         let record = Record::builder()
             .id(RecordId(atuin_common::utils::uuid_v7()))
             .host(Host::new(s.host_id))
-            .version(RecordVersion::V0)
+            .version(RecordVersion::V1)
             .tag(RecordTag::AiSession)
             .idx(1)
             // A message kind, then a msgpack byte that is never valid.
@@ -1461,45 +2254,96 @@ mod tests {
         assert_eq!(mark(&db, &s).await.map(|m| m.idx), Some(3));
     }
 
-    /// Startup reprojection cost on a large store, before (a full replay into an already
-    /// populated sidecar, what every startup used to do) and after (watermarks in place, a few
-    /// new records). `cargo test -p atuin-client --release -- --ignored --nocapture reproject_timing`
+    /// A v0 record (from before records stored the session's id) is passed over, not held: it
+    /// would hold the watermark forever. It is passed over unread, so even one this key can't
+    /// decrypt (which would otherwise be held) is.
     #[rstest]
     #[tokio::test]
-    #[ignore = "benchmark"]
-    async fn reproject_timing() {
-        let records: i64 =
-            std::env::var("REPROJECT_RECORDS").map_or(20_000, |n| n.parse().unwrap());
-        let dir = tempfile::tempdir().unwrap();
-        let store =
-            SqliteStore::new(dir.path().join("records.db"), test_local_timeout()).await.unwrap();
-        let [local, remote] = <[_; 2]>::try_from(writers(&store, 2)).ok().unwrap();
-        for i in 0..records {
-            let (s, n) = if i % 4 == 0 {
-                (&remote, i / 4)
-            } else {
-                (&local, i)
-            };
-            let session = session_named(&format!("session-{}", n / 50));
-            s.push(&message_in(&session, i, &"lorem ipsum dolor ".repeat(20))).await.unwrap();
+    async fn a_v0_record_is_skipped(#[values(key(), Key::from([1u8; 32]))] written_with: Key) {
+        let store = SqliteStore::in_memory(test_local_timeout()).await.unwrap();
+        let [s] = <[_; 1]>::try_from(writers(&store, 1)).ok().unwrap();
+        let handle = sample_handle();
+        push_range(&s, &handle, 0..1).await;
+        let msg = message_in(&session_named("v0"), 1, "text");
+        let record = Record::builder()
+            .id(msg.id)
+            .host(Host::new(s.host_id))
+            .version(RecordVersion::V0)
+            .tag(RecordTag::AiSession)
+            .idx(1)
+            .data(DecryptedData(AiSessionRecord::Message(msg).serialize()))
+            .build();
+        store.push(&record.encrypt(&written_with)).await.unwrap();
+        push_range(&s, &handle, 1..3).await;
+
+        let db = AiSessionDatabase::in_memory().await.unwrap();
+        assert_eq!(s.reproject(&db).await.unwrap().replayed, 4);
+        assert_eq!(count(&db, &handle).await, Some(3));
+        assert_eq!(count(&db, &session_named("v0")).await, None);
+        assert_eq!(mark(&db, &s).await.map(|m| m.idx), Some(3));
+        assert_eq!(s.reproject(&db).await.unwrap().replayed, 0);
+    }
+
+    /// `load` answers each id, in the order asked, with what the store holds of it.
+    #[rstest]
+    #[tokio::test]
+    async fn load_sorts_records_into_message_missing_held_and_skipped() {
+        let store = SqliteStore::in_memory(test_local_timeout()).await.unwrap();
+        let [s] = <[_; 1]>::try_from(writers(&store, 1)).ok().unwrap();
+        let handle = sample_handle();
+        let readable = message_in(&handle, 0, "text");
+        s.push(&readable).await.unwrap();
+        let held = message_in(&handle, 1, "text");
+        AiSessionStore::builder()
+            .store(store.clone())
+            .host_id(s.host_id)
+            .key(Key::from([1u8; 32]))
+            .build()
+            .push(&held)
+            .await
+            .unwrap();
+        let undecodable = RecordId(atuin_common::utils::uuid_v7());
+        let record = Record::builder()
+            .id(undecodable)
+            .host(Host::new(s.host_id))
+            .version(RecordVersion::V1)
+            .tag(RecordTag::AiSession)
+            .idx(2)
+            // A message kind, then a msgpack byte that is never valid.
+            .data(DecryptedData(vec![0, 0xc1]))
+            .build();
+        store.push(&record.encrypt(&key())).await.unwrap();
+        let missing = RecordId(atuin_common::utils::uuid_v7());
+
+        let loaded = s.load(&[held.id, missing, readable.id, undecodable]).await.unwrap();
+
+        let stored = Message {
+            host: Some(s.host_id),
+            ..readable.clone()
+        };
+        assert_eq!(loaded, [
+            (held.id, Loaded::Held),
+            (missing, Loaded::Missing),
+            (readable.id, Loaded::Message(Box::new(stored))),
+            (undecodable, Loaded::Skipped),
+        ]);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn page_stops_at_the_end_of_its_range() {
+        let store = SqliteStore::in_memory(test_local_timeout()).await.unwrap();
+        let [s] = <[_; 1]>::try_from(writers(&store, 1)).ok().unwrap();
+        let msgs: Vec<_> = (0..5).map(|i| message_in(&sample_handle(), i, "text")).collect();
+        for msg in &msgs {
+            s.push(msg).await.unwrap();
         }
-        let db = AiSessionDatabase::open(dir.path().join("sessions.db")).await.unwrap();
+        let series = RecordSeriesKey::new(s.host_id, RecordTag::AiSession);
 
-        let t = std::time::Instant::now();
-        local.build(&db).await.unwrap();
-        println!("initial full build of {records} records: {:?}", t.elapsed());
+        let page = s.page(&series, 1..3, 10).await.unwrap();
 
-        let t = std::time::Instant::now();
-        local.build(&db).await.unwrap();
-        println!("startup before (full replay, populated sidecar): {:?}", t.elapsed());
-        let t = std::time::Instant::now();
-        let stats = local.reproject(&db).await.unwrap();
-        println!("startup after, nothing new ({stats:?}): {:?}", t.elapsed());
-
-        push_range(&local, &session_named("new"), 0..100).await;
-        let t = std::time::Instant::now();
-        let stats = local.reproject(&db).await.unwrap();
-        println!("startup after, 100 new ({stats:?}): {:?}", t.elapsed());
+        let read: Vec<_> = page.into_iter().map(|(idx, id, _)| (idx, id)).collect();
+        assert_eq!(read, [(1, msgs[1].id), (2, msgs[2].id)]);
     }
 
     /// A reproject takes each row's host from its record's envelope, which the body never

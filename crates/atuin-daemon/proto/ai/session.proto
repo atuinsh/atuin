@@ -17,6 +17,8 @@ message SessionFilter {
   // On exactly this git branch.
   optional string branch = 4;
   optional ai.agent.HarnessKind harness = 5;
+  // Exactly this harness session id, the one the harness gives its session.
+  optional string session_id = 12;
   // Model name containing this, ignoring ASCII case.
   optional string model = 6;
   // Return only the roots of session groups (forks and subagents grouped under
@@ -25,19 +27,50 @@ message SessionFilter {
   bool roots_only = 7;
   // Active (updated) at or after this time.
   google.protobuf.Timestamp updated_since = 8;
+  // Leave out subagents (and children of unknown kind); with roots_only, their
+  // matches no longer count toward their root.
+  bool exclude_subagents = 9;
+  // Only sessions with a message from one of these roles (any, when empty); in
+  // a search, only such messages match.
+  repeated MessageRole roles = 10;
+  // With host_id, also sessions with no recorded host, captured before hosts
+  // were tracked: set it when host_id is this host.
+  bool or_unrecorded = 11;
+}
+
+// Who a message is from: tool output is TOOL whatever its envelope role, and
+// whatever is neither the person, the model nor a tool was written by the
+// harness.
+enum MessageRole {
+  MESSAGE_ROLE_UNSPECIFIED = 0;
+  MESSAGE_ROLE_USER = 1;
+  MESSAGE_ROLE_ASSISTANT = 2;
+  MESSAGE_ROLE_TOOL = 3;
+  MESSAGE_ROLE_HARNESS = 4;
 }
 
 message ListSessionsRequest {
-  // Superseded by filter.harness, which wins when both are set.
-  optional ai.agent.HarnessKind harness = 1;
-  // Only sessions active at or after this time.
-  // Superseded by filter.updated_since, which wins when both are set.
-  google.protobuf.Timestamp updated_since = 2;
-  SessionFilter filter = 3;
+  SessionFilter filter = 1;
+  // Alternative to filter. Return candidates for one id or just the latest thread.
+  // Clients still check for ambiguity, including when an older daemon returns the full list.
+  optional string selector = 2;
 }
 
 message GetSessionRequest {
   ai.agent.HarnessSession session = 1;
+}
+
+message DeleteSessionsRequest {
+  // The client resolves filters and selectors once before it asks for confirmation.
+  repeated ai.agent.HarnessSession sessions = 1;
+  // A displayed message id or its suffix limits deletion to one line of one session.
+  optional string message_id = 2;
+  bool dry_run = 3;
+}
+
+message DeleteSessionsReply {
+  // During confirmation the CLI pins a short id to the exact message it previewed.
+  optional string resolved_message_id = 1;
 }
 
 // Streamed by GetSession: the first event carries the session, and every event
@@ -49,32 +82,17 @@ message GetSessionEvent {
   }
 }
 
-message GetTranscriptRequest {
-  ai.agent.HarnessSession session = 1;
-}
-
-// One chunk of a rendered transcript. Concatenate `chunk`s in arrival order to
-// reconstruct the whole transcript.
-message GetTranscriptChunk {
-  string chunk = 1;
-}
-
 message SearchSessionsRequest {
-  string query = 1;
+  // What to find: every term must appear, and the words of a term together, in that order.
+  repeated string terms = 1;
   // Maximum number of distinct sessions to return, most-relevant first. 0 means
   // unbounded: every matching session is ranked and streamed. Ranking is eager
   // (the full match set is scored before the first result), so prefer a bound.
   uint32 limit = 2;
-  // Only search sessions from this harness. Absent searches every harness.
-  // Superseded by filter.harness, which wins when both are set.
-  optional ai.agent.HarnessKind harness = 3;
-  // Only match sessions whose directory is this one or beneath it. Absent searches everywhere.
-  // Superseded by filter.workspace, which wins when both are set.
-  optional string cwd = 4;
-  // Match messages containing any of the query's terms, each as a prefix, instead of all of them
-  // as whole words.
-  bool any_term = 5;
-  SessionFilter filter = 6;
+  // Match messages containing any of the terms, each as a prefix, instead of all of them as whole
+  // words.
+  bool any_term = 3;
+  SessionFilter filter = 4;
 }
 
 message SearchSessionsMatch {
@@ -124,6 +142,9 @@ message ImportSessionsRequest {
   // Only import sessions from this harness. Absent imports every file-based
   // harness.
   optional ai.agent.HarnessKind harness = 1;
+  // Import after replying, for whoever asked to get on: the stream ends at once, and the daemon
+  // logs the summary instead.
+  bool background = 2;
 }
 
 // Per-session progress: one session finished importing.
@@ -146,6 +167,29 @@ message RebuildSessionsRequest {}
 
 message RebuildSessionsReply {}
 
+message ProjectSyncedRequest {}
+
+message ProjectSyncedReply {}
+
+// Messages an agent hands over itself (`atuin threads push`), rather than
+// capture reading them from its transcript: one push streamed as a batch of
+// them at a time, every batch naming the same session.
+message PushMessagesRequest {
+  ai.agent.HarnessSession session = 1;
+  // One message each, as JSON in the shape `atuin threads push` reads.
+  repeated string lines = 2;
+  // Whether the push brings in a past thread (`atuin threads import`) rather than one as it
+  // happens, so that no config file shares its thread. The first batch's says, for the whole push.
+  bool imported = 3;
+}
+
+message PushMessagesReply {
+  // Rows stored.
+  uint64 pushed = 1;
+  // Rows already stored, from an earlier push.
+  uint64 duplicates = 2;
+}
+
 message ImportSessionsEvent {
   oneof event {
     ImportSessionsProgress progress = 1;
@@ -163,8 +207,8 @@ service AiSession {
   // response.
   rpc GetSession(GetSessionRequest) returns (stream GetSessionEvent);
 
-  // Render one session as a plain-text transcript, streamed in chunks.
-  rpc GetTranscript(GetTranscriptRequest) returns (stream GetTranscriptChunk);
+  // Delete the selection from personal Threads and queue it for encrypted sync.
+  rpc DeleteSessions(DeleteSessionsRequest) returns (DeleteSessionsReply);
 
   // Full-text search sessions (every term as a whole word, or any term as a
   // prefix with any_term), streamed most-relevant-first (bm25 blended with
@@ -178,10 +222,22 @@ service AiSession {
   // progress and a final summary.
   rpc ImportSessions(ImportSessionsRequest) returns (stream ImportSessionsEvent);
 
+  // Capture messages an agent hands over, as capture does a transcript's lines,
+  // a batch at a time. INVALID_ARGUMENT for a line that isn't one (the message
+  // says which) or a batch naming another session: the batches before it are
+  // stored, that one and those after it aren't.
+  rpc PushMessages(stream PushMessagesRequest) returns (PushMessagesReply);
+
   // Rebuild the sessions from the record store, after records were deleted
   // under them: everything projected is deleted before this returns, then
   // replayed in the background, reads meanwhile failing as rebuilding (as after
   // the daemon starts). FAILED_PRECONDITION when the store failed to open or
   // recover at startup.
   rpc RebuildSessions(RebuildSessionsRequest) returns (RebuildSessionsReply);
+
+  // Project the records another process synced into the record store (`atuin
+  // sync`), as the daemon does those it syncs itself, once startup recovery is
+  // over. Returns once the projection is over; it runs to the end even if the
+  // caller stops waiting, and a failure is left in the daemon's log.
+  rpc ProjectSynced(ProjectSyncedRequest) returns (ProjectSyncedReply);
 }

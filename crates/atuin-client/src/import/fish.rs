@@ -4,8 +4,10 @@
 use std::path::PathBuf;
 
 use async_trait::async_trait;
+use atuin_common::env;
+use atuin_common::path::PathBufExt as _;
 use eyre::{Result, eyre};
-use time::OffsetDateTime;
+use jiff::Timestamp;
 
 use super::{Importer, Loader, unix_byte_lines};
 use crate::history::History;
@@ -18,30 +20,56 @@ pub struct Fish {
 
 /// see <https://fishshell.com/docs/current/interactive.html#searchable-command-history>
 fn default_histpath() -> Result<PathBuf> {
-    let data = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).ok_or(()).or_else(|_| {
+    let data = env::var_os("XDG_DATA_HOME").map(PathBuf::from).ok_or(()).or_else(|_| {
         let Some(home) = dirs::home_dir() else {
             eyre::bail!("could not determine home directory");
         };
-        Ok(home.join(".local").join("share"))
+        Ok(home.joined(".local").joined("share"))
     })?;
 
     // fish supports multiple history sessions
     // If `fish_history` var is missing, or set to `default`, use `fish` as the session
-    let session = std::env::var("fish_history").unwrap_or_else(|_| String::from("fish"));
+    let session = env::var("fish_history").unwrap_or_else(|_| String::from("fish"));
     let session = if session == "default" {
         String::from("fish")
     } else {
         session
     };
 
-    let mut histpath = data.join("fish");
-    histpath.push(format!("{session}_history"));
+    let histpath = data.joined("fish").joined(format!("{session}_history"));
 
     if histpath.exists() {
         Ok(histpath)
     } else {
         Err(eyre!("Could not find history file."))
     }
+}
+
+/// Undo fish's history escaping, where `\\` is a backslash and `\n` is a newline.
+fn unescape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+
+    // Read each escape in one pass, because fish stores a command's literal `\n` as `\\n`.
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+
+        match chars.next() {
+            Some('\\') => out.push('\\'),
+            Some('n') => out.push('\n'),
+            // fish writes no other escapes; keep anything else as it is
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
+        }
+    }
+
+    out
 }
 
 #[async_trait]
@@ -58,11 +86,11 @@ impl Importer for Fish {
     }
 
     async fn load(self, loader: &mut impl Loader) -> Result<()> {
-        let now = OffsetDateTime::now_utc();
-        let mut time: Option<OffsetDateTime> = None;
+        let now = Timestamp::now();
+        let mut time: Option<Timestamp> = None;
         let mut cmd: Option<String> = None;
 
-        let mut process_cmd = async |cmd: &mut Option<String>, time: Option<OffsetDateTime>| {
+        let mut process_cmd = async |cmd: &mut Option<String>, time: Option<Timestamp>| {
             let Some(cmd) = cmd.take() else {
                 return Ok(());
             };
@@ -83,23 +111,12 @@ impl Importer for Fish {
                 // first, we must deal with the prev cmd
                 process_cmd(&mut cmd, time).await?;
 
-                // using raw strings to avoid needing escaping.
-                // replaces double backslashes with single backslashes
-                let c = c.replace(r"\\", r"\");
-                // replaces escaped newlines
-                let c = c.replace(r"\n", "\n");
-                // TODO: any other escape characters?
-
-                cmd = Some(c);
+                cmd = Some(unescape(c));
             } else if let Some(t) = s.strip_prefix("  when: ") {
                 // ignore the line if it is not an int, or is outside the range we can
                 // represent - keeping the previous entry's timestamp preserves ordering,
                 // and a corrupt entry must not abort the import
-                time = t
-                    .parse::<i64>()
-                    .ok()
-                    .and_then(|t| OffsetDateTime::from_unix_timestamp(t).ok())
-                    .or(time);
+                time = t.parse::<i64>().ok().and_then(|t| Timestamp::from_second(t).ok()).or(time);
             } else {
                 // ... ignore paths lines
             }
@@ -114,10 +131,13 @@ impl Importer for Fish {
 #[cfg(test)]
 mod test {
 
+    use rstest::rstest;
+
     use super::Fish;
     use crate::import::Importer;
     use crate::import::tests::TestLoader;
 
+    #[rstest]
     #[tokio::test]
     async fn parse_out_of_range_timestamp() {
         // A corrupt `when:` must degrade that one entry, not abort the import.
@@ -140,11 +160,12 @@ mod test {
         assert_eq!(commands, ["echo before", "echo corrupt", "echo after"]);
 
         // the corrupt entry inherits its predecessor's timestamp, so ordering holds
-        assert_eq!(loader.buf[0].timestamp.unix_timestamp(), 1_639_162_832);
-        assert_eq!(loader.buf[1].timestamp.unix_timestamp(), 1_639_162_832);
-        assert_eq!(loader.buf[2].timestamp.unix_timestamp(), 1_639_162_851);
+        assert_eq!(loader.buf[0].timestamp.as_second(), 1_639_162_832);
+        assert_eq!(loader.buf[1].timestamp.as_second(), 1_639_162_832);
+        assert_eq!(loader.buf[2].timestamp.as_second(), 1_639_162_851);
     }
 
+    #[rstest]
     #[tokio::test]
     async fn parse_complex() {
         // complicated input with varying contents and escaped strings.
@@ -194,7 +215,7 @@ ERROR
             ($timestamp:expr_2021, $command:expr_2021) => {
                 let h = history.next().expect("missing entry in history");
                 assert_eq!(h.command.as_str(), $command);
-                assert_eq!(h.timestamp.unix_timestamp(), $timestamp);
+                assert_eq!(h.timestamp.as_second(), $timestamp);
             };
         }
 
@@ -206,5 +227,26 @@ ERROR
         fishtory!(1_639_162_939, "cat ~/.local/share/fish/fish_history");
         fishtory!(1_639_163_063, r#"echo "\"" \\ "\\""#);
         fishtory!(1_639_163_066, "cat ~/.local/share/fish/fish_history");
+    }
+
+    /// fish stores a backslash as `\\` and a newline as `\n`. A literal `\n` in a command is
+    /// stored as `\\n` and must not become a newline. Any other backslash is kept.
+    #[rstest]
+    #[case::printf(r"printf 'a\\nb'", r"printf 'a\nb'")]
+    #[case::windows_path(r"cd C:\\new", r"cd C:\new")]
+    #[case::two_backslashes(r"echo \\\\n", r"echo \\n")]
+    #[case::escaped_newline(r"echo a\nb", "echo a\nb")]
+    #[case::unknown_escape(r"echo \t", r"echo \t")]
+    #[case::trailing_backslash(r"echo \", r"echo \")]
+    #[tokio::test]
+    async fn parse_escapes(#[case] stored: &str, #[case] command: &str) {
+        let bytes = format!("- cmd: {stored}\n  when: 1639162832\n").into_bytes();
+
+        let fish = Fish { bytes };
+        let mut loader = TestLoader::default();
+        fish.load(&mut loader).await.unwrap();
+
+        assert_eq!(loader.buf.len(), 1);
+        assert_eq!(loader.buf[0].command, command);
     }
 }

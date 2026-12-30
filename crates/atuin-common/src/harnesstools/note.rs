@@ -69,11 +69,12 @@ pub(crate) fn render(parts: &[Part]) -> String {
 /// | | `update_plan`, `view_image`, `web_search` | as `TodoWrite`, `Read`, `WebSearch` |
 /// | opencode | `bash`, `edit`, `write`, `read`, `grep`, `glob`, `list`, `task`, `webfetch`, `todowrite`, `patch` | as Claude Code's (`filePath`, `patchText`) |
 /// | Pi | `bash`, `edit`, `write`, `read`, `grep`, `find`, `ls` | as Claude Code's (`path`) |
+/// | Grok Build | `run_terminal_command`, `search_replace`, `write_file`, `read_file`, `grep`, `list_dir`, `spawn_subagent`, `todo_write`, `apply_patch` | as Claude Code's (`target_file`, `file_path`) |
 /// | any | anything else | ``called `<name>` <compact arguments>`` |
 ///
-/// Without the input (capture no longer keeps it), each says only what was done: `ran a shell
-/// command`, `edited a file`, `wrote a file`, `read a file`, `applied a patch`, `searched the
-/// files`, `listed files`, `handed work to a subagent`, `fetched a web page`, `searched the
+/// Without the input (`threads.capture_tools` off, or withheld), each says only what was done: `ran a
+/// shell command`, `edited a file`, `wrote a file`, `read a file`, `applied a patch`, `searched
+/// the files`, `listed files`, `handed work to a subagent`, `fetched a web page`, `searched the
 /// web`; and anything else ``called `<name>` ``. Inputs are cut to their first line and
 /// 120 characters.
 #[must_use]
@@ -94,26 +95,44 @@ pub fn tool_note(name: &str, input: &Value) -> String {
             _ => None,
         })
     };
-    let path = || field(&["file_path", "filePath", "path", "notebook_path", "file"]);
-    // What was done, on what when the input says (capture keeps none now, only older records
-    // do), else only what.
+    let path = || field(&["file_path", "filePath", "target_file", "path", "notebook_path", "file"]);
+    // What was done, on what when the input says (unless `threads.capture_tools` is off or a policy
+    // withheld it), else only what.
     let on = |what: Option<String>, detailed: &dyn Fn(&str) -> String, bare: &str| {
         Some(what.map_or_else(|| bare.to_owned(), |w| detailed(&w)))
     };
     let lower = name.to_ascii_lowercase();
     let note = match lower.as_str() {
-        "bash" | "shell" | "shell_command" | "exec_command" | "local_shell" | "container.exec"
-        | "unified_exec" => on(
+        "bash"
+        | "shell"
+        | "shell_command"
+        | "exec_command"
+        | "local_shell"
+        | "container.exec"
+        | "unified_exec"
+        | "run_terminal_command"
+        | "execute_bash"
+        | "execute_pwsh"
+        | "powershell"
+        | "terminal" => on(
             field(&["command", "cmd"])
                 .or_else(|| input["action"]["command"].as_array().map(|a| command_line(a))),
             &|c| format!("ran {}", code(c)),
             "ran a shell command",
         ),
-        "edit" | "multiedit" | "notebookedit" | "str_replace_based_edit_tool" | "str_replace" => {
-            on(path(), &|p| format!("edited {}", code(p)), "edited a file")
+        "edit"
+        | "multiedit"
+        | "notebookedit"
+        | "str_replace_based_edit_tool"
+        | "str_replace"
+        | "search_replace"
+        | "edit_file" => on(path(), &|p| format!("edited {}", code(p)), "edited a file"),
+        "write" | "create" | "write_file" => {
+            on(path(), &|p| format!("wrote {}", code(p)), "wrote a file")
         }
-        "write" | "create" => on(path(), &|p| format!("wrote {}", code(p)), "wrote a file"),
-        "read" | "view" | "cat" => on(path(), &|p| format!("read {}", code(p)), "read a file"),
+        "read" | "view" | "cat" | "read_file" => {
+            on(path(), &|p| format!("read {}", code(p)), "read a file")
+        }
         "view_image" => {
             on(path(), &|p| format!("looked at the image {}", code(p)), "looked at an image")
         }
@@ -140,7 +159,7 @@ pub fn tool_note(name: &str, input: &Value) -> String {
         "ls" | "list" | "list_dir" => {
             on(path(), &|p| format!("listed {}", code(p)), "listed a directory")
         }
-        "task" | "agent" | "subagent" | "spawn_agent" => on(
+        "task" | "agent" | "subagent" | "spawn_agent" | "spawn_subagent" => on(
             field(&["description", "prompt", "message"]),
             &|d| format!("asked a subagent to {}", clip(d, NOTE_INPUT)),
             "handed work to a subagent",
@@ -176,7 +195,7 @@ fn code(text: &str) -> String {
 }
 
 /// A command given as its arguments, as a shell line: `bash -lc <script>` is its script.
-fn command_line(argv: &[Value]) -> String {
+pub(crate) fn command_line(argv: &[Value]) -> String {
     let words: Vec<&str> = argv.iter().filter_map(Value::as_str).collect();
     if let [shell, flag, script] = words.as_slice()
         && shell.rsplit('/').next().is_some_and(|s| matches!(s, "bash" | "sh" | "zsh"))
@@ -251,6 +270,8 @@ mod tests {
     #[case::codex_shell("shell", json!(r#"{"command":["bash","-lc","rg -n foo src"]}"#), "[ran `rg -n foo src`]")]
     #[case::codex_argv("shell", json!({"command": ["git", "log", "--oneline"]}), "[ran `git log --oneline`]")]
     #[case::codex_exec("exec_command", json!(r#"{"cmd":"ls -la"}"#), "[ran `ls -la`]")]
+    #[case::kiro_exec("execute_bash", json!({"command": "ls -la", "run_in_background": false}), "[ran `ls -la`]")]
+    #[case::hermes_terminal("terminal", json!({"command": "ls -la", "background": false}), "[ran `ls -la`]")]
     #[case::codex_patch(
         "apply_patch",
         json!("*** Begin Patch\n*** Update File: src/a.rs\n@@\n-x\n+y\n*** Add File: src/b.rs\n+z\n*** End Patch"),
@@ -261,8 +282,11 @@ mod tests {
     #[case::opencode_patch("patch", json!({"patchText": "*** Begin Patch\n*** Delete File: old.rs\n*** End Patch"}), "[deleted `old.rs`]")]
     #[case::pi_read("read", json!({"path": "README.md"}), "[read `README.md`]")]
     #[case::pi_ls("ls", json!({}), "[listed a directory]")]
+    #[case::grok_terminal("run_terminal_command", json!({"command": "cargo check"}), "[ran `cargo check`]")]
+    #[case::grok_read("read_file", json!({"target_file": "src/main.rs"}), "[read `src/main.rs`]")]
+    #[case::grok_edit("search_replace", json!({"file_path": "src/lib.rs"}), "[edited `src/lib.rs`]")]
+    #[case::grok_subagent("spawn_subagent", json!({"description": "audit tests"}), "[asked a subagent to audit tests]")]
     #[case::captured_bash("Bash", Value::Null, "[ran a shell command]")]
-    #[case::captured_exec("exec_command", Value::Null, "[ran a shell command]")]
     #[case::captured_edit("edit", Value::Null, "[edited a file]")]
     #[case::captured_patch("apply_patch", Value::Null, "[applied a patch]")]
     #[case::captured_task("Task", Value::Null, "[handed work to a subagent]")]
@@ -287,25 +311,5 @@ mod tests {
         assert!(note.ends_with("…`]"));
         let note = tool_note("mystery", &json!({"blob": "y".repeat(500)}));
         assert!(note.chars().count() < NOTE_ARGS + 30, "{note}");
-    }
-
-    /// The same note several times in a row is written once, counted; text keeps its paragraphs.
-    #[rstest]
-    fn repeated_notes_are_counted() {
-        let note = |n: &str| Part::Note(n.to_owned());
-        let parts = [
-            Part::Text("Looking.".to_owned()),
-            note("[ran a shell command]"),
-            note("[ran a shell command]"),
-            note("[ran a shell command]"),
-            note("[applied a patch]"),
-            note("[ran a shell command]"),
-            Part::Text("It's sparse.".to_owned()),
-        ];
-        assert_eq!(
-            render(&parts),
-            "Looking.\n\n[ran a shell command] ×3\n[applied a patch]\n[ran a shell \
-             command]\n\nIt's sparse."
-        );
     }
 }

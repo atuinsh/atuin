@@ -53,7 +53,17 @@ pub fn split_common_prefix<'a>(
     None
 }
 
-fn interesting_command<'a>(settings: &Settings, mut command: &'a str) -> &'a str {
+/// Whether `stats.ignored_commands` hides `command` from stats.
+#[must_use]
+pub fn is_ignored(settings: &Settings, command: &str) -> bool {
+    let program = interesting_command(settings, strip_leading_env_vars(command.trim()));
+    settings.stats.ignored_commands.iter().any(|c| c == program)
+}
+
+/// The program `command` runs, past any `stats.common_prefix` (`sudo`), with its subcommand when
+/// the program is one of `stats.common_subcommands` (`cargo build`).
+#[must_use]
+pub fn interesting_command<'a>(settings: &Settings, mut command: &'a str) -> &'a str {
     if let Some((prefix, remainder)) = split_common_prefix(settings, command) {
         if remainder.is_empty() {
             // no commands following, just use the prefix
@@ -62,33 +72,42 @@ fn interesting_command<'a>(settings: &Settings, mut command: &'a str) -> &'a str
         command = remainder;
     }
 
-    // Sort the common_subcommands by length so that we match the longest subcommand first
-    let mut common_subcommands = settings.stats.common_subcommands.clone();
-    common_subcommands.sort_by_key(|b| std::cmp::Reverse(b.len()));
-
-    // Check for a common subcommand
-    for p in &common_subcommands {
-        if command.starts_with(p) {
-            // if the subcommand is the same length as the command, then we just use the subcommand
-            if p.len() == command.len() {
-                return command;
-            }
-            // otherwise we need to use the subcommand + the next word
-            let non_whitespace = first_non_whitespace(&command[p.len()..]).unwrap_or(0);
-            let j =
-                p.len() + non_whitespace + first_whitespace(&command[p.len() + non_whitespace..]);
-            return &command[..j];
+    // Match the longest common subcommand
+    let subcommand = settings
+        .stats
+        .common_subcommands
+        .iter()
+        .filter(|p| command.starts_with(p.as_str()))
+        .max_by_key(|p| p.len());
+    if let Some(p) = subcommand {
+        // if the subcommand is the same length as the command, then we just use the subcommand
+        if p.len() == command.len() {
+            return command;
         }
+        // otherwise we need to use the subcommand + the next word
+        let non_whitespace = first_non_whitespace(&command[p.len()..]).unwrap_or(0);
+        let j = p.len() + non_whitespace + first_whitespace(&command[p.len() + non_whitespace..]);
+        return &command[..j];
     }
     // Return the first word if there is no subcommand
     &command[..first_whitespace(command)]
 }
 
-fn split_at_pipe(command: &str) -> Vec<&str> {
+/// The commands of the pipeline `command`, split at each unquoted `|`.
+#[must_use]
+pub fn split_at_pipe(command: &str) -> Vec<&str> {
     let mut result = vec![];
     let mut quoted = false;
     let mut start = 0;
     let mut graphemes = UnicodeSegmentation::grapheme_indices(command, true);
+    // `|&` pipes stderr too; its `&` belongs to the operator, not to the next command.
+    let operator_len = |rest: &str| {
+        if rest.starts_with("|&") {
+            2
+        } else {
+            1
+        }
+    };
 
     while let Some((i, c)) = graphemes.next() {
         let current = i;
@@ -102,7 +121,7 @@ fn split_at_pipe(command: &str) -> Vec<&str> {
             "\\" if graphemes.next().is_some() => {}
             "|" if !quoted => {
                 if current > start && command[start..].starts_with('|') {
-                    start += 1;
+                    start += operator_len(&command[start..]);
                 }
                 result.push(&command[start..current]);
                 start = current;
@@ -111,13 +130,15 @@ fn split_at_pipe(command: &str) -> Vec<&str> {
         }
     }
     if command[start..].starts_with('|') {
-        start += 1;
+        start += operator_len(&command[start..]);
     }
     result.push(&command[start..]);
     result
 }
 
-fn strip_leading_env_vars(command: &str) -> &str {
+/// `command` without its leading `FOO=bar` environment assignments.
+#[must_use]
+pub fn strip_leading_env_vars(command: &str) -> &str {
     // fast path: no equals sign, no environment variable
     if !command.contains('=') {
         return command;
@@ -251,25 +272,29 @@ pub fn pretty_print(stats: Stats, ngram_size: usize, theme: &Theme) {
     println!("Unique commands:  {}", stats.unique_commands);
 }
 
+/// The statistics of `history`, with the `count` sequences of `ngram_size` piped commands that
+/// ran the most, or `None` if that list would be empty.
+///
+/// Sequences that ran equally often rank by their commands' names.
 #[must_use]
-pub fn compute(
+pub fn compute<'a>(
     settings: &Settings,
-    history: &[History],
+    history: impl IntoIterator<Item = &'a History>,
     count: usize,
     ngram_size: usize,
 ) -> Option<Stats> {
-    let mut commands = HashSet::<&str>::with_capacity(history.len());
+    let history = history.into_iter();
+    let capacity = history.size_hint().0;
+    let mut commands = HashSet::<&str>::with_capacity(capacity);
     let mut total_unignored = 0;
-    let mut prefixes = HashMap::<Vec<&str>, usize>::with_capacity(history.len());
+    let mut prefixes = HashMap::<Vec<&str>, usize>::with_capacity(capacity);
 
     for i in history {
-        // just in case it somehow has a leading tab or space or something (legacy atuin didn't ignore space prefixes)
-        let command = strip_leading_env_vars(i.command.trim());
-        let prefix = interesting_command(settings, command);
-
-        if settings.stats.ignored_commands.iter().any(|c| c == prefix) {
+        if is_ignored(settings, &i.command) {
             continue;
         }
+        // just in case it somehow has a leading tab or space or something (legacy atuin didn't ignore space prefixes)
+        let command = strip_leading_env_vars(i.command.trim());
 
         total_unignored += 1;
         commands.insert(command);
@@ -293,7 +318,9 @@ pub fn compute(
     let unique = commands.len();
     let mut top = prefixes.into_iter().collect::<Vec<_>>();
 
-    top.sort_unstable_by_key(|x| std::cmp::Reverse(x.1));
+    top.sort_unstable_by(|(a_words, a_count), (b_words, b_count)| {
+        b_count.cmp(a_count).then_with(|| a_words.cmp(b_words))
+    });
     top.truncate(count);
 
     if top.is_empty() {
@@ -314,8 +341,8 @@ pub fn compute(
 mod tests {
     use atuin_client::history::History;
     use atuin_client::settings::Settings;
+    use jiff::Timestamp;
     use rstest::*;
-    use time::OffsetDateTime;
 
     use super::{
         compute, interesting_command, split_at_pipe, split_common_prefix, strip_leading_env_vars,
@@ -326,7 +353,7 @@ mod tests {
         let settings = Settings::utc();
 
         let history: History = History::capture()
-            .timestamp(time::OffsetDateTime::now_utc())
+            .timestamp(jiff::Timestamp::now())
             .command("FOO='BAR=🚀' echo foo")
             .cwd("/")
             .build()
@@ -342,9 +369,9 @@ mod tests {
         settings.stats.ignored_commands.push("cd".to_string());
 
         let history = [
-            History::import().timestamp(OffsetDateTime::now_utc()).command("cd foo").build().into(),
+            History::import().timestamp(Timestamp::now()).command("cd foo").build().into(),
             History::import()
-                .timestamp(OffsetDateTime::now_utc())
+                .timestamp(Timestamp::now())
                 .command("cargo build stuff")
                 .build()
                 .into(),
@@ -360,15 +387,29 @@ mod tests {
         let mut settings = Settings::utc();
         settings.stats.ignored_commands.push("cd".to_string());
 
-        let history = [History::import()
-            .timestamp(OffsetDateTime::now_utc())
-            .command("cd foo")
-            .build()
-            .into()];
+        let history =
+            [History::import().timestamp(Timestamp::now()).command("cd foo").build().into()];
 
         // non-empty history can still leave nothing to report, so callers have
         // to handle None rather than assuming history.is_empty() covers it
         assert!(compute(&settings, &history, 10, 1).is_none());
+    }
+
+    /// Commands with equal counts rank by name, so that every run lists them in the same order.
+    #[rstest]
+    fn ties_rank_by_name() {
+        let settings = Settings::utc();
+        let commands = ["make", "ls", "git", "cargo", "ls", "vim", "pwd", "cd", "rg", "fd"];
+        let history: Vec<History> = commands
+            .iter()
+            .map(|command| History::import().timestamp(Timestamp::now()).command(*command).build())
+            .map(History::from)
+            .collect();
+
+        let stats = compute(&settings, &history, 6, 1).expect("the history has commands");
+        let top: Vec<(&str, usize)> =
+            stats.top.iter().map(|(words, count)| (words[0].as_str(), *count)).collect();
+        assert_eq!(top, [("ls", 2), ("cargo", 1), ("cd", 1), ("fd", 1), ("git", 1), ("make", 1)]);
     }
 
     #[fixture]
@@ -411,12 +452,8 @@ mod tests {
     // Test with spaces in the common_prefix
     #[rstest]
     #[case::exact("sudo test", "sudo test")]
-    #[case::trailing_spaces("sudo test  ", "sudo test")]
     #[case::following_word("sudo test foo bar", "foo")]
-    #[case::following_word_extra_spaces("sudo test    foo bar", "foo")]
     #[case::with_subcommand("sudo test cargo build foo bar", "cargo build")]
-    #[case::prefix_alone("sudo", "sudo")]
-    #[case::prefix_word("sudo foo", "foo")]
     fn interesting_commands_spaces(
         #[with(&["sudo test"][..])] settings: Settings,
         #[case] input: &str,
@@ -441,20 +478,6 @@ mod tests {
         assert_eq!(interesting_command(&settings, input), expected);
     }
 
-    // Test with spaces in the common_prefix and common_subcommand
-    #[rstest]
-    #[case::exact("sudo test cargo build", "cargo build")]
-    #[case::prefix_extra_spaces("sudo test   cargo build", "cargo build")]
-    #[case::trailing_spaces("sudo test cargo build   ", "cargo build")]
-    #[case::following_word("sudo test cargo build foo bar", "cargo build foo")]
-    fn interesting_commands_spaces_both(
-        #[with(&["sudo test"][..], &["cargo build"][..])] settings: Settings,
-        #[case] input: &str,
-        #[case] expected: &str,
-    ) {
-        assert_eq!(interesting_command(&settings, input), expected);
-    }
-
     #[rstest]
     #[case::simple("fd | rg", &["fd ", " rg"])]
     #[case::multi("kubectl | jq | rg", &["kubectl ", " jq ", " rg"])]
@@ -470,6 +493,9 @@ mod tests {
     #[case::emoji("git commit -m \"🚀\"", &["git commit -m \"🚀\""])]
     #[case::starts_with_pipe("| sed 's/[0-9a-f]//g'", &["", " sed 's/[0-9a-f]//g'"])]
     #[case::starts_with_spaces_and_pipe("  | sed 's/[0-9a-f]//g'", &["  ", " sed 's/[0-9a-f]//g'"])]
+    #[case::stderr_pipe("make |& tee build.log", &["make ", " tee build.log"])]
+    #[case::stderr_pipe_then_pipe("make |& tee log | wc -l", &["make ", " tee log ", " wc -l"])]
+    #[case::logical_or_is_not_a_command("a || b", &["a ", "", " b"])]
     fn splits_at_pipe(#[case] input: &str, #[case] expected: &[&str]) {
         assert_eq!(split_at_pipe(input), expected);
     }

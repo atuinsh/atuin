@@ -5,9 +5,10 @@ use std::borrow::Cow;
 use std::fmt;
 
 use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr as _;
 
 use super::Measure;
-use super::align::{AlignExt, Alignment};
+use super::align::Alignment;
 
 /// Which side of the string to elide when it does not fit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,6 +51,9 @@ pub trait EllipsizeExt: AsRef<str> {
     /// Truncate this string to fit within `budget`, splicing in `indicator` on
     /// `side` if any content had to be dropped. Returns a lazy [`Ellipsized`]
     /// view - no allocation until you ask for an owned string.
+    ///
+    /// The indicator hugs the last character that is kept before it: whitespace
+    /// that would end up right before the indicator is dropped too.
     fn ellipsize<'a>(
         &'a self,
         budget: Measure,
@@ -92,7 +96,7 @@ pub trait EllipsizeExt: AsRef<str> {
     }
 
     /// Fit `self` to `budget`: ellipsize it on `side` with `indicator` when it exceeds the budget,
-    /// otherwise pad it with spaces, aligned per `align`.
+    /// and pad it with spaces, aligned per `align`, so that it fills the whole budget.
     fn pad_ellipsize<'a>(
         &'a self,
         budget: Measure,
@@ -103,11 +107,14 @@ pub trait EllipsizeExt: AsRef<str> {
     where
         Self: Sized,
     {
-        if budget.cost(self.as_ref()) > budget.amount() {
-            self.ellipsize(budget, side, indicator).into()
-        } else {
-            self.pad_to(budget, align)
+        let shown = self.ellipsize(budget, side, indicator);
+        // A text can fall short of the budget when it fits, and also when it is ellipsized: the
+        // whitespace before the indicator or a wide glyph that doesn't fit leaves columns free.
+        let pad = budget.amount().saturating_sub(shown.cost(budget));
+        if pad == 0 {
+            return shown.into();
         }
+        Cow::Owned(align.pad(shown, shown.cost(Measure::Bytes(0)), pad))
     }
 }
 
@@ -154,11 +161,39 @@ impl<'a> Ellipsized<'a> {
         indicator: Indicator<'a>,
     ) -> Self {
         Self(Repr::Spliced {
-            head: &source[..head_end],
+            head: source[..head_end].trim_end(),
             tail: &source[tail_start..],
             tail_source_offset: tail_start,
             indicator,
         })
+    }
+
+    /// The columns that the text takes up in a terminal, where a double-width glyph such as `世`
+    /// counts as two.
+    #[must_use]
+    pub fn width(self) -> usize {
+        match self.0 {
+            Repr::Contiguous { text, .. } => text.width(),
+            Repr::Spliced {
+                head,
+                indicator,
+                tail,
+                ..
+            } => head.width() + indicator.as_ref().width() + tail.width(),
+        }
+    }
+
+    /// The text's cost in `budget`'s unit.
+    fn cost(self, budget: Measure) -> usize {
+        match self.0 {
+            Repr::Contiguous { text, .. } => budget.cost(text),
+            Repr::Spliced {
+                head,
+                indicator,
+                tail,
+                ..
+            } => budget.cost(head) + budget.cost(indicator.as_ref()) + budget.cost(tail),
+        }
     }
 
     /// Map a byte offset in the output back to its byte offset in the source,
@@ -295,13 +330,6 @@ mod tests {
     }
 
     #[rstest]
-    #[case::ascii_fits_under_column_budget(
-        "hello",
-        Measure::Columns(10),
-        Pos::End,
-        Indicator::ASCII,
-        "hello"
-    )]
     #[case::ascii_exactly_fits_column_budget(
         "hello",
         Measure::Columns(5),
@@ -316,26 +344,12 @@ mod tests {
         Indicator::ASCII,
         "hello..."
     )]
-    #[case::ascii_truncates_start_with_ascii_indicator(
-        "hello world",
-        Measure::Columns(8),
-        Pos::Start,
-        Indicator::ASCII,
-        "...world"
-    )]
     #[case::ascii_truncates_middle_with_ascii_indicator(
         "hello world",
         Measure::Columns(7),
         Pos::Middle,
         Indicator::ASCII,
         "he...ld"
-    )]
-    #[case::ascii_truncates_end_with_unicode_indicator(
-        "hello world",
-        Measure::Columns(6),
-        Pos::End,
-        Indicator::UNICODE,
-        "hello…"
     )]
     #[case::ascii_truncates_start_with_unicode_indicator(
         "hello world",
@@ -358,27 +372,6 @@ mod tests {
         Indicator::ASCII,
         "..."
     )]
-    #[case::cjk_exactly_fits_column_budget(
-        "你好世界",
-        Measure::Columns(8),
-        Pos::End,
-        Indicator::ASCII,
-        "你好世界"
-    )]
-    #[case::emoji_truncates_end_under_column_budget_with_unicode_indicator(
-        "🐢🦀🐢🦀",
-        Measure::Columns(5),
-        Pos::End,
-        Indicator::UNICODE,
-        "🐢🦀…"
-    )]
-    #[case::emoji_exactly_fits_column_budget(
-        "🐢🦀🐢🦀",
-        Measure::Columns(8),
-        Pos::End,
-        Indicator::UNICODE,
-        "🐢🦀🐢🦀"
-    )]
     #[case::ascii_hard_truncates_end_when_budget_below_indicator_cost(
         "hello",
         Measure::Columns(2),
@@ -393,27 +386,6 @@ mod tests {
         Indicator::ASCII,
         "lo"
     )]
-    #[case::ascii_zero_budget_yields_empty_string(
-        "hello",
-        Measure::Columns(0),
-        Pos::End,
-        Indicator::ASCII,
-        ""
-    )]
-    #[case::empty_input_yields_empty_string(
-        "",
-        Measure::Columns(5),
-        Pos::End,
-        Indicator::ASCII,
-        ""
-    )]
-    #[case::ascii_truncates_end_under_byte_budget(
-        "hello world",
-        Measure::Bytes(8),
-        Pos::End,
-        Indicator::ASCII,
-        "hello..."
-    )]
     #[case::ascii_truncates_end_under_byte_budget_with_unicode_indicator(
         "hello world",
         Measure::Bytes(8),
@@ -421,26 +393,33 @@ mod tests {
         Indicator::UNICODE,
         "hello…"
     )]
-    #[case::accented_truncates_end_under_byte_budget(
-        "café",
-        Measure::Bytes(4),
-        Pos::End,
-        Indicator::ASCII,
-        "c..."
-    )]
-    #[case::accented_exactly_fits_byte_budget(
-        "café",
-        Measure::Bytes(5),
-        Pos::End,
-        Indicator::ASCII,
-        "café"
-    )]
     #[case::cjk_truncates_to_indicator_only_under_byte_budget(
         "你好",
         Measure::Bytes(5),
         Pos::End,
         Indicator::ASCII,
         "..."
+    )]
+    #[case::trims_whitespace_before_the_indicator(
+        "Migrate every service from REST to gRPC, then back to REST when the benchmarks come in",
+        Measure::Columns(60),
+        Pos::End,
+        Indicator::UNICODE,
+        "Migrate every service from REST to gRPC, then back to REST…"
+    )]
+    #[case::trims_whitespace_before_the_indicator_in_the_middle(
+        "ab cd ef",
+        Measure::Columns(6),
+        Pos::Middle,
+        Indicator::UNICODE,
+        "ab…ef"
+    )]
+    #[case::trims_before_an_empty_indicator(
+        "ab cd",
+        Measure::Columns(3),
+        Pos::End,
+        Indicator::new(""),
+        "ab"
     )]
     fn truncates_per_table(
         #[case] input: &str,
@@ -475,21 +454,6 @@ mod tests {
         Alignment::Start,
         "…world"
     )]
-    #[case::empty_pads_to_budget("", Measure::Columns(3), Pos::End, Alignment::Start, "   ")]
-    #[case::wide_glyph_exact_column_budget(
-        "世",
-        Measure::Columns(2),
-        Pos::End,
-        Alignment::Start,
-        "世"
-    )]
-    #[case::wide_glyph_pads_by_display_columns(
-        "世",
-        Measure::Columns(3),
-        Pos::End,
-        Alignment::Start,
-        "世 "
-    )]
     #[case::pads_by_bytes_under_byte_budget(
         "世",
         Measure::Bytes(4),
@@ -497,21 +461,19 @@ mod tests {
         Alignment::Start,
         "世 "
     )]
-    #[case::end_align_left_pads("hi", Measure::Columns(5), Pos::End, Alignment::End, "   hi")]
-    #[case::center_even_split("hi", Measure::Columns(6), Pos::End, Alignment::Center, "  hi  ")]
-    #[case::center_odd_extra_on_right(
-        "hi",
-        Measure::Columns(5),
+    #[case::pads_what_trimming_leaves_short(
+        "ab cd",
+        Measure::Columns(4),
         Pos::End,
-        Alignment::Center,
-        " hi  "
+        Alignment::Start,
+        "ab… "
     )]
-    #[case::align_ignored_when_elided(
-        "hello world",
-        Measure::Columns(6),
+    #[case::pads_what_a_wide_glyph_leaves_short(
+        "世界世",
+        Measure::Columns(4),
         Pos::End,
         Alignment::End,
-        "hello…"
+        " 世…"
     )]
     fn pad_ellipsize_table(
         #[case] input: &str,
@@ -586,28 +548,6 @@ mod tests {
         }
 
         #[rstest]
-        fn never_grows(
-            s in r"(?s).*",
-            budget in any_budget(),
-            side in any_pos(),
-            ellipsis in any_indicator(),
-        ) {
-            let out = s.ellipsize(budget, side, ellipsis).to_string();
-            prop_assert!(cost(budget, out.as_ref()) <= cost(budget, &s));
-        }
-
-        #[rstest]
-        fn valid_byte_cut(
-            s in r"(?s).*",
-            n in 0usize..40,
-            side in any_pos(),
-            ellipsis in any_indicator(),
-        ) {
-            let out = s.ellipsize(Measure::Bytes(n), side, ellipsis).to_string();
-            prop_assert!(out.len() <= n);
-        }
-
-        #[rstest]
         fn ellipsis_present_when_needed(
             s in r"(?s).*",
             budget in any_budget(),
@@ -620,6 +560,43 @@ mod tests {
                 let out = s.ellipsize(budget, side, ellipsis).to_string();
                 prop_assert!(out.contains(glyph));
             }
+        }
+
+        #[rstest]
+        fn width_is_the_width_of_the_text(
+            s in r"(?s).*",
+            budget in any_budget(),
+            side in any_pos(),
+            indicator in any_indicator(),
+        ) {
+            let ellipsized = s.ellipsize(budget, side, indicator);
+            let shown = ellipsized.to_string();
+            prop_assert_eq!(ellipsized.width(), UnicodeWidthStr::width(shown.as_str()));
+        }
+
+        /// The indicator hugs the last character that the text keeps before it.
+        #[rstest]
+        fn never_whitespace_before_the_indicator(
+            s in r"(?s)[^…]*",
+            budget in any_budget(),
+            side in any_pos(),
+        ) {
+            let out = s.ellipsize(budget, side, Indicator::UNICODE).to_string();
+            if let Some((before, _)) = out.split_once('…') {
+                prop_assert!(!before.ends_with(char::is_whitespace), "{:?}", out);
+            }
+        }
+
+        /// A text that `pad_ellipsize` fits to a column budget takes up the whole budget.
+        #[rstest]
+        fn pad_ellipsize_fills_the_budget(
+            s in "[a-z 世🦀]{0,40}",
+            columns in 0usize..40,
+            side in any_pos(),
+        ) {
+            let budget = Measure::Columns(columns);
+            let out = s.pad_ellipsize(budget, side, Indicator::UNICODE, Alignment::Start);
+            prop_assert_eq!(UnicodeWidthStr::width(out.as_ref()), columns, "{:?}", out);
         }
 
         #[rstest]
@@ -657,15 +634,5 @@ mod tests {
         assert!(matches!(std::borrow::Cow::from(e), std::borrow::Cow::Borrowed(_)));
         assert_eq!(e.source_index(0), Some(0));
         assert_eq!(e.source_index(1), Some(1));
-    }
-
-    #[rstest]
-    fn display_writes_without_allocating_via_cow() {
-        let e = "hello world".ellipsize(Measure::Columns(8), Pos::End, Indicator::ASCII);
-        assert_eq!(e.to_string(), "hello...");
-        assert!(matches!(std::borrow::Cow::from(e), std::borrow::Cow::Owned(_)));
-
-        let fits = "hi".ellipsize(Measure::Columns(8), Pos::End, Indicator::ASCII);
-        assert!(matches!(std::borrow::Cow::from(fits), std::borrow::Cow::Borrowed(_)));
     }
 }

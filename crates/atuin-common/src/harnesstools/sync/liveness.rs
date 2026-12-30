@@ -30,6 +30,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+use crate::path::AbsPathBuf;
+
 /// Whether a harness process on this machine may be writing a session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Liveness {
@@ -106,7 +108,7 @@ impl Processes {
     pub fn here() -> Self {
         if cfg!(target_os = "linux") {
             Self::ProcFs(PathBuf::from("/proc"))
-        } else if sysinfo::IS_SUPPORTED_SYSTEM {
+        } else if sysinfo::System::new().is_ok() {
             Self::System
         } else {
             Self::Unavailable
@@ -192,7 +194,7 @@ fn read_table(pid: Option<u32>) -> io::Result<Vec<TableEntry>> {
             ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always).with_cwd(UpdateKind::Always),
         ),
     };
-    let mut system = sysinfo::System::new();
+    let mut system = sysinfo::System::new().map_err(io::Error::other)?;
     system.refresh_processes_specifics(which, true, refresh);
     if system.process(me).is_none() {
         return Err(io::Error::other("the process table can't be read"));
@@ -215,8 +217,7 @@ fn read_table(pid: Option<u32>) -> io::Result<Vec<TableEntry>> {
 /// Whether process `pid` is there to be signalled, if perhaps not by this one.
 #[cfg(unix)]
 fn signalable(pid: u32) -> bool {
-    use crate::os::unix::process::{is_alive, pid_from_u32};
-    pid_from_u32(pid).is_some_and(is_alive)
+    crate::os::unix::process::is_alive_u32(pid)
 }
 
 /// Windows' process snapshot lists every process, whoever runs it.
@@ -368,7 +369,7 @@ fn within(dir: &Path, root: &Path) -> bool {
     if dir.starts_with(root) {
         return true;
     }
-    match (dir.canonicalize(), root.canonicalize()) {
+    match (AbsPathBuf::canonicalize(dir), AbsPathBuf::canonicalize(root)) {
         (Ok(dir), Ok(root)) => dir.starts_with(root),
         _ => false,
     }

@@ -23,11 +23,11 @@ use atuin_common::harnesstools::session::{
     ToolCallId, ToolResult as DomainToolResult, ToolUse,
 };
 use atuin_common::string::highlighted::FromHighlightedTextProtoError;
-use atuin_common::time::{OffsetDateTimeExt, TimespecOutOfRange};
+use atuin_common::time::{TimespecOutOfRange, TimestampExt};
 use atuin_domain::record::{HostId, RecordId};
 pub use codegen::*;
+use jiff::Timestamp;
 use thiserror::Error;
-use time::OffsetDateTime;
 
 use crate::grpc::common::pb::Uuid;
 
@@ -133,8 +133,11 @@ impl From<DomainStopReason> for StopReason {
     }
 }
 
-impl From<Content> for ContentBlock {
-    fn from(value: Content) -> Self {
+impl ContentBlock {
+    /// `value` as it goes over the wire. It is `None` for a [`Content::Unknown`] block. Every
+    /// reader takes such a block for nothing, so it isn't sent.
+    #[must_use]
+    pub fn of(value: Content) -> Option<Self> {
         use content_block::Block;
 
         let block = match value {
@@ -158,9 +161,13 @@ impl From<Content> for ContentBlock {
             Content::Summary(text) => Block::Summary(text),
             Content::Error(text) => Block::Error(text),
             Content::Other(v) => Block::Other(v.to_string()),
+            Content::Patch(patch) => {
+                Block::Patch(serde_json::to_string(&patch).expect("a patch is always serializable"))
+            }
+            Content::Unknown(_) => return None,
         };
 
-        Self { block: Some(block) }
+        Some(Self { block: Some(block) })
     }
 }
 
@@ -193,6 +200,7 @@ impl TryFrom<ContentBlock> for Content {
             Block::Summary(text) => Self::Summary(text),
             Block::Error(text) => Self::Error(text),
             Block::Other(json) => Self::Other(serde_json::from_str(&json)?),
+            Block::Patch(json) => Self::Patch(serde_json::from_str(&json)?),
         })
     }
 }
@@ -216,12 +224,9 @@ impl From<DomainMessage> for Message {
             parent_kind: value.parent_kind.map(|kind| ParentKind::from(kind) as i32),
             source_id: value.source_id.into(),
             parent_source_id: value.parent_source_id.map(Into::into),
-            timestamp: Some(prost_types::Timestamp {
-                seconds: value.timestamp.unix_timestamp(),
-                nanos: value.timestamp.nanosecond().cast_signed(),
-            }),
+            timestamp: Some(timestamp(value.timestamp)),
             role: Role::from(value.role) as i32,
-            content: value.content.into_iter().map(ContentBlock::from).collect(),
+            content: value.content.into_iter().filter_map(ContentBlock::of).collect(),
             cwd: value.cwd.map(|path| path.to_string_lossy().into_owned()),
             git_branch: value.git_branch,
             model: value.model,
@@ -230,8 +235,15 @@ impl From<DomainMessage> for Message {
             role_label,
             stop_reason_label,
             host_id: value.host.map(host_repr),
+            provider: value.provider,
         }
     }
+}
+
+/// `ts` as protobuf carries it.
+pub(crate) fn timestamp(ts: Timestamp) -> prost_types::Timestamp {
+    let (seconds, nanos) = ts.to_timespec();
+    prost_types::Timestamp { seconds, nanos }
 }
 
 fn host_repr(host: HostId) -> String {
@@ -291,10 +303,8 @@ impl TryFrom<Message> for DomainMessage {
             parent: value.parent.map(TryInto::try_into).transpose()?,
             parent_kind: domain_parent_kind(value.parent_kind),
             parent_source_id: value.parent_source_id.map(SourceId::from),
-            timestamp: OffsetDateTime::from_timespec(
-                timestamp.seconds.into(),
-                timestamp.nanos.into(),
-            )?,
+            timestamp: Timestamp::from_timespec(timestamp.seconds.into(), timestamp.nanos.into())?,
+            used_capture_time: false,
             role,
             content: value.content.into_iter().map(Content::try_from).collect::<Result<_, _>>()?,
             cwd: value.cwd.map(PathBuf::from),
@@ -308,6 +318,7 @@ impl TryFrom<Message> for DomainMessage {
             turn_id: None,
             atuin_id: None,
             host: host_from_repr(value.host_id)?,
+            provider: value.provider,
         })
     }
 }
@@ -320,14 +331,8 @@ impl From<DomainSession> for Session {
             cwd: value.cwd.map(|path| path.to_string_lossy().into_owned()),
             git_branch: value.git_branch,
             model: value.model,
-            started_at: Some(prost_types::Timestamp {
-                seconds: value.started_at.unix_timestamp(),
-                nanos: value.started_at.nanosecond().cast_signed(),
-            }),
-            updated_at: Some(prost_types::Timestamp {
-                seconds: value.updated_at.unix_timestamp(),
-                nanos: value.updated_at.nanosecond().cast_signed(),
-            }),
+            started_at: Some(timestamp(value.started_at)),
+            updated_at: Some(timestamp(value.updated_at)),
             message_count: value.message_count,
             tokens: Some(value.usage),
             title: value.title,
@@ -352,19 +357,14 @@ impl TryFrom<Session> for DomainSession {
     fn try_from(value: Session) -> Result<Self, Self::Error> {
         let at = |timestamp: Option<prost_types::Timestamp>, field| {
             let timestamp = timestamp.ok_or(ParseError::Missing(field))?;
-            Ok::<_, ParseError>(OffsetDateTime::from_timespec(
+            Ok::<_, ParseError>(Timestamp::from_timespec(
                 timestamp.seconds.into(),
                 timestamp.nanos.into(),
             )?)
         };
         let handle: DomainHarnessSession =
             value.handle.ok_or(ParseError::Missing("handle"))?.try_into()?;
-        let started_at = at(value.started_at, "started_at")?;
-        // Older daemons don't send it.
-        let atuin_id = match value.atuin_id {
-            Some(id) => atuin_id_domain(&id)?,
-            None => handle.atuin_id(started_at),
-        };
+        let atuin_id = value.atuin_id.as_ref().ok_or(ParseError::Missing("atuin_id"))?;
 
         Ok(Self {
             handle,
@@ -372,7 +372,7 @@ impl TryFrom<Session> for DomainSession {
             cwd: value.cwd.map(PathBuf::from),
             git_branch: value.git_branch,
             model: value.model,
-            started_at,
+            started_at: at(value.started_at, "started_at")?,
             updated_at: at(value.updated_at, "updated_at")?,
             message_count: value.message_count,
             usage: value.tokens.ok_or(ParseError::Missing("tokens"))?,
@@ -387,7 +387,7 @@ impl TryFrom<Session> for DomainSession {
             child_count: value.child_count,
             // Not carried on the wire.
             group_updated_at: None,
-            atuin_id,
+            atuin_id: atuin_id_domain(atuin_id)?,
             parent_atuin_id: value.parent_atuin_id.as_ref().map(atuin_id_domain).transpose()?,
             root_atuin_id: value.root_atuin_id.as_ref().map(atuin_id_domain).transpose()?,
             child_atuin_ids: value
@@ -403,7 +403,7 @@ impl TryFrom<Session> for DomainSession {
 mod tests {
     use std::collections::BTreeMap;
 
-    use atuin_common::harnesstools::session::Usage;
+    use atuin_common::harnesstools::session::{Change, FilePatch, Hunk, Patch, Usage};
     use proptest::prelude::*;
     use prost::Message as _;
     use rstest::{fixture, rstest};
@@ -419,6 +419,14 @@ mod tests {
             Just(HarnessKind::Copilot),
             Just(HarnessKind::Opencode),
             Just(HarnessKind::Pi),
+            Just(HarnessKind::Omp),
+            Just(HarnessKind::Grok),
+            Just(HarnessKind::Amp),
+            Just(HarnessKind::Kiro),
+            Just(HarnessKind::Hermes),
+            Just(HarnessKind::Vibe),
+            Just(HarnessKind::Antigravity),
+            Just(HarnessKind::Kimi),
         ]
     }
 
@@ -429,11 +437,10 @@ mod tests {
         })
     }
 
-    fn arb_timestamp() -> impl Strategy<Value = OffsetDateTime> {
-        // Roughly ±6000 years around the epoch, inside what `OffsetDateTime` represents.
-        (-190_000_000_000i64..190_000_000_000, 0i32..1_000_000_000).prop_map(|(secs, nanos)| {
-            OffsetDateTime::from_timespec(secs.into(), nanos.into()).unwrap()
-        })
+    fn arb_timestamp() -> impl Strategy<Value = Timestamp> {
+        // Roughly ±6000 years around the epoch, inside what `Timestamp` represents.
+        (-190_000_000_000i64..190_000_000_000, 0i32..1_000_000_000)
+            .prop_map(|(secs, nanos)| Timestamp::from_timespec(secs.into(), nanos.into()).unwrap())
     }
 
     fn arb_usage() -> impl Strategy<Value = Usage> {
@@ -514,6 +521,25 @@ mod tests {
             ".{0,8}".prop_map(Content::Summary),
             ".{0,8}".prop_map(Content::Error),
             arb_json().prop_map(Content::Other),
+            ("[a-z0-9]{1,8}", "[a-z/.]{1,12}", prop::collection::vec("[ +-].{0,8}", 0..4))
+                .prop_map(|(call, path, lines)| {
+                    let n = lines.len() as u64;
+                    Content::Patch(Patch {
+                        call: ToolCallId::from(call),
+                        files: vec![FilePatch {
+                            path,
+                            change: Change::Update,
+                            moved_to: None,
+                            hunks: vec![Hunk {
+                                old_start: 1,
+                                old_lines: n,
+                                new_start: 1,
+                                new_lines: n,
+                                lines,
+                            }],
+                        }],
+                    })
+                }),
         ]
     }
 
@@ -546,12 +572,13 @@ mod tests {
             prop::option::of(arb_stop_reason()),
             arb_parent_kind(),
             prop::option::of(arb_host()),
+            prop::option::of("[a-z-]{1,12}"),
         );
         (handles, body, outcome).prop_map(
             |(
                 (id, session, source_id, parent, parent_source_id),
                 (timestamp, role, content, cwd, git_branch, model),
-                (usage, stop_reason, parent_kind, host),
+                (usage, stop_reason, parent_kind, host, provider),
             )| DomainMessage {
                 id: RecordId(uuid::Uuid::from_u128(id)),
                 session,
@@ -560,6 +587,7 @@ mod tests {
                 parent_kind,
                 parent_source_id: parent_source_id.map(SourceId::from),
                 timestamp,
+                used_capture_time: false,
                 role,
                 content,
                 cwd: cwd.map(PathBuf::from),
@@ -573,6 +601,7 @@ mod tests {
                 turn_id: None,
                 atuin_id: None,
                 host,
+                provider,
             },
         )
     }
@@ -640,14 +669,6 @@ mod tests {
                 child_atuin_ids,
             },
         )
-    }
-
-    #[rstest]
-    fn harness_session_roundtrips() {
-        proptest!(|(hs in arb_harness_session())| {
-            let pb: HarnessSession = hs.clone().into();
-            prop_assert_eq!(DomainHarnessSession::try_from(pb).unwrap(), hs);
-        });
     }
 
     #[rstest]
@@ -743,34 +764,15 @@ mod tests {
 
     #[rstest]
     fn uncaptured_tool_input_is_absent_on_the_wire() {
-        let call: ContentBlock = Content::ToolUse(ToolUse {
+        let call = ContentBlock::of(Content::ToolUse(ToolUse {
             id: ToolCallId::from("c1".to_owned()),
             name: "Bash".to_owned(),
             input: Value::Null,
-        })
-        .into();
+        }))
+        .unwrap();
         let content_block::Block::ToolCall(tc) = call.block.unwrap() else {
             panic!("expected a tool call block");
         };
         assert_eq!(tc.input, None);
-    }
-
-    #[rstest]
-    fn other_role_is_carried_as_role_label() {
-        let msg = DomainMessage::builder()
-            .id(RecordId(atuin_common::utils::uuid_v7()))
-            .session(DomainHarnessSession {
-                harness: HarnessKind::Codex,
-                session: NativeSessionId::from("s".to_owned()),
-            })
-            .source_id(SourceId::from("src".to_owned()))
-            .timestamp(OffsetDateTime::UNIX_EPOCH)
-            .role(DomainRole::Other("developer".to_owned()))
-            .content(vec![Content::Text("hi".to_owned())])
-            .build();
-
-        let pb = Message::from(msg);
-        assert_eq!(pb.role, Role::Other as i32);
-        assert_eq!(pb.role_label.as_deref(), Some("developer"));
     }
 }

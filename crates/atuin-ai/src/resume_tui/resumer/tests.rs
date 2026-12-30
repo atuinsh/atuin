@@ -3,10 +3,10 @@ use std::sync::Arc;
 
 use atuin_client::ai_session::{HarnessKind, HarnessSession};
 use atuin_common::harnesstools::resume::CwdRequirement;
+use jiff::Timestamp;
 use parking_lot::Mutex;
 use rstest::{fixture, rstest};
 use tempfile::TempDir;
-use time::OffsetDateTime;
 
 use super::*;
 use crate::resume_tui::fake;
@@ -22,10 +22,13 @@ use crate::resume_tui::source::{SessionFilter, SessionPreview};
 /// works in, unless `refuse` names the error to refuse with.
 #[derive(Clone, Default)]
 struct FakeMachine {
+    kimi_fork: Option<ResumeTarget>,
     found: HashMap<String, PathBuf>,
     written: Arc<Mutex<Vec<RehydrateSession>>>,
     missing_programs: Vec<&'static str>,
     cant_rehydrate: Option<HarnessKind>,
+    /// What the writer says it left out of each session it writes.
+    written_note: Option<&'static str>,
     tip: Option<LocalTip>,
     /// Reading the copy fails, saying this.
     tip_error: Option<&'static str>,
@@ -45,6 +48,10 @@ struct FakeMachine {
 
 #[async_trait]
 impl Machine for FakeMachine {
+    async fn fork_kimi(&self, _: &str) -> Result<ResumeTarget, NotResumable> {
+        self.kimi_fork.clone().ok_or_else(|| NotResumable::Fork("missing local session".into()))
+    }
+
     async fn locate(&self, _: AnyHarness, id: &str) -> Option<PathBuf> {
         self.found.get(id).cloned()
     }
@@ -53,7 +60,7 @@ impl Machine for FakeMachine {
         &self,
         harness: AnyHarness,
         session: &RehydrateSession,
-    ) -> Result<PathBuf, RehydrateError> {
+    ) -> Result<Rehydrated, RehydrateError> {
         let path = PathBuf::from(format!("/restored/{}.jsonl", session.id));
         match (harness, session.id.as_str()) {
             (harness, _) if self.cant_rehydrate == Some(HarnessKind::from(&harness)) => {
@@ -62,7 +69,10 @@ impl Machine for FakeMachine {
             (_, "already-there") => Err(RehydrateError::AlreadyExists(path)),
             _ => {
                 self.written.lock().push(session.clone());
-                Ok(path)
+                Ok(Rehydrated {
+                    path,
+                    note: self.written_note.map(str::to_owned),
+                })
             }
         }
     }
@@ -199,7 +209,7 @@ impl SessionSource for Synced {
             original_cwd: None,
             git_branch: None,
             model: None,
-            started_at: OffsetDateTime::UNIX_EPOCH,
+            started_at: Timestamp::UNIX_EPOCH,
             messages: Vec::new(),
             fork_of: None,
         })
@@ -219,14 +229,17 @@ struct Dirs {
 
 #[fixture]
 fn dirs() -> Dirs {
-    let tmp = tempfile::tempdir().unwrap();
-    let repo = tmp.path().join("checkouts").join("atuin");
+    // Next to the test binary: CI's temporary directory is mounted without exec, and some tests
+    // write programs here that must count as runnable.
+    let exe = std::env::current_exe().unwrap();
+    let tmp = tempfile::tempdir_in(exe.parent().unwrap()).unwrap();
+    let repo = tmp.path().join("checkouts").joined("atuin");
     let here = repo.join("docs");
     let elsewhere = tmp.path().join("elsewhere");
-    for dir in [&here, &repo.join("crates").join("atuin"), &elsewhere] {
+    for dir in [&here, &repo.join("crates").joined("atuin"), &elsewhere] {
         std::fs::create_dir_all(dir).unwrap();
     }
-    let switched = tmp.path().join("data").join("ai").join("switched");
+    let switched = tmp.path().join("data").joined("ai").joined("switched");
     Dirs {
         _tmp: tmp,
         here,
@@ -247,8 +260,7 @@ fn context(dirs: &Dirs) -> ResumeContext {
 }
 
 fn resumer(dirs: &Dirs, machine: &FakeMachine) -> HarnessResumer {
-    HarnessResumer::on(context(dirs), AiSessionResume::default(), machine.clone())
-        .keeping_switched_in(&dirs.switched)
+    HarnessResumer::on(context(dirs), AiSessionResume::default(), machine.clone(), &dirs.switched)
 }
 
 fn row(harness: HarnessKind, id: &str, cwd: &Path, remote: bool) -> SessionRow {
@@ -287,6 +299,53 @@ async fn a_session_on_disk_resumes_directly(dirs: Dirs) {
     assert_eq!(resume.plan.cwd.as_deref(), Some(dirs.elsewhere.as_path()));
 }
 
+#[rstest]
+#[case::pi(HarnessKind::Pi)]
+#[case::omp(HarnessKind::Omp)]
+#[tokio::test]
+async fn native_pi_resolves_the_checkout(dirs: Dirs, #[case] kind: HarnessKind) {
+    let native = dirs.elsewhere.join("session.jsonl");
+    let gone = Path::new("/src/atuin/crates");
+    let machine = FakeMachine {
+        found: HashMap::from([("abc-123".to_owned(), native.clone())]),
+        tip: Some(LocalTip {
+            native_path: native.clone(),
+            cwd: Some(gone.to_owned()),
+            ..fake::local_tip(&[], None)
+        }),
+        ..FakeMachine::default()
+    };
+    let session = row(kind, "abc-123", gone, true);
+    let resume = resumer(&dirs, &machine).plan(&session).await.unwrap();
+    assert_eq!(resume.plan.args, ["--session", native.to_str().unwrap()]);
+    assert_eq!(resume.plan.cwd, Some(dirs.repo.join("crates")));
+}
+
+/// Reading a copy can move it (a rollout Codex compressed, made plain again): a `{path}` template
+/// names where it is now.
+#[rstest]
+#[tokio::test]
+async fn a_copy_moved_by_reading_it_resumes_where_it_is_now(dirs: Dirs) {
+    let compressed = dirs.elsewhere.join("rollout-abc-123.jsonl.zst");
+    let plain = dirs.elsewhere.join("rollout-abc-123.jsonl");
+    let machine = FakeMachine {
+        found: HashMap::from([("abc-123".to_owned(), compressed)]),
+        tip: Some(LocalTip {
+            native_path: plain.clone(),
+            ..fake::local_tip(&[], None)
+        }),
+        ..FakeMachine::default()
+    };
+    let templates = AiSessionResume {
+        codex: Some("my-codex {path}".to_owned()),
+        ..AiSessionResume::default()
+    };
+    let resumer = HarnessResumer::on(context(&dirs), templates, machine, &dirs.switched);
+    let local = row(HarnessKind::Codex, "abc-123", &dirs.elsewhere, false);
+    let resume = resumer.plan(&local).await.unwrap();
+    assert_eq!(resume.plan.args, [plain.to_str().unwrap()]);
+}
+
 /// Another host's session is restored from sync when resumed: planning writes nothing, and the
 /// session resumes in the same place in this checkout of its repository.
 #[rstest]
@@ -302,6 +361,63 @@ async fn a_remote_session_is_planned_as_a_restore(dirs: Dirs) {
     assert_eq!(resume.plan.cwd, Some(dirs.repo.join("crates")));
     assert_eq!(resume.plan.args, ["--resume", "abc-123"]);
     assert!(machine.written.lock().is_empty(), "planning never writes");
+}
+
+/// Kimi Code resumes a session only from the directory it was created in, so one whose directory
+/// is gone says so, rather than running `kimi` somewhere else for it to refuse.
+#[rstest]
+#[tokio::test]
+async fn a_kimi_session_whose_directory_is_gone_says_so(dirs: Dirs) {
+    let id = "session_5c1d2e3f-4a5b-4c6d-8e7f-0a1b2c3d4e5f";
+    let machine = FakeMachine {
+        found: HashMap::from([(id.to_owned(), PathBuf::from("/k/agents/main/wire.jsonl"))]),
+        ..FakeMachine::default()
+    };
+    let resumer = resumer(&dirs, &machine);
+
+    let gone = row(HarnessKind::Kimi, id, Path::new("/gone/proj"), false);
+    let err = resumer.plan(&gone).await.unwrap_err();
+    assert_eq!(err, NotResumable::Harness(ResumeError::CwdMissing(Some("/gone/proj".into()))));
+
+    let here = row(HarnessKind::Kimi, id, &dirs.elsewhere, false);
+    let plan = resumer.plan(&here).await.unwrap().plan;
+    assert_eq!(
+        (plan.program.as_str(), plan.cwd.as_deref()),
+        ("kimi", Some(dirs.elsewhere.as_path()))
+    );
+}
+
+#[rstest]
+#[tokio::test]
+async fn kimi_offers_restore_only_for_a_missing_copy(dirs: Dirs) {
+    let machine = FakeMachine {
+        found: HashMap::from([("session_here".to_owned(), dirs.elsewhere.join("wire.jsonl"))]),
+        ..FakeMachine::default()
+    };
+    let resumer = resumer(&dirs, &machine);
+    let here = row(HarnessKind::Kimi, "session_here", &dirs.elsewhere, false);
+    let resume = resumer.plan(&here).await.unwrap();
+    assert!(!resume.catch_up);
+    assert!(resume.restore.is_none());
+    let gone = row(HarnessKind::Kimi, "session_remote", &dirs.elsewhere, true);
+    let planned = resumer.plan(&gone).await.unwrap();
+    assert_eq!(planned.restore.unwrap().cwd, dirs.elsewhere);
+    assert_eq!(planned.plan.args, ["-S", "session_remote"]);
+    assert!(!planned.catch_up);
+    assert!(resumer.fork(&Worked, &here, ForkFrom::default()).await.is_err());
+    assert!(resumer.continue_in(&Worked, &here, HarnessKind::Kimi, None).await.is_err());
+    assert!(machine.written.lock().is_empty());
+    assert!(resumer.continue_targets(&gone).contains(&HarnessKind::Codex));
+    let branch = SourceId::from("withdrawn".to_owned());
+    assert!(resumer.catch_up(&Worked, &gone, Some(&branch)).await.is_err());
+    assert!(machine.written.lock().is_empty());
+    let CatchUp::Ready { plan, status } = resumer.catch_up(&Worked, &gone, None).await.unwrap()
+    else {
+        panic!("expected a restore")
+    };
+    assert_eq!(plan.args, ["-S", "session_remote"]);
+    assert_eq!(status.as_deref(), Some("restored the thread from sync"));
+    assert_eq!(machine.written.lock().len(), 1);
 }
 
 /// This host's session whose transcript is gone is restored too, into its own directory.
@@ -352,7 +468,13 @@ async fn restoring_writes_the_transcript_and_plans_resuming_it(dirs: Dirs, #[cas
     let restore = resumer.plan(&remote).await.unwrap().restore.unwrap();
     assert_eq!(restore.cwd, dirs.here);
 
-    let plan = resumer.restore(&Synced, &remote, &restore).await.unwrap();
+    let restored = resumer.restore(&Synced, &remote, &restore).await.unwrap();
+    assert_eq!(
+        restored.status,
+        "restored the thread from sync; /gone/proj isn't on this machine; resuming in the current \
+         directory"
+    );
+    let plan = restored.plan;
     let path = format!("/restored/{id}.jsonl");
     assert_eq!(plan.args, ["--session", path.as_str()]);
     assert_eq!(plan.cwd.as_deref(), Some(dirs.here.as_path()));
@@ -362,6 +484,31 @@ async fn restoring_writes_the_transcript_and_plans_resuming_it(dirs: Dirs, #[cas
     } else {
         assert!(written.is_empty());
     }
+}
+
+/// What a writer had to leave out is in the status line of the restore, the fork and the
+/// continuation that wrote it, after why it resumes where it does. Hermes's trimmed tool outputs
+/// are such a note.
+#[rstest]
+#[tokio::test]
+async fn what_a_writer_left_out_is_in_the_status(dirs: Dirs) {
+    let note = "trimmed 2 tool outputs to fit Hermes's 5 MiB import limit (atuin keeps them whole)";
+    let machine = FakeMachine {
+        written_note: Some(note),
+        ..FakeMachine::default()
+    };
+    let resumer = resumer(&dirs, &machine);
+    let remote = row(HarnessKind::Pi, "abc-123", &dirs.elsewhere, true);
+    let restore = resumer.plan(&remote).await.unwrap().restore.unwrap();
+    let restored = resumer.restore(&Synced, &remote, &restore).await.unwrap();
+    assert_eq!(restored.status, format!("restored the thread from sync; {note}"));
+
+    let forked = resumer.fork(&Worked, &remote, ForkFrom::default()).await.unwrap();
+    assert_eq!(forked.note.as_deref(), Some(note));
+
+    let claude = row(HarnessKind::ClaudeCode, "abc-123", &dirs.elsewhere, false);
+    let continued = resumer.continue_in(&Worked, &claude, HarnessKind::Pi, None).await.unwrap();
+    assert_eq!(continued.note.as_deref(), Some(note));
 }
 
 /// A template using `{path}` doesn't stop a session from being restored: the plan shows where
@@ -374,7 +521,7 @@ async fn a_path_template_plans_a_restore_and_resumes_the_restored_transcript(dir
         pi: Some("my-pi --session {path}".to_owned()),
         ..AiSessionResume::default()
     };
-    let resumer = HarnessResumer::on(context(&dirs), templates, machine.clone());
+    let resumer = HarnessResumer::on(context(&dirs), templates, machine.clone(), &dirs.switched);
     let remote = row(HarnessKind::Pi, "abc-123", Path::new("/gone/proj"), true);
 
     let resume = resumer.plan(&remote).await.unwrap();
@@ -382,7 +529,7 @@ async fn a_path_template_plans_a_restore_and_resumes_the_restored_transcript(dir
     assert_eq!(resume.plan.args, ["--session", RESTORED_PATH_PLACEHOLDER]);
     let restore = resume.restore.expect("restored from sync");
 
-    let plan = resumer.restore(&Synced, &remote, &restore).await.unwrap();
+    let plan = resumer.restore(&Synced, &remote, &restore).await.unwrap().plan;
     assert_eq!(plan.program, "my-pi");
     assert_eq!(plan.args, ["--session", "/restored/abc-123.jsonl"]);
     assert_eq!(machine.written.lock().len(), 1);
@@ -415,7 +562,7 @@ async fn a_harness_not_installed_here_says_so(dirs: Dirs) {
     let remote = row(HarnessKind::ClaudeCode, "abc-123", &dirs.elsewhere, true);
     let err = resumer(&dirs, &machine).plan(&remote).await.unwrap_err();
     assert_eq!(err, NotResumable::NotInstalled("claude".to_owned()));
-    assert_eq!(err.to_string(), "`claude` isn't installed here (not found on PATH)");
+    assert_eq!(err.to_string(), "`claude` isn't installed here (not found in PATH)");
 }
 
 #[rstest]
@@ -423,8 +570,8 @@ async fn a_harness_not_installed_here_says_so(dirs: Dirs) {
 async fn unsupported_sessions_and_subagents_are_not_resumable(dirs: Dirs) {
     let machine = FakeMachine::default();
     let resumer = resumer(&dirs, &machine);
-    let copilot = row(HarnessKind::Copilot, "cp-1", &dirs.here, false);
-    assert_eq!(resumer.plan(&copilot).await.unwrap_err(), NotResumable::Unsupported("Copilot"));
+    let unknown = row(HarnessKind::Unknown, "u-1", &dirs.here, false);
+    assert_eq!(resumer.plan(&unknown).await.unwrap_err(), NotResumable::Unsupported("unknown"));
 
     // A Claude Code subagent is refused by the harness before anything is looked up.
     let subagent = row(HarnessKind::ClaudeCode, "agent-a1b2", &dirs.here, true);
@@ -469,8 +616,8 @@ fn resumes_where_it_ran_or_nearest_here(
     let restore = resolve_cwd(original.as_deref(), &context(&dirs));
     let expected = match expect {
         Expect::Original => dirs.elsewhere,
-        Expect::RepoSubdir => dirs.repo.join("crates"),
-        Expect::RepoNamesake => dirs.repo.join("crates").join("atuin"),
+        Expect::RepoSubdir => dirs.repo.joined("crates"),
+        Expect::RepoNamesake => dirs.repo.joined("crates").joined("atuin"),
         Expect::RepoRoot => dirs.repo,
         Expect::Here => dirs.here,
     };
@@ -496,21 +643,21 @@ fn a_checkout_named_twice_resumes_where_the_current_directory_is(
     #[case] cwd: Cwd,
     #[case] expected: &str,
 ) {
-    let outer = dirs.repo.join("other").join("atuin").join("crates");
+    let outer = dirs.repo.join("other").joined("atuin").joined("crates");
     let inner = dirs.repo.join("crates");
     std::fs::create_dir_all(outer.join("deeper")).unwrap();
     std::fs::create_dir_all(inner.join("deeper")).unwrap();
     let context = ResumeContext {
         cwd: match cwd {
-            Cwd::InOuter => outer.join("deeper"),
-            Cwd::InInner => inner.join("deeper"),
+            Cwd::InOuter => outer.joined("deeper"),
+            Cwd::InInner => inner.joined("deeper"),
             Cwd::Elsewhere => dirs.here.clone(),
         },
         ..context(&dirs)
     };
     let original = Path::new("/work/atuin/other/atuin/crates");
     let restore = resolve_cwd(Some(original), &context);
-    let expected: PathBuf = expected.split('/').fold(dirs.repo, |p, c| p.join(c));
+    let expected: PathBuf = expected.split('/').fold(dirs.repo, |p, c| p.joined(c));
     assert_eq!(restore.cwd, expected);
 }
 
@@ -545,10 +692,11 @@ impl SessionSource for Worked {
         let row = |n: i64, role, content| RehydrateMessage {
             source_id: format!("r{n}"),
             parent_source_id: None,
-            timestamp: OffsetDateTime::from_unix_timestamp(n).unwrap(),
+            timestamp: Timestamp::from_second(n).unwrap(),
             role,
             content,
             model: None,
+            provider: None,
             usage: None,
             stop_reason: None,
             turn_id: None,
@@ -581,7 +729,7 @@ async fn continuing_writes_a_new_session_of_the_target(dirs: Dirs) {
     let machine = FakeMachine::default();
     let resumer = resumer(&dirs, &machine);
     let session = row(HarnessKind::ClaudeCode, "abc-123", &dirs.elsewhere, true);
-    let continued = resumer.continue_in(&Worked, &session, HarnessKind::Pi).await.unwrap();
+    let continued = resumer.continue_in(&Worked, &session, HarnessKind::Pi, None).await.unwrap();
 
     let written = machine.written.lock().clone();
     let [new] = written.as_slice() else {
@@ -598,24 +746,18 @@ async fn continuing_writes_a_new_session_of_the_target(dirs: Dirs) {
     assert_eq!(continued.plan.program, "pi");
     assert_eq!(continued.plan.args, ["--session", path.as_str()]);
     assert_eq!(continued.plan.cwd.as_deref(), Some(dirs.elsewhere.as_path()));
-    assert_eq!(
-        continued.status(),
-        "continuing in Pi: 1 tool call becomes a note, reasoning dropped"
-    );
+    assert_eq!(continued.status(), "continuing in Pi: 1 tool call becomes a note");
 }
 
 /// A session with no messages isn't continued anywhere, and nothing is written: there is
 /// nothing to carry over (and in pi, no prompt for the marker linking it to ride on).
 #[rstest]
 #[tokio::test]
-async fn an_empty_session_is_not_continued(
-    dirs: Dirs,
-    #[values(HarnessKind::Codex, HarnessKind::Opencode, HarnessKind::Pi)] target: HarnessKind,
-) {
+async fn an_empty_session_is_not_continued(dirs: Dirs) {
     let machine = FakeMachine::default();
     let resumer = resumer(&dirs, &machine);
     let session = row(HarnessKind::ClaudeCode, "abc-123", &dirs.elsewhere, true);
-    let err = resumer.continue_in(&Synced, &session, target).await.unwrap_err();
+    let err = resumer.continue_in(&Synced, &session, HarnessKind::Pi, None).await.unwrap_err();
     assert_eq!(err, NotResumable::Empty(continuation::NothingToContinue));
     assert_eq!(err.to_string(), "nothing to continue: the session has no messages");
     assert!(machine.written.lock().is_empty());
@@ -628,7 +770,14 @@ async fn an_empty_session_is_not_continued(
 #[tokio::test]
 async fn an_empty_session_is_not_forked(
     dirs: Dirs,
-    #[values(HarnessKind::ClaudeCode, HarnessKind::Codex, HarnessKind::Opencode, HarnessKind::Pi)]
+    #[values(
+        HarnessKind::ClaudeCode,
+        HarnessKind::Codex,
+        HarnessKind::Copilot,
+        HarnessKind::Kiro,
+        HarnessKind::Opencode,
+        HarnessKind::Pi
+    )]
     harness: HarnessKind,
 ) {
     let machine = FakeMachine::default();
@@ -650,11 +799,11 @@ async fn a_path_template_target_is_offered_and_resumes_the_written_session(dirs:
         pi: Some("pi --session {path}".to_owned()),
         ..AiSessionResume::default()
     };
-    let resumer = HarnessResumer::on(context(&dirs), templates, machine.clone());
+    let resumer = HarnessResumer::on(context(&dirs), templates, machine.clone(), &dirs.switched);
     let session = row(HarnessKind::ClaudeCode, "abc-123", &dirs.elsewhere, true);
     assert!(resumer.continue_targets(&session).contains(&HarnessKind::Pi));
 
-    let continued = resumer.continue_in(&Worked, &session, HarnessKind::Pi).await.unwrap();
+    let continued = resumer.continue_in(&Worked, &session, HarnessKind::Pi, None).await.unwrap();
     let written = machine.written.lock().clone();
     let path = format!("/restored/{}.jsonl", written[0].id);
     assert_eq!(continued.plan.args, ["--session", path.as_str()]);
@@ -671,55 +820,28 @@ async fn only_other_installed_harnesses_are_offered(dirs: Dirs) {
     };
     let resumer = resumer(&dirs, &machine);
     let session = row(HarnessKind::ClaudeCode, "abc-123", &dirs.elsewhere, false);
-    assert_eq!(resumer.continue_targets(&session), [HarnessKind::Codex, HarnessKind::Pi]);
+    assert_eq!(resumer.continue_targets(&session), [
+        HarnessKind::Codex,
+        HarnessKind::Copilot,
+        HarnessKind::Grok,
+        HarnessKind::Hermes,
+        HarnessKind::Antigravity,
+        HarnessKind::Kiro,
+        HarnessKind::Pi,
+        HarnessKind::Omp,
+        HarnessKind::Vibe,
+    ]);
 
-    let err = resumer.continue_in(&Worked, &session, HarnessKind::Opencode).await.unwrap_err();
+    let err =
+        resumer.continue_in(&Worked, &session, HarnessKind::Opencode, None).await.unwrap_err();
     assert_eq!(err, NotResumable::NotInstalled("opencode".to_owned()));
-    let err = resumer.continue_in(&Worked, &session, HarnessKind::ClaudeCode).await.unwrap_err();
+    let err =
+        resumer.continue_in(&Worked, &session, HarnessKind::ClaudeCode, None).await.unwrap_err();
     assert!(matches!(err, NotResumable::Continue("Claude Code", _)), "{err}");
     assert!(machine.written.lock().is_empty());
-
-    let copilot = row(HarnessKind::Copilot, "cp-1", &dirs.here, false);
-    assert!(resumer.continue_targets(&copilot).is_empty());
 }
 
-#[rstest]
-fn finds_programs_on_path() {
-    assert!(!on_path("definitely-not-a-program-atuin"));
-}
-
-#[cfg(unix)]
-#[rstest]
-fn finds_programs_on_path_and_by_path_on_unix() {
-    assert!(on_path("sh"));
-    assert!(find_program("sh").is_some_and(|path| path.is_absolute() && path.ends_with("sh")));
-    assert!(on_path("/bin/sh"));
-    assert!(!on_path("/nonexistent/sh"));
-
-    // A file that isn't executable can't be run.
-    let dir = tempfile::tempdir().unwrap();
-    let file = dir.path().join("not-executable");
-    std::fs::write(&file, "").unwrap();
-    assert!(!on_path(file.to_str().unwrap()));
-}
-
-#[cfg(windows)]
-#[rstest]
-fn finds_programs_on_path_and_by_path_on_windows() {
-    // `cmd` is found as `cmd.exe` through PATHEXT, on PATH or by its path.
-    assert!(on_path("cmd"));
-    assert!(on_path("cmd.exe"));
-    // What runs is the file the check found, extension and all, which spawning `cmd` would not
-    // resolve to were it a `.cmd` or `.bat` script.
-    let found = find_program("cmd").unwrap();
-    assert!(found.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe")), "{found:?}");
-    let system32 = std::path::Path::new(&std::env::var("SystemRoot").unwrap()).join("System32");
-    assert!(on_path(system32.join("cmd").to_str().unwrap()));
-    assert!(on_path(system32.join("cmd.exe").to_str().unwrap()));
-    assert!(!on_path(r"C:\nonexistent\cmd"));
-}
-
-/// A [`FakeMachine`] whose programs are checked for real, with [`on_path`].
+/// A [`FakeMachine`] whose programs are checked for real, with [`is_executable_with_path_search`].
 #[derive(Clone)]
 struct RealPrograms(FakeMachine);
 
@@ -733,12 +855,12 @@ impl Machine for RealPrograms {
         &self,
         harness: AnyHarness,
         session: &RehydrateSession,
-    ) -> Result<PathBuf, RehydrateError> {
+    ) -> Result<Rehydrated, RehydrateError> {
         self.0.rehydrate(harness, session).await
     }
 
     fn installed(&self, program: &str) -> bool {
-        on_path(program)
+        is_executable_with_path_search(program)
     }
 }
 
@@ -753,14 +875,19 @@ async fn a_relative_template_program_is_found_from_the_sessions_directory(dirs: 
         claude: Some("./bin/wrapper --resume {id}".to_owned()),
         ..AiSessionResume::default()
     };
-    let resumer = HarnessResumer::on(context(&dirs), templates, machine);
+    let resumer = HarnessResumer::on(context(&dirs), templates, machine, &dirs.switched);
     let session = row(HarnessKind::ClaudeCode, "abc-123", &dirs.elsewhere, false);
 
     // Not in the session's directory: not installed, whatever the picker's own directory has.
     let err = resumer.plan(&session).await.unwrap_err();
     assert_eq!(err, NotResumable::NotInstalled("./bin/wrapper".to_owned()));
 
-    let wrapper = dirs.elsewhere.join("bin/wrapper");
+    // Windows runs a file only by a `PATHEXT` extension, which the check adds to the name.
+    let wrapper = dirs.elsewhere.join(if cfg!(windows) {
+        "bin/wrapper.exe"
+    } else {
+        "bin/wrapper"
+    });
     std::fs::create_dir_all(wrapper.parent().unwrap()).unwrap();
     std::fs::write(&wrapper, "#!/bin/sh\n").unwrap();
     #[cfg(unix)]
@@ -821,14 +948,24 @@ async fn a_fork_is_a_new_session_of_its_own_harness(dirs: Dirs) {
     resumer.fork(&Worked, &session, from).await.unwrap();
     assert_eq!(machine.written.lock()[1].messages.len(), 2, "up to the tip");
 
-    let copilot = row(HarnessKind::Copilot, "cp", &dirs.elsewhere, false);
-    assert!(!resumer.can_fork(&copilot));
     let missing = FakeMachine {
         missing_programs: vec!["claude"],
         ..FakeMachine::default()
     };
-    let without = HarnessResumer::on(context(&dirs), AiSessionResume::default(), missing);
+    let without =
+        HarnessResumer::on(context(&dirs), AiSessionResume::default(), missing, &dirs.switched);
     assert!(!without.can_fork(&session));
+}
+
+/// Neither harness can fork a remote session from synced rows.
+#[rstest]
+#[case::amp(HarnessKind::Amp)]
+#[case::kimi(HarnessKind::Kimi)]
+fn remote_sessions_without_a_writer_cannot_fork(dirs: Dirs, #[case] harness: HarnessKind) {
+    let machine = FakeMachine::default();
+    let resumer = resumer(&dirs, &machine);
+    let session = row(harness, "abc-123", &dirs.elsewhere, true);
+    assert!(!resumer.can_fork(&session));
 }
 
 /// pi names a fork's parent by its file: an original that isn't here is restored first, and the
@@ -924,7 +1061,7 @@ async fn catch_up_in(
 /// it isn't here, resumed as it is when it is at the head, the rows it lacks appended when it is
 /// behind; anything else is a choice, with nothing written.
 #[rstest]
-#[case::not_here(None, None, false, "/restored/s.jsonl", &[])]
+#[case::not_here(None, None, false, "/restored/s.jsonl restored the thread from sync", &[])]
 #[case::at_the_head(Some((&["a", "b", "c", "d"][..], "d")), None, false, "/t/s.jsonl", &[])]
 #[case::behind(
     Some((&["a", "b"][..], "b")),
@@ -1020,19 +1157,6 @@ async fn a_refused_append_leaves_the_choice(
     assert_eq!(catch_up(&dirs, machine, false).await, (said.to_owned(), Vec::new()));
 }
 
-/// The append checks for an agent where the session works, as the plan's check does.
-#[rstest]
-#[tokio::test]
-async fn the_append_looks_for_an_agent_where_the_session_works(dirs: Dirs) {
-    let machine = FakeMachine {
-        tip: Some(fake::local_tip(&["a", "b"], Some("b"))),
-        ..FakeMachine::default()
-    };
-    let cwds = machine.append_cwds.clone();
-    catch_up(&dirs, machine, false).await;
-    assert_eq!(*cwds.lock(), vec![Some(dirs.elsewhere.clone())]);
-}
-
 #[derive(Debug, Clone, Copy)]
 enum Agent {
     InTheMappedDir,
@@ -1054,7 +1178,7 @@ async fn an_agent_is_looked_for_where_the_session_works_here(
     #[case] appends: bool,
 ) {
     let agent_in = match agent {
-        Agent::InTheMappedDir => dirs.repo.join("crates").join("atuin"),
+        Agent::InTheMappedDir => dirs.repo.join("crates").joined("atuin"),
         Agent::Unrelated => dirs.elsewhere.clone(),
     };
     let machine = FakeMachine {
@@ -1112,7 +1236,7 @@ fn synced_with_a_title(diverged: bool) -> Vec<atuin_client::ai_session::Message>
 }
 
 /// A session with no copy here is restored along the head named, else, when it diverged, along
-/// its newest head (whether `atuin ai resume` catches it up or the picker restores it), with the
+/// its newest head (whether `atuin threads resume` catches it up or the picker restores it), with the
 /// rows off the tree that go with it; one that went one way is restored from every row synced of
 /// it, as before.
 #[rstest]
@@ -1153,6 +1277,206 @@ async fn a_session_not_here_is_restored_along_one_branch(
     assert_eq!(ids, want);
 }
 
+/// A session `/undo`ne on one host and gone on with didn't diverge: `u`-`v` was undone after `b`,
+/// and `w`-`z` came after it. Hermes's import makes every row live, so Hermes gets the branch it
+/// resumes alone, whether restored by either path or forked. Claude Code's transcript keeps the
+/// tree, so it gets every row.
+#[rstest]
+#[case::hermes_caught_up(HarnessKind::Hermes, "catch up", &["a", "b", "w", "z"])]
+#[case::hermes_by_the_picker(HarnessKind::Hermes, "restore", &["a", "b", "w", "z"])]
+#[case::hermes_forked(HarnessKind::Hermes, "fork", &["a", "b", "w", "z"])]
+#[case::claude_code(HarnessKind::ClaudeCode, "catch up", &["a", "b", "u", "v", "w", "z"])]
+#[tokio::test]
+async fn an_undone_turn_stays_out_of_a_harness_resuming_one_branch(
+    dirs: Dirs,
+    #[case] harness: HarnessKind,
+    #[case] by: &str,
+    #[case] want: &[&str],
+) {
+    let machine = FakeMachine::default();
+    let resumer = resumer(&dirs, &machine);
+    let mut session = row(harness, "s", &dirs.elsewhere, true);
+    session.handle.harness = harness;
+    let rows = [
+        ("a", None, 1, 0, false),
+        ("b", Some("a"), 1, 1, true),
+        ("u", Some("b"), 1, 2, false),
+        ("v", Some("u"), 1, 3, true),
+        ("w", Some("b"), 1, 4, false),
+        ("z", Some("w"), 1, 5, true),
+    ]
+    .into_iter()
+    .map(|spec| fake::synced_row(&session.handle, spec))
+    .collect();
+    let source =
+        fake::FakeSource::from_rows(vec![session.clone()]).with_synced(&session.handle, rows);
+    match by {
+        "restore" => {
+            let restore = resumer.plan(&session).await.unwrap().restore.unwrap();
+            resumer.restore(&source, &session, &restore).await.unwrap();
+        }
+        "fork" => {
+            resumer.fork(&source, &session, ForkFrom::default()).await.unwrap();
+        }
+        _ => {
+            let caught = resumer.catch_up(&source, &session, None).await.unwrap();
+            assert!(matches!(caught, CatchUp::Ready { .. }), "{caught:?}");
+        }
+    }
+
+    let written = machine.written.lock().clone();
+    let last = written.last().expect("a session written");
+    let ids: Vec<&str> = last.messages.iter().map(|m| m.source_id.as_str()).collect();
+    assert_eq!(ids, want);
+}
+
+/// A restore of a Hermes fork names the session it was forked from, as the fork did: its rows name
+/// no fork, and without the link Hermes's reader would take the continuation marker a fork of a
+/// continuation copies for its parent. A continuation names none. Claude Code's restores write no
+/// fork link, as before.
+#[rstest]
+#[case::hermes_fork(HarnessKind::Hermes, Relation::Fork, Some("orig"))]
+#[case::hermes_continuation(HarnessKind::Hermes, Relation::Continuation, None)]
+#[case::claude_code_fork(HarnessKind::ClaudeCode, Relation::Fork, None)]
+#[tokio::test]
+async fn a_restored_fork_keeps_its_link_where_the_harness_writes_it(
+    dirs: Dirs,
+    #[case] harness: HarnessKind,
+    #[case] relation: Relation,
+    #[case] want: Option<&str>,
+) {
+    let machine = FakeMachine::default();
+    let resumer = resumer(&dirs, &machine);
+    let mut session = row(harness, "s", &dirs.elsewhere, true);
+    session.handle.harness = harness;
+    session.relation = relation;
+    session.parent = Some(HarnessSession {
+        harness,
+        session: atuin_client::ai_session::NativeSessionId::from("orig".to_owned()),
+    });
+    let restore = resumer.plan(&session).await.unwrap().restore.unwrap();
+    resumer.restore(&Synced, &session, &restore).await.unwrap();
+
+    let written = machine.written.lock().clone();
+    let [restored] = written.as_slice() else {
+        panic!("one session written: {written:?}");
+    };
+    assert_eq!(restored.id, "s", "a restore keeps the session's id");
+    assert_eq!(restored.fork_of.as_ref().map(|of| of.id.as_str()), want);
+}
+
+#[rstest]
+#[case::immediate(Some("b"), None, &["a", "b"])]
+#[case::replacement(Some("w"), None, &["a", "b", "w"])]
+#[case::missing_parent(Some("w"), Some("b"), &[])]
+#[case::missing_ancestor(Some("next"), Some("b"), &[])]
+#[case::missing_root(Some("w"), Some("a"), &[])]
+#[case::missing_withdrawn_prompt(Some("w"), Some("discard"), &["a", "b", "w"])]
+#[case::missing_parent_without_local_copy(None, Some("b"), &[])]
+#[case::no_local_copy(None, None, &["a", "b", "w"])]
+#[case::uncaptured_tip(Some("new"), None, &[])]
+#[tokio::test]
+async fn kimi_continuation_after_undo(
+    dirs: Dirs,
+    #[case] tip: Option<&str>,
+    #[case] skipped: Option<&str>,
+    #[case] want: &[&str],
+) {
+    use atuin_common::harnesstools::session::Content;
+
+    let session = row(HarnessKind::Kimi, "s", &dirs.elsewhere, false);
+    let mut specs = vec![
+        ("a", None, 1, 0, false),
+        ("b", Some("a"), 1, 1, true),
+        ("discard", Some("b"), 1, 2, false),
+        ("reply", Some("discard"), 1, 3, true),
+    ];
+    if tip != Some("b") {
+        specs.push(("w", Some("b"), 1, 4, false));
+    }
+    if tip == Some("next") {
+        specs.push(("next", Some("w"), 1, 5, true));
+    }
+    // The local log still knows the row that capture skipped.
+    let known: Vec<_> = specs.iter().map(|s| s.0).collect();
+    specs.retain(|s| Some(s.0) != skipped);
+    let machine = FakeMachine {
+        tip: tip.map(|id| fake::local_tip(&known, Some(id))),
+        ..FakeMachine::default()
+    };
+    let rows = specs.into_iter().map(|spec| fake::synced_row(&session.handle, spec)).collect();
+    let source =
+        fake::FakeSource::from_rows(vec![session.clone()]).with_synced(&session.handle, rows);
+    let result =
+        resumer(&dirs, &machine).continue_in(&source, &session, HarnessKind::Codex, None).await;
+    if want.is_empty() {
+        assert!(result.is_err(), "unexpected continuation: {:?}", machine.written.lock());
+        assert!(machine.written.lock().is_empty());
+        return;
+    }
+    result.unwrap();
+    let written = machine.written.lock().clone();
+    let [continued] = written.as_slice() else {
+        panic!("one session written: {written:?}");
+    };
+    let said: Vec<_> = continued
+        .messages
+        .iter()
+        .flat_map(|m| &m.content)
+        .filter_map(|c| match c {
+            Content::Text(text) => text.strip_prefix("message "),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(said, want);
+}
+
+/// A session continued in another harness carries one branch, as a restore does: the head named,
+/// else, when it diverged, the newest (as the picker continues it), saying whose; never every
+/// branch's messages at once.
+#[rstest]
+#[case::one_way(false, None, &["a", "b", "c", "d"], None)]
+#[case::diverged(true, None, &["a", "b", "x", "y"], Some("this machine"))]
+#[case::diverged_named(true, Some("d"), &["a", "b", "c", "d"], Some("@00000002"))]
+#[tokio::test]
+async fn a_session_is_continued_along_one_branch(
+    dirs: Dirs,
+    #[case] diverged: bool,
+    #[case] head: Option<&str>,
+    #[case] want: &[&str],
+    #[case] along: Option<&str>,
+) {
+    use atuin_common::harnesstools::session::Content;
+
+    let machine = FakeMachine::default();
+    let resumer = resumer(&dirs, &machine);
+    let mut session = row(HarnessKind::ClaudeCode, "s", &dirs.elsewhere, true);
+    session.handle = fake::synced_handle();
+    let source = fake::FakeSource::from_rows(vec![session.clone()])
+        .with_synced(&session.handle, fake::synced_rows(diverged));
+    let head = head.map(|h| SourceId::from(h.to_owned()));
+    let continued = resumer.continue_in(&source, &session, HarnessKind::Codex, head.as_ref());
+    let status = continued.await.unwrap().status();
+    // Which branch it carries, when it carries one of several, the picker says.
+    let says = along.map(|host| format!("; along {host}'s branch")).unwrap_or_default();
+    assert_eq!(status, format!("continuing in Codex{says}"));
+
+    let written = machine.written.lock().clone();
+    let [continued] = written.as_slice() else {
+        panic!("one session written: {written:?}");
+    };
+    let said: Vec<String> = continued
+        .messages
+        .iter()
+        .flat_map(|m| &m.content)
+        .filter_map(|c| match c {
+            Content::Text(text) => text.strip_prefix("message ").map(str::to_owned),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(said, want);
+}
+
 /// The plan, the catch-up and the append all look for an agent where this machine's copy
 /// records working, when it records a directory that is there: not where the session row says
 /// (another host's newer directory, maybe). Else where the session works here; else anywhere.
@@ -1166,7 +1490,7 @@ async fn an_agent_is_looked_for_where_the_copy_works(
     #[case] recorded: bool,
     #[case] exists: bool,
 ) {
-    let copy_dir = dirs.repo.join("crates").join("atuin");
+    let copy_dir = dirs.repo.join("crates").joined("atuin");
     let copy_dir = if exists {
         copy_dir
     } else {
@@ -1193,10 +1517,10 @@ async fn an_agent_is_looked_for_where_the_copy_works(
     // An agent where the copy works holds the append, wherever the session row says.
     if recorded && exists {
         let mut tip = fake::local_tip(&["a", "b"], Some("b"));
-        tip.cwd = Some(dirs.repo.join("crates").join("atuin"));
+        tip.cwd = Some(dirs.repo.join("crates").joined("atuin"));
         let machine = FakeMachine {
             tip: Some(tip),
-            agent_in: Some(dirs.repo.join("crates").join("atuin")),
+            agent_in: Some(dirs.repo.join("crates").joined("atuin")),
             ..FakeMachine::default()
         };
         let caught = catch_up(&dirs, machine, false).await;
@@ -1229,7 +1553,7 @@ async fn a_copy_gone_since_it_was_located_is_restored(dirs: Dirs) {
     machine.found.insert("s".to_owned(), PathBuf::from("/t/s.jsonl"));
     let written = machine.written.clone();
     let caught = catch_up(&dirs, machine, false).await;
-    assert_eq!(caught, ("/restored/s.jsonl".to_owned(), vec![]));
+    assert_eq!(caught, ("/restored/s.jsonl restored the thread from sync".to_owned(), vec![]));
     assert_eq!(written.lock().len(), 1);
 }
 
@@ -1514,4 +1838,67 @@ async fn a_switched_copy_fast_forwards_as_its_branch_grows(dirs: Dirs) {
     };
     assert_eq!(status.as_deref(), Some("caught up: 1 message from @00000002"));
     assert_eq!(*machine.appended.lock(), ["e@d"]);
+}
+
+/// A Hermes copy here is caught up as any agent's is, resumed under the profile whose store
+/// holds it. Hermes's sync refuses the append itself, so a copy behind is forked. The tests in
+/// `sync/hermes.rs` cover that.
+#[rstest]
+#[tokio::test]
+async fn a_hermes_copy_here_is_caught_up_in_its_profile(dirs: Dirs) {
+    let machine = FakeMachine {
+        found: HashMap::from([("local-h1".to_owned(), PathBuf::from("/h/.hermes/state.db"))]),
+        ..FakeMachine::default()
+    };
+    let session = row(HarnessKind::Hermes, "local-h1", &dirs.elsewhere, false);
+    let resume = resumer(&dirs, &machine).plan(&session).await.unwrap();
+    assert!(resume.catch_up, "{resume:?}");
+    assert_eq!(resume.plan.program, "hermes");
+    assert_eq!(resume.plan.args, ["-p", "default", "--resume", "local-h1"]);
+}
+
+#[rstest]
+#[tokio::test]
+async fn kimi_forks_the_local_main_session_only(dirs: Dirs) {
+    let id = "session_5c1d2e3f-4a5b-4c6d-8e7f-0a1b2c3d4e5f";
+    let path = dirs.elsewhere.join("wire.jsonl");
+    let machine = FakeMachine {
+        kimi_fork: Some(
+            ResumeTarget::new("session_child").with_cwd(&dirs.elsewhere).with_native_path(&path),
+        ),
+        ..FakeMachine::default()
+    };
+    let resumer = resumer(&dirs, &machine);
+    let session = row(HarnessKind::Kimi, id, &dirs.here, false);
+    assert!(resumer.can_fork(&session));
+    for denied in [
+        row(HarnessKind::Kimi, id, &dirs.here, true),
+        row(HarnessKind::Kimi, &format!("{id}/sub"), &dirs.here, false),
+    ] {
+        assert!(!resumer.can_fork(&denied));
+        assert!(resumer.fork(&Worked, &denied, ForkFrom::default()).await.is_err());
+    }
+    let head = SourceId::from("other".to_owned());
+    assert!(catchup::fork_from(&Worked, &session.handle, Some(&head)).await.is_err());
+    for from in [
+        ForkFrom {
+            rows: Some(vec![]),
+            tip: None,
+        },
+        ForkFrom {
+            rows: None,
+            tip: Some("tip".into()),
+        },
+    ] {
+        assert!(resumer.fork(&Worked, &session, from).await.is_err());
+    }
+    let from = catchup::fork_from(&Worked, &session.handle, None).await.unwrap();
+    let fork = resumer.fork(&Worked, &session, from).await.unwrap();
+    assert_eq!(fork.status(), "forked into a new Kimi Code session");
+    assert_eq!(fork.id, "session_child");
+    assert_eq!(fork.plan.program, "kimi");
+    assert_eq!(fork.plan.args, ["-S", "session_child"]);
+    assert_eq!(fork.plan.native_path, Some(path));
+    assert_eq!(fork.plan.cwd, Some(dirs.elsewhere));
+    assert!(machine.written.lock().is_empty());
 }

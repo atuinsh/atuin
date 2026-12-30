@@ -1,17 +1,18 @@
-use std::env;
 use std::path::PathBuf;
 
 use async_trait::async_trait;
 use atuin_common::db;
+use atuin_common::path::PathBufExt as _;
+use atuin_common::time::TimestampExt as _;
 use atuin_domain::record::CmdOrigin;
 use easy_cast::{CastFloat, Conv};
 use eyre::{Result, eyre};
 use futures::TryStreamExt;
+use jiff::Timestamp;
 use sqlx::sqlite::SqlitePool;
 use sqlx::{FromRow, Row};
-use time::OffsetDateTime;
 use uuid::Uuid;
-use uuid::timestamp::Timestamp;
+use uuid::timestamp::Timestamp as UuidTimestamp;
 use uuid::timestamp::context::NoContext;
 
 use super::{Importer, Loader, get_histfile_path};
@@ -30,11 +31,7 @@ struct HistDbEntry {
 
 impl HistDbEntry {
     fn into_hist_with_cmd_origin(self, cmd_origin: CmdOrigin) -> History {
-        let timestamp = (self.tsb * 1_000_000_000_f64)
-            .try_cast_trunc()
-            .ok()
-            .and_then(|nanos: i128| OffsetDateTime::from_unix_timestamp_nanos(nanos).ok())
-            .unwrap_or(OffsetDateTime::UNIX_EPOCH);
+        let timestamp = Timestamp::from_unix_secs_f64(self.tsb).unwrap_or(Timestamp::UNIX_EPOCH);
 
         #[expect(
             clippy::cast_possible_truncation,
@@ -45,7 +42,7 @@ impl HistDbEntry {
             self.session_start.trunc() as u64,
             (self.session_start.fract() * 1_000_000_000_f64) as u32,
         );
-        let session_ts = Timestamp::from_unix(NoContext, session_ts_seconds, session_ts_nanos);
+        let session_ts = UuidTimestamp::from_unix(NoContext, session_ts_seconds, session_ts_nanos);
         let session_id = Uuid::new_v7(session_ts).to_string();
         let duration = ((self.tse - self.tsb) * 1_000_000_000_f64)
             .try_cast_trunc()
@@ -68,15 +65,13 @@ impl HistDbEntry {
 fn xonsh_db_path(xonsh_data_dir: Option<String>) -> Result<PathBuf> {
     // if running within xonsh, this will be available
     if let Some(d) = xonsh_data_dir {
-        let mut path = PathBuf::from(d);
-        path.push("xonsh-history.sqlite");
-        return Ok(path);
+        return Ok(PathBuf::from(d).joined("xonsh-history.sqlite"));
     }
 
     // otherwise, fall back to default
     let data_dir = dirs::data_dir().ok_or_else(|| eyre!("Could not determine data directory"))?;
 
-    let hist_file = data_dir.join("xonsh/xonsh-history.sqlite");
+    let hist_file = data_dir.joined("xonsh/xonsh-history.sqlite");
     if hist_file.exists() || cfg!(test) {
         Ok(hist_file)
     } else {
@@ -96,7 +91,7 @@ impl Importer for XonshSqlite {
 
     async fn new() -> Result<Self> {
         // wrap xonsh-specific path resolver in general one so that it respects $HISTPATH
-        let xonsh_data_dir = env::var("XONSH_DATA_DIR").ok();
+        let xonsh_data_dir = atuin_common::env::var("XONSH_DATA_DIR").ok();
         let db_path = get_histfile_path(|| xonsh_db_path(xonsh_data_dir))?;
         let connection_str = db_path.to_str().ok_or_else(|| {
             eyre!("Invalid path for SQLite database: {}", db_path.to_string_lossy())
@@ -138,19 +133,19 @@ impl Importer for XonshSqlite {
 
 #[cfg(test)]
 mod tests {
-    use time::macros::datetime;
+    use rstest::rstest;
 
     use super::*;
     use crate::history::History;
     use crate::import::tests::TestLoader;
 
-    #[test]
+    #[rstest]
     fn test_db_path_xonsh() {
         let db_path = xonsh_db_path(Some("/home/user/xonsh_data".to_string())).unwrap();
         assert_eq!(db_path, PathBuf::from("/home/user/xonsh_data/xonsh-history.sqlite"));
     }
 
-    #[test]
+    #[rstest]
     fn out_of_range_timestamp_falls_back_to_epoch() {
         let entry = HistDbEntry {
             inp: "echo hello".to_string(),
@@ -161,8 +156,8 @@ mod tests {
             session_start: 0.0,
         };
 
-        let hist = entry.into_hist_with_cmd_origin(CmdOrigin::try_from("box:user").unwrap());
-        assert_eq!(hist.timestamp, OffsetDateTime::UNIX_EPOCH);
+        let hist = entry.into_hist_with_cmd_origin("box:user".parse::<CmdOrigin>().unwrap());
+        assert_eq!(hist.timestamp, Timestamp::UNIX_EPOCH);
         assert_eq!(hist.command, "echo hello");
     }
 
@@ -171,7 +166,7 @@ mod tests {
         let connection_str = "tests/data/xonsh-history.sqlite";
         let xonsh_sqlite = XonshSqlite {
             pool: SqlitePool::connect(connection_str).await.unwrap(),
-            cmd_origin: CmdOrigin::try_from("box:user").unwrap(),
+            cmd_origin: "box:user".parse::<CmdOrigin>().unwrap(),
         };
 
         let mut loader = TestLoader::default();
@@ -190,39 +185,39 @@ mod tests {
     fn expected_hist_entries() -> [History; 4] {
         [
             History::import()
-                .timestamp(datetime!(2024-02-6 17:56:21.130956288 +00:00:00))
+                .timestamp("2024-02-06T17:56:21.130956173+00:00:00".parse::<Timestamp>().unwrap())
                 .command("echo hello world!".to_string())
                 .cwd("/home/user/Documents/code/atuin".to_string())
                 .exit(0)
                 .duration(2_628_564)
-                .cmd_origin(CmdOrigin::try_from("box:user").unwrap())
+                .cmd_origin("box:user".parse::<CmdOrigin>().unwrap())
                 .build()
                 .into(),
             History::import()
-                .timestamp(datetime!(2024-02-06 17:56:28.190406144 +00:00:00))
+                .timestamp("2024-02-06T17:56:28.190406084+00:00:00".parse::<Timestamp>().unwrap())
                 .command("ls -l".to_string())
                 .cwd("/home/user/Documents/code/atuin".to_string())
                 .exit(0)
                 .duration(9_371_519)
-                .cmd_origin(CmdOrigin::try_from("box:user").unwrap())
+                .cmd_origin("box:user".parse::<CmdOrigin>().unwrap())
                 .build()
                 .into(),
             History::import()
-                .timestamp(datetime!(2024-02-06 17:56:46.989020928 +00:00:00))
+                .timestamp("2024-02-06T17:56:46.989020824+00:00:00".parse::<Timestamp>().unwrap())
                 .command("false".to_string())
                 .cwd("/home/user/Documents/code/atuin".to_string())
                 .exit(1)
                 .duration(17_337_560)
-                .cmd_origin(CmdOrigin::try_from("box:user").unwrap())
+                .cmd_origin("box:user".parse::<CmdOrigin>().unwrap())
                 .build()
                 .into(),
             History::import()
-                .timestamp(datetime!(2024-02-06 17:56:48.218384128 +00:00:00))
+                .timestamp("2024-02-06T17:56:48.218384027+00:00:00".parse::<Timestamp>().unwrap())
                 .command("exit".to_string())
                 .cwd("/home/user/Documents/code/atuin".to_string())
                 .exit(0)
                 .duration(4_599_094)
-                .cmd_origin(CmdOrigin::try_from("box:user").unwrap())
+                .cmd_origin("box:user".parse::<CmdOrigin>().unwrap())
                 .build()
                 .into(),
         ]

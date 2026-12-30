@@ -105,8 +105,8 @@ mod tests {
     use atuin_client::settings::{FilterMode, Shells};
     use atuin_common::filter::OrFilter;
     use atuin_domain::record::CmdOrigin;
+    use jiff::Timestamp;
     use rstest::rstest;
-    use time::OffsetDateTime;
 
     use super::{Search, SearchEngine, SearchState};
 
@@ -122,7 +122,7 @@ mod tests {
             ("echo agent zsh", "codex", "zsh"),
         ] {
             let history: History = History::capture()
-                .timestamp(OffsetDateTime::now_utc())
+                .timestamp(Timestamp::now())
                 .command(command)
                 .cwd("/tmp")
                 .author(author)
@@ -141,7 +141,7 @@ mod tests {
                 cwd: "/tmp".into(),
                 cmd_origin: CmdOrigin::default(),
                 host_id: "host".into(),
-                git_root: None,
+                vcs_root: None,
             },
             custom_context: None,
             authors: OrFilter::from_list(vec![AuthorPattern::AllAgent]).unwrap(),

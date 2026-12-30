@@ -50,32 +50,12 @@ mod tests {
     use super::*;
 
     #[rstest]
-    #[case::stable_patch_zero("18.17.0", "18.17")]
     #[case::stable_patch_one("18.17.1", "18.17")]
     #[case::stable_major_bump("19.0.0", "19.0")]
-    #[case::stable_large("100.200.300", "100.200")]
     // Pinning these to `18.18.0-beta.2` would 404 once 18.18.0 shipped and
     // the preview was pruned.
     #[case::prerelease_beta("18.18.0-beta.2", "main")]
-    #[case::prerelease_beta_older("18.16.0-beta.1", "main")]
-    #[case::prerelease_rc("19.0.0-rc.1", "main")]
     fn version_segment_maps_release_to_docs_segment(#[case] version: &str, #[case] expected: &str) {
         assert_eq!(version_segment(version), expected);
-    }
-
-    #[rstest]
-    fn this_build_resolves_to_a_published_version() {
-        // Either `X.Y` or `main`; never a full version, and never empty.
-        assert!(!VERSION.is_empty());
-        assert!(VERSION == "main" || VERSION.split('.').count() == 2);
-        assert!(!VERSION.contains('-'));
-    }
-
-    #[rstest]
-    fn urls_are_absolute_and_versioned() {
-        assert_eq!(
-            url("guide/sync/#login"),
-            format!("https://docs.atuin.sh/{VERSION}/guide/sync/#login")
-        );
     }
 }

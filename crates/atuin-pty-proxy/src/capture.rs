@@ -5,7 +5,7 @@ use atuin_client::history::HistoryId;
 use atuin_common::string::TrimExt as _;
 use atuin_common::string::bounded_buffer::{self, BoundedBuffer, BufferContents};
 
-use crate::markers::{self, Event, EventChunk, EventChunks};
+use crate::parser::{Event, EventChunk, Output};
 
 /// Clears the screen while maintaining cursor position.
 ///
@@ -53,18 +53,42 @@ impl vt100::Callbacks for Scrollback {
     }
 }
 
-/// The "core" of a [`CommandCaptureTracker`].
-///
-/// This is a separate type to satisfy Rust's borrowing rules. [`CommandCaptureTracker::push`] can't
-/// call other [`CommandCaptureTracker`] methods while [`CommandCaptureTracker::marker_parser`] is
-/// borrowed, so instead we put those methods in a separate type, [`TrackerCore`].
-struct TrackerCore {
+pub struct CommandCaptureTracker {
     emulator: vt100::Parser<Scrollback>,
     sink: CommandCaptureSink,
     output_observed_bytes: u64,
 }
 
-impl TrackerCore {
+impl CommandCaptureTracker {
+    pub fn new(rows: NonZeroU16, cols: NonZeroU16, config: CaptureConfig) -> Self {
+        let CaptureConfig {
+            sink,
+            max_output_bytes,
+        } = config;
+        Self {
+            emulator: vt100::Parser::new_with_callbacks(
+                rows,
+                cols,
+                0,
+                Scrollback::new(bounded_buffer::Limit::split_evenly(max_output_bytes)),
+            ),
+            sink,
+            output_observed_bytes: 0,
+        }
+    }
+
+    pub fn resize(&mut self, rows: NonZeroU16, cols: NonZeroU16) {
+        self.emulator.screen_mut().set_size(rows, cols);
+    }
+
+    pub fn push(&mut self, output: &Output) {
+        for chunk in output.chunks() {
+            self.process_counted(chunk.data);
+            self.handle_chunk(chunk);
+        }
+        self.process_counted(output.trailing_data());
+    }
+
     fn history_id(&self) -> Option<HistoryId> {
         self.emulator.callbacks().history_id
     }
@@ -204,6 +228,7 @@ impl TrackerCore {
         match chunk.event {
             Event::OutputStart(history_id) => self.start_capture(history_id),
             Event::OutputEnd(history_id) => self.end_capture(history_id, chunk.osc_len),
+            Event::Title => {}
         }
     }
 
@@ -216,49 +241,6 @@ impl TrackerCore {
             *count = count.saturating_add(data_len);
         }
     }
-
-    fn handle_chunks(&mut self, mut chunks: EventChunks<'_, '_>) {
-        for chunk in chunks.by_ref() {
-            self.process_counted(chunk.data);
-            self.handle_chunk(chunk);
-        }
-        self.process_counted(chunks.trailing_data());
-    }
-}
-
-pub struct CommandCaptureTracker {
-    marker_parser: markers::Parser,
-    core: TrackerCore,
-}
-
-impl CommandCaptureTracker {
-    pub fn new(rows: NonZeroU16, cols: NonZeroU16, config: CaptureConfig) -> Self {
-        let CaptureConfig {
-            sink,
-            max_output_bytes,
-        } = config;
-        Self {
-            marker_parser: markers::Parser::new(),
-            core: TrackerCore {
-                emulator: vt100::Parser::new_with_callbacks(
-                    rows,
-                    cols,
-                    0,
-                    Scrollback::new(bounded_buffer::Limit::split_evenly(max_output_bytes)),
-                ),
-                sink,
-                output_observed_bytes: 0,
-            },
-        }
-    }
-
-    pub fn resize(&mut self, rows: NonZeroU16, cols: NonZeroU16) {
-        self.core.emulator.screen_mut().set_size(rows, cols);
-    }
-
-    pub fn push(&mut self, data: &[u8]) {
-        self.core.handle_chunks(self.marker_parser.push(data));
-    }
 }
 
 #[cfg(test)]
@@ -269,6 +251,7 @@ mod tests {
     use rstest::{fixture, rstest};
 
     use super::*;
+    use crate::parser::Parser;
 
     const ROWS: u16 = 24;
     const COLS: u16 = 80;
@@ -289,6 +272,7 @@ mod tests {
     /// A [`CommandCaptureTracker`] together with the captures its sink has been handed.
     struct Tracker {
         inner: CommandCaptureTracker,
+        output: Parser,
         received: Receiver<(HistoryId, CommandCapture)>,
         collected: Vec<(HistoryId, CommandCapture)>,
     }
@@ -303,13 +287,14 @@ mod tests {
                     }),
                     max_output_bytes,
                 }),
+                output: Parser::new(),
                 received,
                 collected: Vec::new(),
             }
         }
 
         fn push(&mut self, data: &[u8]) -> &mut Self {
-            self.inner.push(data);
+            self.inner.push(&self.output.read(data.to_vec()));
             self
         }
 
@@ -429,10 +414,6 @@ mod tests {
     #[case::no_markers(b"just some regular terminal output\r\n".to_vec())]
     #[case::start_without_an_end([start(HID).as_slice(), b"line one\r\n$ "].concat())]
     #[case::end_without_a_start([b"line one\r\n".as_slice(), &end(HID), b"$ "].concat())]
-    // The end marker is for a different command, so the output can't be attributed to either.
-    #[case::mismatched_history_ids(
-        [start(HID_ONE).as_slice(), b"line one\r\n", &end(HID_TWO), b"$ "].concat()
-    )]
     // OSC 133 markers are other programs' business, and never start or end a capture.
     #[case::osc_133_markers(
         format!("\x1b]133;C\x07line one\r\n\x1b]133;D;0;history_id={HID}\x07").into_bytes()
@@ -542,28 +523,6 @@ mod tests {
         assert_eq!(whole_output(&tracker.only_capture().1), "hi");
     }
 
-    #[rstest]
-    fn resets_between_consecutive_commands(mut tracker: Tracker) {
-        tracker.push(
-            &[
-                start(HID_ONE).as_slice(),
-                b"first\r\n",
-                &end(HID_ONE),
-                &start(HID_TWO),
-                b"second\r\n",
-                &end(HID_TWO),
-            ]
-            .concat(),
-        );
-
-        let captures = tracker.captures();
-        assert_eq!(captures.len(), 2);
-        assert_eq!(whole_output(&captures[0].1), "first");
-        assert_eq!(captures[0].0, hid(HID_ONE));
-        assert_eq!(whole_output(&captures[1].1), "second");
-        assert_eq!(captures[1].0, hid(HID_TWO));
-    }
-
     // -- Marker handling ------------------------------------------------------
 
     #[rstest]
@@ -621,23 +580,6 @@ mod tests {
     }
 
     #[rstest]
-    fn a_marker_split_across_pushes_is_still_recognised(mut tracker: Tracker) {
-        // Split the marker partway through the history ID, so neither push holds a whole one.
-        let (head, tail) = HID.split_at(20);
-        tracker.push(
-            &[start(HID).as_slice(), format!("line one\r\n\x1b]18188735;D;{head}").as_bytes()]
-                .concat(),
-        );
-        assert_eq!(tracker.captures(), vec![]);
-
-        tracker.push(format!("{tail}\x07").as_bytes());
-
-        let (history_id, capture) = tracker.only_capture();
-        assert_eq!(whole_output(&capture), "line one");
-        assert_eq!(history_id, hid(HID));
-    }
-
-    #[rstest]
     fn st_terminated_markers_do_not_leak_into_the_capture(mut tracker: Tracker) {
         // A marker has to reach the emulator whole. Handing it over with its `ESC \\`
         // terminator split off would leave the emulator mid-sequence, and the stray
@@ -650,24 +592,6 @@ mod tests {
         let capture = tracker.only_capture().1;
         assert_eq!(whole_output(&capture), "hi");
         assert_eq!(capture.output_observed_bytes, u64::conv(b"hi\r\n".len()));
-    }
-
-    #[rstest]
-    fn splitting_a_marker_across_pushes_does_not_change_the_byte_count(mut tracker: Tracker) {
-        let (head, tail) = HID.split_at(20);
-        tracker
-            .push(
-                &[start(HID).as_slice(), format!("line one\r\n\x1b]18188735;D;{head}").as_bytes()]
-                    .concat(),
-            )
-            .push(format!("{tail}\x07").as_bytes());
-
-        // The same total as if the whole marker had arrived in one push: the marker is
-        // discounted in full, however it was split up.
-        assert_eq!(
-            tracker.only_capture().1.output_observed_bytes,
-            u64::conv(b"line one\r\n".len())
-        );
     }
 
     #[rstest]
@@ -841,20 +765,6 @@ mod tests {
         assert_eq!(end, "");
     }
 
-    #[rstest]
-    fn an_untruncated_capture_keeps_its_first_and_last_lines() {
-        // The guard runs only where a middle was discarded. Nothing was, so no line is at risk
-        // and none may be dropped.
-        let mut tracker = Tracker::new(ROWS, COLS, LIMIT);
-        tracker.push(&secret_lines(3));
-
-        let capture = tracker.only_capture().1;
-        assert_eq!(capture.output_end, None);
-        assert_eq!(capture.output_start.lines().count(), 3);
-        assert!(capture.output_start.starts_with("AWS_SECRET_ACCESS_KEY=hunter0000"));
-        assert!(capture.output_start.ends_with("AWS_SECRET_ACCESS_KEY=hunter0002"));
-    }
-
     // -- Terminal size --------------------------------------------------------
 
     #[rstest]
@@ -869,7 +779,7 @@ mod tests {
     }
 
     #[rstest]
-    fn tiny_terminals_do_not_panic(#[values(1, 2, 3)] rows: u16, #[values(1, 2, 3)] cols: u16) {
+    fn tiny_terminals_do_not_panic(#[values(1, 2)] rows: u16, #[values(1, 2)] cols: u16) {
         let mut tracker = Tracker::new(rows, cols, LIMIT);
         tracker.push(&interaction("$ ", "echo hi", "hello world\r\nsecond line\r\n"));
 

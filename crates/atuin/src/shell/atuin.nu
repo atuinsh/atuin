@@ -14,21 +14,31 @@ if 'ATUIN_SESSION' not-in $env or ('ATUIN_SHLVL' not-in $env) or ($env.ATUIN_SHL
 }
 hide-env -i ATUIN_HISTORY_ID
 
-if '__atuin_pty_proxy' not-in $env {
+if '__atuin_pty_proxy' not-in $env and 'ATUIN_PTY_PROXY_ACTIVE' in $env {
     # The pty-proxy preamble also sets this variable, but make sure it's set here,
     # so a manually started proxy still functions when `pty_proxy.enabled` is false.
-    # We are using a record rather than a plain string so it doesn't get exported
+    let status = (do -i { atuin __internal pty-proxy-active } | complete)
+    let answer = if $status.exit_code == 0 {
+        $status.stdout | str trim
+    } else {
+        ""
+    }
+
+    # Use a record rather than a plain string so the variable doesn't get exported
     # to child processes -- we want each child shell to perform its own detection.
-    $env.__atuin_pty_proxy = { owns_tty: (if 'ATUIN_PTY_PROXY_ACTIVE' in $env {
-        do {
-            let atuin_pty_proxy_check = (do -i { atuin __internal pty-proxy-active } | complete)
-            $atuin_pty_proxy_check.exit_code == 0 and ($atuin_pty_proxy_check.stdout | str trim) == "1"
+    $env.__atuin_pty_proxy = { owns_tty: (
+        if $answer == "1" {
+            true
+        } else if $answer == "0" {
+            false
+        } else {
+            null
         }
-    } else { false }) }
+    ) }
 }
 
 def _atuin_mark_output_start [] {
-    if not ($env.__atuin_pty_proxy?.owns_tty? | default false) {
+    if $env.__atuin_pty_proxy?.owns_tty? != true {
         return
     }
 
@@ -54,7 +64,7 @@ def _atuin_mark_output_start [] {
 }
 
 def _atuin_mark_output_end [exit_code: int] {
-    if not ($env.__atuin_pty_proxy?.owns_tty? | default false) {
+    if $env.__atuin_pty_proxy?.owns_tty? != true {
         return
     }
     if 'ATUIN_HISTORY_ID' not-in $env or ($env.ATUIN_HISTORY_ID | is-empty) {
@@ -71,6 +81,65 @@ def _atuin_mark_output_end [exit_code: int] {
 # Magic token to make sure we don't record commands run by keybindings
 let ATUIN_KEYBINDING_TOKEN = $"# (random uuid)"
 
+# Nushell 0.115 added helix mode. This variable is used by the keybinding snippets.
+let _atuin_has_helix_mode = (version).minor >= 115 or (version).major > 0
+
+# Nushell 0.107 added `commandline edit --accept`.
+let _atuin_has_accept = (version).minor >= 107 or (version).major > 0
+
+# Commands run by the keybindings start with this prefix, which the pre-execution hook skips.
+let _atuin_search_prefix = $'_atuin_search "($ATUIN_KEYBINDING_TOKEN)"'
+
+# Moves the cursor to column 0 of the prompt's first row after a search.
+#
+# A search that scrolls the screen leaves reedline to start a new prompt at the cursor, which is on
+# the prompt's last row. Rows come from newlines in `PROMPT_COMMAND` and the command line, so a
+# wrapped line or a multi-line indicator errs low: the prompt lands a row down, not over output.
+def _atuin_cursor_to_prompt_start [
+    before_cursor: string # The command line up to the cursor when the search started.
+] {
+    let prompt = match ($env.PROMPT_COMMAND? | describe) {
+        "closure" => (try { do $env.PROMPT_COMMAND | into string } catch { "" }),
+        "string" => $env.PROMPT_COMMAND,
+        _ => "",
+    }
+    let rows = ($prompt + $before_cursor | split row "\n" | length) - 1
+    if $rows > 0 {
+        print -n $"(ansi --escape $'($rows)A')\r"
+    }
+}
+
+# The token argument only marks the command line for the pre-execution hook.
+def _atuin_search [_token: string, ...flags: string] {
+    let search_env = if $_atuin_has_accept {
+        { ATUIN_QUERY: (commandline), ATUIN_SHELL: nu }
+    } else {
+        { ATUIN_QUERY: (commandline) }
+    }
+    let before_cursor = (commandline | split chars --grapheme-clusters | first (commandline get-cursor) | str join)
+    let output = (with-env $search_env {
+        run-external atuin search ...$flags "--interactive" e>| str trim
+    })
+    _atuin_cursor_to_prompt_start $before_cursor
+    $output
+}
+
+def _atuin_search_cmd [...flags: string] {
+    # Older Nushell versions reject unsupported flags even in skipped branches.
+    # An empty result keeps the command line as typed, which is how return-original works.
+    # The empty-result branch returns `null` because an empty block passes `""` on to be printed.
+    let edit_cmd = if $_atuin_has_accept {
+        'do { if ($in | is-empty) { null } else if ($in | str starts-with "__atuin_accept__:") { commandline edit --accept ($in | str replace "__atuin_accept__:" "") } else { commandline edit $in } }'
+    } else {
+        'do { commandline edit $in }'
+    }
+
+    [$_atuin_search_prefix]
+    | append ($flags | each {|flag| $flag | to json })
+    | append ['|' $edit_cmd]
+    | str join ' '
+}
+
 let _atuin_pre_execution = {||
     if ($nu | get history-enabled?) == false {
         return
@@ -79,7 +148,7 @@ let _atuin_pre_execution = {||
     if ($cmd | is-empty) {
         return
     }
-    if not ($cmd | str starts-with $ATUIN_KEYBINDING_TOKEN) {
+    if not ($cmd | str starts-with $_atuin_search_prefix) {
         $env.ATUIN_HISTORY_ID = (with-env { ATUIN_SHELL: nu } {
             atuin history start --hook -- $cmd | complete | get stdout | str trim
         })
@@ -101,42 +170,6 @@ let _atuin_pre_prompt = {||
         do { atuin history end --hook $'--exit=($last_exit)' -- $env.ATUIN_HISTORY_ID } | complete
     }
     hide-env -i ATUIN_HISTORY_ID
-}
-
-def _atuin_search_cmd [...flags: string] {
-    if (version).minor >= 106 or (version).major > 0 {
-        [
-            $ATUIN_KEYBINDING_TOKEN,
-            ([
-                `with-env { ATUIN_QUERY: (commandline), ATUIN_SHELL: nu } {`,
-                    ([
-                        'let output = (run-external atuin search',
-                        ($flags | append [--interactive] | each {|e| $'"($e)"'}),
-                        'e>| str trim)',
-                    ] | flatten | str join ' '),
-                    # An empty result (return-original) keeps the command line as typed.
-                    'if ($output | is-empty) {',
-                    '} else if ($output | str starts-with "__atuin_accept__:") {',
-                    'commandline edit --accept ($output | str replace "__atuin_accept__:" "")',
-                    '} else {',
-                    'commandline edit $output',
-                    '}',
-                `}`,
-            ] | flatten | str join "\n"),
-        ]
-    } else {
-        [
-            $ATUIN_KEYBINDING_TOKEN,
-            ([
-                `with-env { ATUIN_QUERY: (commandline) } {`,
-                    'commandline edit',
-                    '(run-external atuin search',
-                        ($flags | append [--interactive] | each {|e| $'"($e)"'}),
-                    ' e>| str trim)',
-                `}`,
-            ] | flatten | str join ' '),
-        ]
-    } | str join "\n"
 }
 
 $env.config = ($env | default {} config).config

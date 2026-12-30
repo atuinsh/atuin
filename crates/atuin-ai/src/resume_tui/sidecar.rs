@@ -2,23 +2,30 @@
 //! that writes it, so the picker's first frame never waits on the daemon.
 
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
 use atuin_client::ai_session::{AiSessionDatabase, Analysis, HarnessSession, SearchTerms, Session};
+use atuin_common::harnesstools::continuation;
 use atuin_common::harnesstools::rehydrate::RehydrateSession;
-use atuin_common::harnesstools::session::{Content, ParentKind};
+use atuin_common::harnesstools::session::{Content, ParentKind, Role};
 use atuin_common::string::highlighted::HighlightedString;
 use atuin_common::utils::in_git_repo;
 use eyre::{Result, WrapErr};
 use futures::TryStreamExt;
 use parking_lot::Mutex;
 
-use super::source::{Relation, SessionFilter, SessionPreview, SessionRow, SessionSource, Snippet};
+use super::source::{
+    Relation, SessionFilter, SessionPreview, SessionRow, SessionSource, Snippet, Stamp, Transcript,
+    TranscriptBuilder,
+};
 use super::{ResumeContext, title};
 
 pub struct SidecarSource {
     db: AiSessionDatabase,
+    /// The database and its write-ahead log, where it's a file.
+    files: Vec<PathBuf>,
     /// This host's id (simple form).
     host_id: String,
     /// The git repository each session directory is in, looked up once per picker: finding it
@@ -29,15 +36,21 @@ pub struct SidecarSource {
 impl SidecarSource {
     /// Open the sidecar at `path`.
     pub async fn open(path: &Path, context: &ResumeContext) -> Result<Self> {
-        let db = AiSessionDatabase::open_read_only(path).await.wrap_err_with(|| {
-            format!("could not open the AI session database {}", path.display())
-        })?;
-        Ok(Self::new(db, context))
+        let db = AiSessionDatabase::open_read_only(path)
+            .await
+            .wrap_err_with(|| format!("could not open the threads database {}", path.display()))?;
+        let mut wal = OsString::from(path);
+        wal.push("-wal");
+        Ok(Self {
+            files: vec![path.to_owned(), wal.into()],
+            ..Self::new(db, context)
+        })
     }
 
     fn new(db: AiSessionDatabase, context: &ResumeContext) -> Self {
         Self {
             db,
+            files: Vec::new(),
             host_id: super::simple_host_id(&context.host_id),
             git_roots: Mutex::new(HashMap::new()),
         }
@@ -46,21 +59,28 @@ impl SidecarSource {
     /// The git repository root `cwd` is in, if any.
     fn git_root(&self, cwd: &Path) -> Option<PathBuf> {
         let mut roots = self.git_roots.lock();
-        roots.entry(cwd.to_owned()).or_insert_with(|| in_git_repo(&cwd.to_string_lossy())).clone()
+        roots.entry(cwd.to_owned()).or_insert_with(|| in_git_repo(cwd)).clone()
     }
 
     /// A picker row for `s`.
     fn row(&self, s: Session) -> SessionRow {
         let relation = match s.inferred_parent_kind() {
+            // A child of unknown kind is a newer build's: taken for a subagent, as group sizes
+            // take it.
             Some(ParentKind::Subagent) => Relation::Subagent,
+            None if s.parent.is_some() => Relation::Subagent,
             Some(ParentKind::Fork) => Relation::Fork,
             Some(ParentKind::Continuation) => Relation::Continuation,
-            None if s.parent.is_some() => Relation::Child,
             None => Relation::Root,
         };
         // A session with no recorded host predates host tracking: it can only be this host's.
         let host_id = s.host.map_or_else(|| self.host_id.clone(), |h| h.0.as_simple().to_string());
-        let git_root = s.cwd.as_deref().and_then(|cwd| self.git_root(cwd));
+
+        // Another host's paths mean nothing here, and walking them can be slow: on macOS a Linux
+        // host's `/home/...` goes through the automounter, ~100ms a lookup.
+        let git_root = (host_id == self.host_id)
+            .then(|| s.cwd.as_deref().and_then(|cwd| self.git_root(cwd)))
+            .flatten();
         let title = titled(&s)
             .map_or_else(|| title::derive(s.preview.as_deref().unwrap_or_default()), str::to_owned);
         SessionRow {
@@ -82,6 +102,9 @@ impl SidecarSource {
             usage: s.usage,
             children: u32::try_from(s.child_count).unwrap_or(u32::MAX),
             matched: None,
+            matched_at: None,
+            tree: String::new(),
+            forks_at: None,
         }
     }
 }
@@ -106,19 +129,30 @@ fn conversation_text(c: &Content) -> Option<&str> {
     }
 }
 
-/// The conversation text of a message: text and summaries, never tool calls or reasoning.
+/// The conversation text of a message: text and summaries, never tool calls or reasoning, nor
+/// the marker opening a pi continuation's first prompt.
 fn text_of(content: &[Content]) -> Option<String> {
-    let text: Vec<&str> = content.iter().filter_map(conversation_text).collect();
+    let marker = usize::from(continuation::opens_with_marker(content));
+    let text: Vec<&str> = content[marker..].iter().filter_map(conversation_text).collect();
     (!text.is_empty()).then(|| text.join("\n"))
 }
 
 #[async_trait]
 impl SessionSource for SidecarSource {
     async fn search(&self, filter: &SessionFilter) -> Result<Vec<SessionRow>> {
+        // Hydrate match snippets and exact message indices for the top visible rows immediately;
+        // off-screen rows still get full metadata and highlighted titles, and the reader falls
+        // back to locating the query in the loaded transcript if opened past this window.
+        const PICKER_SNIPPET_LIMIT: usize = 25;
         let limit = u32::try_from(filter.limit).unwrap_or(u32::MAX);
         let matches: Vec<_> = self
             .db
-            .search(&filter.text, SearchTerms::Typed, &filter.db, limit)
+            .search_for_picker(
+                SearchTerms::Typed(filter.text.clone()),
+                &filter.db,
+                limit,
+                PICKER_SNIPPET_LIMIT,
+            )
             .try_collect()
             .await?;
 
@@ -142,6 +176,11 @@ impl SessionSource for SidecarSource {
                 }
                 let preview = snippet(&m.preview);
                 row.matched = (!preview.text.is_empty()).then_some(preview);
+                // Where the reader opens: only a hydrated match in the session's own messages has
+                // a known place in its transcript; rows past the snippet window leave it unset so
+                // the reader falls back to locating the query in the loaded transcript.
+                row.matched_at =
+                    (row.matched.is_some() && m.matched.is_none()).then_some(m.message_index);
             }
             rows.push(row);
         }
@@ -161,6 +200,25 @@ impl SessionSource for SidecarSource {
         })
     }
 
+    async fn transcript(&self, session: &HarnessSession) -> Result<Transcript> {
+        let mut transcript = TranscriptBuilder::default();
+        let conversation = self.db.conversation(session).await?;
+        transcript.counted(conversation.message_count);
+        for (index, role, content) in conversation.messages {
+            transcript.at(index);
+            for c in &content {
+                match (&role, c) {
+                    (_, Content::Summary(t)) => transcript.summary(t),
+                    (Role::User, Content::Text(t)) => transcript.prompt(t),
+                    (Role::Assistant, Content::Text(t)) => transcript.reply(t),
+                    (Role::Assistant, Content::ToolUse(call)) => transcript.tool(&call.name),
+                    _ => {}
+                }
+            }
+        }
+        Ok(transcript.finish())
+    }
+
     async fn children(&self, session: &HarnessSession) -> Result<Vec<SessionRow>> {
         // Newest first, from the query.
         Ok(self
@@ -173,15 +231,43 @@ impl SessionSource for SidecarSource {
             .collect())
     }
 
+    async fn children_of_many(
+        &self,
+        sessions: &[HarnessSession],
+    ) -> Result<HashMap<HarnessSession, Vec<SessionRow>>> {
+        let grouped = self.db.children_of_many(sessions.to_vec()).await?;
+        let mut out = HashMap::with_capacity(grouped.len());
+        for (root, children) in grouped {
+            let listed: Vec<SessionRow> = children
+                .into_iter()
+                .map(|s| self.row(s))
+                .filter(|r| r.relation.is_listed())
+                .collect();
+            if !listed.is_empty() {
+                out.insert(root, listed);
+            }
+        }
+        Ok(out)
+    }
+
     async fn rehydrate(&self, session: &HarnessSession, cwd: &Path) -> Result<RehydrateSession> {
         self.db
             .rehydrate_session(session, cwd.to_owned())
             .await?
-            .ok_or_else(|| eyre::eyre!("the session isn't in the AI session database"))
+            .ok_or_else(|| eyre::eyre!("the thread isn't in the threads database"))
     }
 
     async fn analyse(&self, session: &HarnessSession) -> Result<Option<Analysis>> {
         Ok(Some(self.db.analyse(session).await?))
+    }
+
+    fn stamp(&self) -> Option<Stamp> {
+        // The daemon's commits land in the log, and its checkpoints in the database.
+        let stamp = |path: &PathBuf| {
+            let meta = std::fs::metadata(path).ok()?;
+            Some((meta.modified().ok()?, meta.len()))
+        };
+        (!self.files.is_empty()).then(|| self.files.iter().map(stamp).collect())
     }
 }
 
@@ -191,8 +277,8 @@ mod tests {
     use atuin_common::harnesstools::session::Role;
     use atuin_common::utils::uuid_v7;
     use atuin_domain::record::{HostId, RecordId};
+    use jiff::{SignedDuration, Timestamp};
     use rstest::{fixture, rstest};
-    use time::{Duration, OffsetDateTime};
     use uuid::Uuid;
 
     use super::*;
@@ -206,13 +292,21 @@ mod tests {
         }
     }
 
+    /// A row of session `id`: like Claude Code's, an `agent-*` child is a subagent and any
+    /// other a fork.
     fn message(id: &str, parent: Option<&str>, role: Role, text: &str, minutes: i64) -> Message {
+        let kind = if id.starts_with("agent-") {
+            ParentKind::Subagent
+        } else {
+            ParentKind::Fork
+        };
         Message::builder()
             .id(RecordId(uuid_v7()))
             .session(handle(id))
             .source_id(SourceId::from(format!("{id}-{minutes}")))
             .parent(parent.map(handle))
-            .timestamp(OffsetDateTime::UNIX_EPOCH + Duration::minutes(minutes))
+            .parent_kind(parent.map(|_| kind))
+            .timestamp(Timestamp::UNIX_EPOCH + SignedDuration::from_mins(minutes))
             .role(role)
             .content(vec![Content::Text(text.to_owned())])
             .cwd(Some(PathBuf::from("/tmp")))
@@ -350,6 +444,28 @@ mod tests {
         }
     }
 
+    /// A pi continuation's first prompt opens with its marker: it is titled and previewed by
+    /// what the user said, never by the marker.
+    #[rstest]
+    #[tokio::test]
+    async fn a_continuation_is_shown_by_its_prompt_not_its_marker(#[future] source: SidecarSource) {
+        use atuin_common::harnesstools::AnyHarness;
+        use atuin_common::harnesstools::ccode::Ccode;
+        use atuin_common::harnesstools::continuation::marker_text;
+
+        let source = source.await;
+        let marker = marker_text(AnyHarness::ClaudeCode(Ccode), "root", None);
+        let mut prompt = message("continued", None, Role::User, "fix the flaky clock", 4);
+        prompt.content.insert(0, Content::Text(marker));
+        source.db.append(&prompt).await.unwrap();
+
+        let rows = source.search(&roots("")).await.unwrap();
+        let row = rows.iter().find(|r| r.handle == handle("continued")).unwrap();
+        assert_eq!(row.title.text, "fix the flaky clock");
+        let preview = source.preview(&handle("continued")).await.unwrap();
+        assert_eq!(preview.first_prompt.as_deref(), Some("fix the flaky clock"));
+    }
+
     #[rstest]
     #[tokio::test]
     async fn previews_and_ids(#[future] source: SidecarSource) {
@@ -375,6 +491,29 @@ mod tests {
 
         let preview = source.preview(&handle("root")).await.unwrap();
         assert_eq!(preview.last_assistant.as_deref(), Some("switched to a fixed clock"));
+    }
+
+    /// An idle picker searches again only once the daemon has written something.
+    #[rstest]
+    #[tokio::test]
+    async fn the_stamp_moves_only_when_the_database_is_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("threads.db");
+        let writer = AiSessionDatabase::open(&path).await.unwrap();
+        writer.append(&message("root", None, Role::User, "first", 0)).await.unwrap();
+        let source = SidecarSource::open(&path, &context()).await.unwrap();
+
+        let before = source.stamp();
+        assert!(before.is_some());
+        writer.append(&message("root", None, Role::Assistant, "second", 1)).await.unwrap();
+        assert_ne!(source.stamp(), before);
+
+        // The writer's background indexer can still publish a commit to the WAL after append.
+        writer.close().await;
+        let after = source.stamp();
+        assert!(after.is_some());
+        assert_eq!(source.search(&roots("")).await.unwrap().len(), 1);
+        assert_eq!(source.stamp(), after, "reading changes nothing");
     }
 
     // --- hosts ----------------------------------------------------------------------------------
@@ -413,6 +552,59 @@ mod tests {
             filter.db.or_unrecorded = true;
             let found = source.search(&filter).await.unwrap();
             assert_eq!(hosts(found), pairs(&[("here", HOST), ("old", HOST)]), "{text:?}");
+        }
+    }
+
+    /// Only this host's sessions have their repository looked up: another host's paths aren't
+    /// this machine's, and walking them can stall the first search.
+    #[rstest]
+    #[tokio::test]
+    async fn only_this_hosts_sessions_have_their_repo_looked_up() {
+        const OTHER: &str = "0190bbbb0000700080000000000000b1";
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::create_dir(repo.path().join(".git")).unwrap();
+        let cwd = repo.path().join("src");
+
+        let db = AiSessionDatabase::in_memory().await.unwrap();
+        for (i, (id, on)) in [("here", HOST), ("there", OTHER)].into_iter().enumerate() {
+            let mut m = message(id, None, Role::User, "words", i64::try_from(i).unwrap());
+            m.cwd = Some(cwd.clone());
+            m.host = Some(HostId(Uuid::try_parse(on).unwrap()));
+            db.append(&m).await.unwrap();
+        }
+        let source = SidecarSource::new(db, &context());
+
+        let rows = source.search(&roots("")).await.unwrap();
+        let root =
+            |id: &str| rows.iter().find(|r| r.handle == handle(id)).unwrap().git_root.clone();
+        assert_eq!(root("here"), Some(repo.path().to_owned()));
+        assert_eq!(root("there"), None);
+    }
+
+    /// Rows beyond the picker's immediate snippet window leave `matched` and `matched_at` unset so
+    /// the transcript reader falls back to locating the query rather than opening at message 0.
+    #[rstest]
+    #[tokio::test]
+    async fn rows_past_snippet_limit_leave_matched_at_unset() {
+        let db = AiSessionDatabase::in_memory().await.unwrap();
+        for i in 0..30i64 {
+            let sid = format!("sess-{i:02}");
+            let opener = message(&sid, None, Role::User, "opening prompt", i * 10);
+            let hit = message(&sid, None, Role::Assistant, "needle in body", i * 10 + 1);
+            db.append(&opener).await.unwrap();
+            db.append(&hit).await.unwrap();
+        }
+        let source = SidecarSource::new(db, &context());
+        let rows = source.search(&roots("needle")).await.unwrap();
+        assert_eq!(rows.len(), 30);
+        for (idx, row) in rows.iter().enumerate() {
+            if idx < 25 {
+                assert!(row.matched.is_some(), "row {idx} should hydrate its snippet");
+                assert_eq!(row.matched_at, Some(1), "row {idx} should point at message 1");
+            } else {
+                assert!(row.matched.is_none(), "row {idx} should defer snippet hydration");
+                assert_eq!(row.matched_at, None, "row {idx} must not claim message 0 matched");
+            }
         }
     }
 }

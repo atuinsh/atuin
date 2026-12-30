@@ -1,50 +1,121 @@
 pub mod pb;
 
 use std::pin::Pin;
+use std::process::Stdio;
 use std::sync::Arc;
 
 use atuin_client::history::{History, HistoryId};
-use atuin_common::time::OffsetDateTimeExt;
+use atuin_common::time::TimestampExt;
 use easy_cast::Cast;
 use futures::StreamExt;
-use time::OffsetDateTime;
+use jiff::Timestamp;
 use tokio_stream::Stream;
 use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
 use tonic::{Request, Response, Status};
 use tracing::{Instrument, Level, instrument};
 
-use crate::DaemonHandle;
 // `Lagged` now lives in the shared `common` package (see `common.proto`).
 use crate::grpc::common::pb::Lagged;
 use crate::grpc::history::pb::history_server::History as GrpcService;
 use crate::grpc::history::pb::{
     CancelHistoryReply, CancelHistoryRequest, CompactStoreReply, CompactStoreRequest,
     DeleteHistoryReply, DeleteHistoryRequest, DeleteHistoryStreamExt, EndHistoryReply,
-    EndHistoryRequest, GetCommandOutputRequest, GetCommandOutputResponse, RebuildHistoryReply,
+    EndHistoryRequest, GetCommandOutputRequest, GetCommandOutputResponse, ImportHistoryReply,
+    ImportHistoryRequest, LoggedInReply, LoggedInRequest, RebuildHistoryReply,
     RebuildHistoryRequest, RegisterCommandOutputRequest, RegisterCommandOutputResponse,
     ShutdownReply, ShutdownRequest, StartHistoryReply, StartHistoryRequest, StatusReply,
     StatusRequest, TailHistoryEvent, TailHistoryReply, TailHistoryRequest,
 };
 use crate::history_journal::HistoryJournal;
+use crate::{DaemonEvent, DaemonHandle};
+
+pub(crate) const THREADS_STARTING: &str = "atuin-threads-starting";
+
+#[cfg(feature = "ai")]
+type Sessions = crate::grpc::AiSessionService;
 
 /// The History gRPC service.
 ///
 /// Clients request operations on history via this service.
 #[derive(Clone)]
 pub struct Service {
+    #[cfg(feature = "ai")]
+    sessions: Option<Sessions>,
     journal: Arc<HistoryJournal>,
     /// TODO(markovejnovic): Revisit whether we need to hold this handle. It exists only to service
-    /// the [`GrpcService::shutdown`] request.
+    /// the [`GrpcService::shutdown`] and [`GrpcService::logged_in`] requests.
     daemon_handle: DaemonHandle,
+}
+
+/// Errors returned by [`Service::import_shell_history`].
+#[derive(Debug, thiserror::Error)]
+enum ImportHistoryError {
+    #[error("couldn't run `atuin import {shell}`: {source}")]
+    Spawn {
+        shell: String,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("`atuin import {shell}` failed: {stderr}")]
+    Failed {
+        shell: String,
+        stderr: String,
+    },
 }
 
 impl Service {
     #[must_use]
     pub fn new(journal: Arc<HistoryJournal>, daemon_handle: DaemonHandle) -> Self {
         Self {
+            #[cfg(feature = "ai")]
+            sessions: None,
             journal,
             daemon_handle,
         }
+    }
+
+    #[cfg(feature = "ai")]
+    pub(crate) fn with_threads(mut self, sessions: Sessions) -> Self {
+        self.sessions = Some(sessions);
+        self
+    }
+
+    /// Import `shell`'s history with the CLI at `exe`, then have search and sync see it.
+    async fn import_shell_history(
+        &self,
+        exe: &std::path::Path,
+        shell: &str,
+        histfile: Option<String>,
+        fish_history: Option<String>,
+    ) -> Result<(), ImportHistoryError> {
+        // The importers are the CLI's.
+        let mut command = tokio::process::Command::new(exe);
+        command.args(["import", shell]).stdin(Stdio::null()).stdout(Stdio::null());
+        // Where the client's history is, not where the daemon's own environment says, which may
+        // be another shell's.
+        for (name, value) in [("HISTFILE", &histfile), ("fish_history", &fish_history)] {
+            match value {
+                Some(value) => command.env(name, value),
+                None => command.env_remove(name),
+            };
+        }
+        let output = command.output().await.map_err(|source| ImportHistoryError::Spawn {
+            shell: shell.to_owned(),
+            source,
+        })?;
+        if !output.status.success() {
+            return Err(ImportHistoryError::Failed {
+                shell: shell.to_owned(),
+                stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+            });
+        }
+
+        // Search reads its index, which doesn't see rows written by another process.
+        let search = self.daemon_handle.settings().await.search.clone();
+        self.journal.reload_search_index(&search).await;
+        tracing::info!(shell, "imported shell history");
+        self.daemon_handle.request_sync();
+        Ok(())
     }
 }
 
@@ -57,15 +128,25 @@ impl GrpcService for Service {
         &self,
         request: Request<StartHistoryRequest>,
     ) -> Result<Response<StartHistoryReply>, Status> {
-        let history: History = request.into_inner().try_into()?;
+        let req = request.into_inner();
+        let secrets_filter = req.secrets_filter;
+        let strip_trailing_whitespace = req.strip_trailing_whitespace;
+        let mut history: History = req.try_into()?;
+
+        let settings = self.daemon_handle.settings().await;
+        if !history.prepare_for_storage_with(
+            &settings,
+            secrets_filter.unwrap_or(settings.secrets_filter),
+            strip_trailing_whitespace.unwrap_or(settings.strip_trailing_whitespace),
+        ) {
+            return Ok(Response::new(StartHistoryReply { id: None }));
+        }
+        drop(settings);
 
         let id = self.journal.start_cmd(history);
 
         Ok(Response::new(StartHistoryReply {
             id: Some(id.into()),
-            // TODO(markovejnovic): Pull this from one constant, well-defined spot.
-            version: crate::VERSION.to_string(),
-            protocol: crate::PROTOCOL_VERSION,
         }))
     }
 
@@ -80,18 +161,24 @@ impl GrpcService for Service {
         // timestamp, which the journal tracks for us.
         let duration = match req.duration {
             Some(duration) => duration,
-            None => OffsetDateTime::now_utc()
+            None => Timestamp::now()
                 .saturating_duration_since(self.journal.get(req.history_id)?.timestamp),
         };
 
-        let finished_cmd = self.journal.finish(req.history_id, req.exit_code, duration).await?;
+        let journal = self.journal.clone();
+        let (history_id, exit_code) = (req.history_id, req.exit_code);
+        // Spawned so a client disconnect cannot drop the call half-way. Otherwise the entry could
+        // be saved to the history db but never added to the search index.
+        let finished_cmd = tokio::spawn(
+            async move { journal.finish(history_id, exit_code, duration).await }
+                .instrument(tracing::Span::current()),
+        )
+        .await
+        .map_err(|e| Status::internal(format!("finish did not complete: {e}")))??;
 
         Ok(Response::new(EndHistoryReply {
             record_id: Some(finished_cmd.history_record_id.into()),
             record_idx: finished_cmd.history_record_idx,
-            // TODO(markovejnovic): Pull this from one constant, well-defined spot.
-            version: crate::VERSION.to_string(),
-            protocol: crate::PROTOCOL_VERSION,
         }))
     }
 
@@ -108,11 +195,7 @@ impl GrpcService for Service {
             .await
             .map_err(|e| Status::internal(format!("cancel did not complete: {e}")))??;
 
-        Ok(Response::new(CancelHistoryReply {
-            // TODO(markovejnovic): Pull this from one constant, well-defined spot.
-            version: crate::VERSION.to_string(),
-            protocol: crate::PROTOCOL_VERSION,
-        }))
+        Ok(Response::new(CancelHistoryReply {}))
     }
 
     #[instrument(skip_all, level = Level::TRACE)]
@@ -134,8 +217,6 @@ impl GrpcService for Service {
 
         Ok(Response::new(DeleteHistoryReply {
             deleted: deleted.cast(),
-            version: crate::VERSION.to_string(),
-            protocol: crate::PROTOCOL_VERSION,
         }))
     }
 
@@ -145,12 +226,16 @@ impl GrpcService for Service {
         _request: Request<RebuildHistoryRequest>,
     ) -> Result<Response<RebuildHistoryReply>, Status> {
         let search_settings = self.daemon_handle.settings().await.search.clone();
-        self.journal.rebuild(&search_settings).await?;
+        let journal = self.journal.clone();
+        // The rebuild runs in its own task. That way a client disconnect can't cancel it.
+        tokio::spawn(
+            async move { journal.rebuild(&search_settings).await }
+                .instrument(tracing::Span::current()),
+        )
+        .await
+        .map_err(|e| Status::internal(format!("rebuild did not complete: {e}")))??;
 
-        Ok(Response::new(RebuildHistoryReply {
-            version: crate::VERSION.to_string(),
-            protocol: crate::PROTOCOL_VERSION,
-        }))
+        Ok(Response::new(RebuildHistoryReply {}))
     }
 
     #[instrument(skip_all, level = Level::TRACE)]
@@ -165,11 +250,39 @@ impl GrpcService for Service {
             .await
             .map_err(|e| Status::internal(format!("compact did not complete: {e}")))?;
 
-        Ok(Response::new(CompactStoreReply {
-            rewritten,
-            version: env!("CARGO_PKG_VERSION").to_string(),
-            protocol: crate::PROTOCOL_VERSION,
-        }))
+        Ok(Response::new(CompactStoreReply { rewritten }))
+    }
+
+    #[instrument(skip_all, level = Level::TRACE)]
+    async fn import_history(
+        &self,
+        request: Request<ImportHistoryRequest>,
+    ) -> Result<Response<ImportHistoryReply>, Status> {
+        let ImportHistoryRequest {
+            shell,
+            histfile,
+            fish_history,
+            wait,
+        } = request.into_inner();
+        let exe = std::env::current_exe().map_err(|e| Status::internal(e.to_string()))?;
+        let service = self.clone();
+        let (done, imported) = tokio::sync::oneshot::channel();
+        // Spawned, so a client that stops waiting doesn't stop the import.
+        tokio::spawn(async move {
+            let result = service.import_shell_history(&exe, &shell, histfile, fish_history).await;
+            if let Err(e) = &result {
+                tracing::error!("{e}");
+            }
+            // Nobody is listening when the client didn't ask to wait, or stopped waiting.
+            let _ = done.send(result);
+        });
+        if wait {
+            imported
+                .await
+                .map_err(|_| Status::internal("the import stopped before it finished"))?
+                .map_err(|e| Status::internal(e.to_string()))?;
+        }
+        Ok(Response::new(ImportHistoryReply {}))
     }
 
     #[instrument(skip_all, level = Level::TRACE)]
@@ -201,13 +314,21 @@ impl GrpcService for Service {
         &self,
         _request: Request<StatusRequest>,
     ) -> Result<Response<StatusReply>, Status> {
-        Ok(Response::new(StatusReply {
+        let response = Response::new(StatusReply {
             healthy: true,
-            // TODO(markovejnovic): Pull this from one constant, well-defined spot.
             version: crate::VERSION.to_string(),
             pid: std::process::id(),
-            protocol: crate::PROTOCOL_VERSION,
-        }))
+        });
+        // StatusReply is fixed across builds. Older clients ignore the extra header.
+        #[cfg(feature = "ai")]
+        if self.sessions.as_ref().is_some_and(Sessions::is_starting) {
+            let mut response = response;
+            response
+                .metadata_mut()
+                .insert(THREADS_STARTING, tonic::metadata::MetadataValue::from_static("true"));
+            return Ok(response);
+        }
+        Ok(response)
     }
 
     /// Requests the daemon shut down. Has nothing to do with history.
@@ -226,6 +347,17 @@ impl GrpcService for Service {
         Ok(Response::new(ShutdownReply { accepted: true }))
     }
 
+    /// Tells the daemon's parts that `atuin login` saved a session. Has nothing to do with
+    /// history.
+    #[instrument(skip_all, level = Level::TRACE)]
+    async fn logged_in(
+        &self,
+        _request: Request<LoggedInRequest>,
+    ) -> Result<Response<LoggedInReply>, Status> {
+        self.daemon_handle.emit(DaemonEvent::LoggedIn);
+        Ok(Response::new(LoggedInReply {}))
+    }
+
     #[instrument(skip_all, level = Level::TRACE)]
     async fn register_command_output(
         &self,
@@ -234,11 +366,14 @@ impl GrpcService for Service {
         let request = request.into_inner();
         let id = request.history_id()?;
         let capture = request.capture()?.into();
-        let output = self.daemon_handle.settings().await.output.clone();
+        let settings = self.daemon_handle.settings().await;
+        let output = settings.output.clone();
+        let files = settings.security.sensitive_files(&settings.key_path);
+        drop(settings);
         let journal = self.journal.clone();
         // Spawned so a client disconnect cannot drop the call half-way.
         tokio::spawn(
-            async move { journal.register_command_output(id, capture, &output).await }
+            async move { journal.register_command_output(id, capture, &output, &files).await }
                 .instrument(tracing::Span::current()),
         )
         .await

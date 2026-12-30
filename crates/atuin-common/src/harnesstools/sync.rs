@@ -28,16 +28,25 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use crate::harnesstools::AnyHarness;
+use enum_dispatch::enum_dispatch;
+
 use crate::harnesstools::rehydrate::{MERGED_FIELD, RehydrateMessage};
 use crate::harnesstools::session::synthetic::{SYNTHETIC, content_hash, synthetic_id};
 use crate::harnesstools::session::{Message, SessionId};
 
+mod amp;
+mod antigravity;
 mod ccode;
 mod codex;
+mod copilot;
+mod grok;
+mod hermes;
+mod kimi;
+mod kiro;
 pub mod liveness;
 mod opencode;
 mod pi;
+mod vibe;
 
 pub use liveness::{Dirs, Liveness, ProcessInfo, Processes, RECENT, Seen, TableEntry};
 
@@ -207,6 +216,7 @@ fn pid_note(pid: Option<u32>) -> String {
 }
 
 /// The harness side of fast-forwarding a session (see the module docs).
+#[enum_dispatch]
 pub trait SessionSync {
     /// What this machine's native copy of session `id` holds; `None` when it has none.
     #[allow(async_fn_in_trait)]
@@ -269,57 +279,6 @@ pub trait SessionSync {
     ) -> Result<ReplaceOutcome, SyncError>;
 }
 
-impl SessionSync for AnyHarness {
-    async fn local_tip(&self, id: &str) -> Result<Option<LocalTip>, SyncError> {
-        match self {
-            Self::ClaudeCode(h) => h.local_tip(id).await,
-            Self::Codex(h) => h.local_tip(id).await,
-            Self::Opencode(h) => h.local_tip(id).await,
-            Self::Pi(h) => h.local_tip(id).await,
-        }
-    }
-
-    async fn is_live(&self, id: &str, cwd: Option<&Path>) -> Liveness {
-        match self {
-            Self::ClaudeCode(h) => h.is_live(id, cwd).await,
-            Self::Codex(h) => h.is_live(id, cwd).await,
-            Self::Opencode(h) => h.is_live(id, cwd).await,
-            Self::Pi(h) => h.is_live(id, cwd).await,
-        }
-    }
-
-    async fn append(
-        &self,
-        id: &str,
-        base: &LocalTip,
-        lines: &[RehydrateMessage],
-        options: &AppendOptions<'_>,
-    ) -> Result<AppendOutcome, SyncError> {
-        match self {
-            Self::ClaudeCode(h) => h.append(id, base, lines, options).await,
-            Self::Codex(h) => h.append(id, base, lines, options).await,
-            Self::Opencode(h) => h.append(id, base, lines, options).await,
-            Self::Pi(h) => h.append(id, base, lines, options).await,
-        }
-    }
-
-    async fn replace(
-        &self,
-        id: &str,
-        base: &LocalTip,
-        branch: &[RehydrateMessage],
-        options: &AppendOptions<'_>,
-        backups: &Path,
-    ) -> Result<ReplaceOutcome, SyncError> {
-        match self {
-            Self::ClaudeCode(h) => h.replace(id, base, branch, options, backups).await,
-            Self::Codex(h) => h.replace(id, base, branch, options, backups).await,
-            Self::Opencode(h) => h.replace(id, base, branch, options, backups).await,
-            Self::Pi(h) => h.replace(id, base, branch, options, backups).await,
-        }
-    }
-}
-
 /// Refuse to write under a harness that is, or may be, writing the session itself.
 const fn require_idle(liveness: Liveness) -> Result<(), SyncError> {
     match liveness {
@@ -331,14 +290,14 @@ const fn require_idle(liveness: Liveness) -> Result<(), SyncError> {
 
 /// `f`, a liveness read on the blocking pool; [`Liveness::Unknown`] when it can't be run.
 async fn blocking_liveness(f: impl FnOnce() -> Liveness + Send + 'static) -> Liveness {
-    tokio::task::spawn_blocking(f).await.unwrap_or(Liveness::Unknown)
+    crate::sync::spawn_blocking(f).await.unwrap_or(Liveness::Unknown)
 }
 
 /// Run `f` on the blocking pool.
 async fn blocking<T: Send + 'static>(
     f: impl FnOnce() -> Result<T, SyncError> + Send + 'static,
 ) -> Result<T, SyncError> {
-    tokio::task::spawn_blocking(f).await.map_err(|e| SyncError::Other(e.to_string()))?
+    crate::sync::spawn_blocking(f).await.map_err(|e| SyncError::Other(e.to_string()))?
 }
 
 /// The non-empty lines of a JSONL transcript, as its readers split it.
@@ -429,7 +388,7 @@ fn replace_jsonl_with(
     if Stamp::of(current) != stamp {
         return Err(SyncError::Changed);
     }
-    let backup = keep_backup(path, current, backups, time::OffsetDateTime::now_utc())?;
+    let backup = keep_backup(path, current, backups, jiff::Timestamp::now())?;
     match replace(path, bytes, &|now| Stamp::of(now) == stamp) {
         Ok(()) => Ok((backup, None)),
         // The transcript holds the branch now: the backup is all that is left of the copy as it
@@ -457,7 +416,7 @@ fn keep_backup(
     path: &Path,
     bytes: &[u8],
     backups: &Path,
-    at: time::OffsetDateTime,
+    at: jiff::Timestamp,
 ) -> Result<PathBuf, SyncError> {
     std::fs::create_dir_all(backups)?;
     let mut n = 0;
@@ -476,19 +435,10 @@ fn keep_backup(
 /// `<its file stem>-<at, to the millisecond, UTC>[-<n>].<its extension>`, `n` counting from 1 the
 /// names already taken. In a directory of atuin's own, so no harness lists it with its sessions,
 /// whatever its extension.
-fn backup_path(path: &Path, backups: &Path, at: time::OffsetDateTime, n: u32) -> Option<PathBuf> {
+fn backup_path(path: &Path, backups: &Path, at: jiff::Timestamp, n: u32) -> Option<PathBuf> {
     let stem = path.file_stem()?.to_string_lossy();
     let ext = path.extension().map_or_else(|| "jsonl".into(), |e| e.to_string_lossy());
-    let when = format!(
-        "{:04}{:02}{:02}T{:02}{:02}{:02}.{:03}Z",
-        at.year(),
-        u8::from(at.month()),
-        at.day(),
-        at.hour(),
-        at.minute(),
-        at.second(),
-        at.millisecond()
-    );
+    let when = at.strftime("%Y%m%dT%H%M%S%.3fZ");
     let again = if n == 0 {
         String::new()
     } else {
@@ -502,15 +452,17 @@ fn backup_path(path: &Path, backups: &Path, at: time::OffsetDateTime, n: u32) ->
 /// to their parents, which sync places beside the tree (`Analysis::rows_for`), not on it. Codex
 /// links its content-keyed rows like any other.
 fn off_tree(m: &RehydrateMessage, links: Links) -> bool {
-    links == Links::Parents && m.source_id.starts_with(SYNTHETIC)
+    matches!(links, Links::Parents { .. }) && m.source_id.starts_with(SYNTHETIC)
 }
 
 /// Where branch `branch` (its rows root to head, along the tree, with the rows beside it that go
 /// with it: [`off_tree`]) leaves the transcript `base` read: how many of its first rows go with
 /// the history the transcript shares with it (through the last row of the tree it holds), and the
 /// line the last of those is (or was merged into), which the lines the transcript went on with
-/// here descend from. Rows beside the tree say nothing of where it leaves: the transcript keeps
-/// its own (its titles), and those it hasn't got past there are written after it ([`past`]).
+/// here descend from. A run of rows merged into a line the branch doesn't go through goes with
+/// neither: the branch leaves before it, and writes its rows again without the rest of the line.
+/// Rows beside the tree say nothing of where it leaves: the transcript keeps its own (its
+/// titles), and those it hasn't got past there are written after it ([`past`]).
 ///
 /// Refused ([`SyncError::Unsupported`]) when it holds no row of the tree of it, or holds rows of
 /// the tree past where it leaves it (which would be written twice).
@@ -525,15 +477,25 @@ fn branch_point(
     let Some(last) = branch[..leaves].iter().rposition(|m| tree(&m)) else {
         return Err(SyncError::Unsupported("the transcript here shares nothing with that branch"));
     };
-    let shared = last + 1;
-    if branch[shared..].iter().filter(tree).any(held) {
+    if branch[last + 1..].iter().filter(tree).any(held) {
         return Err(SyncError::Unsupported(
             "the transcript here holds rows of that branch past where it leaves it",
         ));
     }
-    let last = &branch[last].source_id;
-    let line = base.merged.get(last).unwrap_or(last);
-    Ok((shared, line.clone()))
+    let line_of =
+        |m: &RehydrateMessage| base.merged.get(&m.source_id).unwrap_or(&m.source_id).clone();
+    let line = line_of(&branch[last]);
+    if branch[..=last].iter().any(|m| m.source_id == line) {
+        return Ok((last + 1, line));
+    }
+    // Merged into a line past where it leaves: a run's last, holding what the rest said too. Cut
+    // before the first row merged into it, as a failed call's row can sit between them.
+    let first = branch.iter().position(|m| line_of(m) == line).unwrap_or(last);
+    let before = branch[..first]
+        .iter()
+        .rposition(|m| tree(&m))
+        .ok_or(SyncError::Unsupported("the transcript here shares nothing with that branch"))?;
+    Ok((before + 1, line_of(&branch[before])))
 }
 
 /// The rows of `branch` past where it leaves a transcript (its first `shared`; see
@@ -680,10 +642,14 @@ fn capture_key<M: Message + ?Sized>(
 /// How a harness's rows say what they follow on from.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Links {
-    /// Each names its parent row (Claude Code, pi).
-    Parents,
+    /// Each names its parent row (Claude Code, pi), and rows keyed on their content (`syn-`:
+    /// titles) sit beside the tree. `chained`: a row naming no parent follows the one before
+    /// it (Copilot, whose rows captured before its reader linked them name none).
+    Parents {
+        chained: bool,
+    },
     /// Each names its parent row, or none and follows the one before it (Codex, whose rows
-    /// captured before capture linked them name none).
+    /// captured before capture linked them name none); content-keyed rows are linked like any.
     Chained,
     /// None names a row: they follow on in order (opencode).
     Linear,
@@ -705,12 +671,12 @@ fn check_segment(
     for row in lines {
         let id = row.source_id.as_str();
         let follows = match (links, row.parent_source_id.as_deref()) {
-            (Links::Linear, _) | (Links::Chained, None) => true,
+            (Links::Linear, _) | (Links::Chained | Links::Parents { chained: true }, None) => true,
             // A row beside the tree follows the row of the branch before it ([`past`]), which
             // the transcript may hold beside its lines (a title) rather than as one.
             _ if off_tree(row, links) => true,
             (_, Some(parent)) => seen.contains(parent) || base.is_tip(parent),
-            (Links::Parents, None) => false,
+            (Links::Parents { chained: false }, None) => false,
         };
         if !follows {
             return Err(SyncError::Unsupported(

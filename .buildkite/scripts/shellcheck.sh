@@ -5,7 +5,12 @@
 # separately with SHELLCHECK_OPTS from the environment.
 set -uo pipefail
 
-excludes=(! -path '*./.git/*' ! -path '*.go' ! -path '*/mvnw')
+# .devenv/ holds the generated shell scripts of a devenv checkout (devenv.nix);
+# a CI checkout has none.
+# crates/atuin/tests/login_files/ is a corpus of login files for desktop capture's login file
+# scanner, and some of its files are zsh or break on purpose.
+excludes=(! -path '*./.git/*' ! -path './.devenv/*' ! -path '*.go' ! -path '*/mvnw'
+  ! -path './crates/atuin/tests/login_files/*')
 files=()
 while IFS= read -r -d '' file; do
   files+=("$file")

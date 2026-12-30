@@ -1,8 +1,10 @@
+use std::sync::Arc;
+
 use atuin_client::database::{DbSearchMode, OptFilters, Sqlite};
 use atuin_client::history::{History, HistoryId, all_user_author_filter};
 use atuin_client::settings::Settings;
-use atuin_common::string::NormalizeDiacriticsExt;
-use atuin_daemon::client::{SearchClient, SearchParams};
+use atuin_common::string::StrExt as _;
+use atuin_daemon::client::{FromSettingsError, SearchClient, SearchParams};
 use atuin_daemon::search::truncate_query;
 use easy_cast::Conv;
 use eyre::Result;
@@ -35,7 +37,7 @@ impl LazyClient {
         Ok(self.0.as_mut().unwrap())
     }
 
-    async fn connect(&self, settings: &Settings) -> Result<SearchClient> {
+    async fn connect(&self, settings: &Settings) -> Result<SearchClient, FromSettingsError> {
         SearchClient::from_settings(settings).await
     }
 
@@ -60,7 +62,7 @@ impl LazyClient {
 
         debug!("daemon not available, attempting auto-start");
         self.0 = None;
-        if let Err(start_error) = daemon::ensure_daemon_running(settings).await {
+        if let Err(start_error) = atuin_daemon::service::ActiveService::ready(settings).await {
             return Err(err.wrap_err(format!("failed to auto-start daemon: {start_error:#}")));
         }
         let client = self.get(settings).await?;
@@ -70,15 +72,15 @@ impl LazyClient {
 
 pub struct Search {
     client: LazyClient,
-    settings: Settings,
+    settings: Arc<Settings>,
     query_id: u64,
 }
 
 impl Search {
-    pub fn new(settings: &Settings) -> Self {
+    pub fn new(settings: Arc<Settings>) -> Self {
         Search {
             client: LazyClient::default(),
-            settings: settings.clone(),
+            settings,
             query_id: 0,
         }
     }
@@ -330,8 +332,8 @@ mod tests {
     use atuin_client::settings::{FilterMode, Shells};
     use atuin_common::filter::OrFilter;
     use atuin_domain::record::CmdOrigin;
+    use jiff::Timestamp;
     use rstest::rstest;
-    use time::OffsetDateTime;
 
     use super::*;
 
@@ -345,7 +347,7 @@ mod tests {
                 cwd: "/tmp".into(),
                 cmd_origin: CmdOrigin::default(),
                 host_id: "host".into(),
-                git_root: None,
+                vcs_root: None,
             },
             custom_context: None,
             authors: OrFilter::from_list(vec![AuthorPattern::Name("codex".to_owned())]).unwrap(),
@@ -376,7 +378,7 @@ mod tests {
             ("echo déjà", "codex", "zsh"),
         ] {
             let history: History = History::capture()
-                .timestamp(OffsetDateTime::now_utc())
+                .timestamp(Timestamp::now())
                 .command(command)
                 .cwd("/tmp")
                 .author(author)
@@ -389,7 +391,7 @@ mod tests {
         author_filtered_state.input = query.to_owned().into();
         let mut settings = Settings::utc();
         settings.daemon.autostart = false;
-        let mut engine = Search::new(&settings);
+        let mut engine = Search::new(Arc::new(settings));
         let mut commands: Vec<_> = engine
             .query(&author_filtered_state, &mut db)
             .await
@@ -412,7 +414,7 @@ mod tests {
                 format!("git status {index}")
             };
             let history: History = History::capture()
-                .timestamp(OffsetDateTime::from_unix_timestamp(index).unwrap())
+                .timestamp(Timestamp::from_second(index).unwrap())
                 .command(command)
                 .cwd("/tmp")
                 .author("codex")
@@ -425,7 +427,7 @@ mod tests {
         author_filtered_state.input = "gts".to_owned().into();
         let mut settings = Settings::utc();
         settings.daemon.autostart = false;
-        let mut engine = Search::new(&settings);
+        let mut engine = Search::new(Arc::new(settings));
         let results = engine.query(&author_filtered_state, &mut db).await.unwrap();
 
         assert_eq!(results.len(), 200);
@@ -437,7 +439,7 @@ mod tests {
     /// atom past frizbee's needle limit panicked in `Matcher::from_query`.
     #[rstest]
     fn long_query_does_not_panic_highlighting() {
-        let engine = Search::new(&Settings::default());
+        let engine = Search::new(Arc::new(Settings::default()));
         let long_query = "a".repeat(5000);
         let indices = engine.get_highlight_indices("echo hello", &long_query);
         assert!(indices.is_empty());
@@ -449,7 +451,7 @@ mod tests {
     /// e0 c1 h2 o3 ␣4 d5 é6 j8 à9; é and à are two bytes each).
     #[rstest]
     fn accented_command_highlights_unaccented_query() {
-        let engine = Search::new(&Settings::default());
+        let engine = Search::new(Arc::new(Settings::default()));
         let indices = engine.get_highlight_indices("echo déjà", "deja");
         assert_eq!(indices, vec![5, 6, 8, 9]);
     }
@@ -459,7 +461,7 @@ mod tests {
     /// is one byte shorter than the command wherever é shrank to e.
     #[rstest]
     fn multibyte_char_before_match_does_not_shift_highlight() {
-        let engine = Search::new(&Settings::default());
+        let engine = Search::new(Arc::new(Settings::default()));
         let indices = engine.get_highlight_indices("émacs test", "test");
         assert_eq!(indices, vec![7, 8, 9, 10]);
     }
@@ -469,7 +471,7 @@ mod tests {
     /// ␣6 g7 i8 t9).
     #[rstest]
     fn cjk_prefix_highlights_at_correct_bytes() {
-        let engine = Search::new(&Settings::default());
+        let engine = Search::new(Arc::new(Settings::default()));
         let indices = engine.get_highlight_indices("日本 git", "git");
         assert_eq!(indices, vec![7, 8, 9]);
     }

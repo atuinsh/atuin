@@ -2,9 +2,9 @@
 //! id, linked to the original as its fork. The original is left as it is.
 //!
 //! A fork is written out from the captured rows by the harness's own writer, as a restore is
-//! ([`Harness::rehydrate`](crate::harnesstools::Harness::rehydrate)): tool calls and reasoning
-//! carry over as far as a restore carries them, never flattened into notes as a continuation's
-//! are ([`continuation`]). What differs is its id, and that it
+//! ([`Harness::rehydrate`](crate::harnesstools::Harness::rehydrate)): tool calls carry over as a
+//! restore writes them (as calls where capture kept their input), not mapped onto another
+//! harness's tools as a continuation's are ([`continuation`]). What differs is its id, and that it
 //! names the session it was forked from ([`RehydrateSession::fork_of`]), which each writer puts
 //! where its harness puts a fork's origin, out of the model's sight:
 //!
@@ -14,6 +14,8 @@
 //!   `atuin_forked_from` names the segment. Such a rollout holds only what came after the revert,
 //!   and names the rollout holding the rest in its `history_base`: with the original's rollout
 //!   here, the fork names the same, so it resumes with the whole history.
+//! - **Copilot**: its `session.start` names the original under `atuin`, a field Copilot keeps.
+//! - **Kiro**: the header's `parentSessionId`, as Kiro's own rewinds and tangents set it.
 //! - **pi**: the header's `parentSession`, the original's *file*, which must be on this machine.
 //! - **opencode**: `parentID` names a subagent's parent, and `opencode import` writes no fork link
 //!   (`fork_session_id` is a column of opencode 2.0's own session table, which import doesn't
@@ -26,13 +28,13 @@
 //! database, and `opencode import` skips one that exists already, so its writer gives a fork
 //! fresh ones.
 
-use time::OffsetDateTime;
+use jiff::Timestamp;
 
 use super::rehydrate::{ForkOf, RehydrateMessage, RehydrateSession};
 use super::{AnyHarness, continuation};
 
-/// `original`, recorded by `harness`, as a new session of it forked from `of`: its rows up to
-/// `tip` (the row of that source id, it included), or all of them. `None` when no row is `tip`.
+/// `original`, recorded by `harness`, as a new session of it forked from `of`: its rows up to and
+/// including the row whose source id is `tip`, or all of them. `None` when no row is `tip`.
 #[must_use]
 pub fn fork(
     harness: AnyHarness,
@@ -45,7 +47,7 @@ pub fn fork(
         None => original.messages.clone(),
     };
     Some(RehydrateSession {
-        id: continuation::new_session_id(harness, OffsetDateTime::now_utc()),
+        id: continuation::new_session_id(harness, Timestamp::now()),
         messages,
         fork_of: Some(of),
         ..original.clone()

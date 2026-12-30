@@ -36,10 +36,8 @@ conflicts with other programs and terminals.
 That capture is what lets AI tools see what actually happened, rather than
 guessing from the command alone:
 
-- [Atuin AI](../ai/introduction.md) can answer "why did that fail?" by reading
-  the real error, via its `AtuinOutput` tool
-- External agents such as Claude Code and Cursor can do the same through Atuin's
-  [MCP server](../ai/mcp.md)
+- Agents such as Claude Code and Cursor can answer "why did that fail?" by
+  reading the real error through Atuin's [MCP server](../ai/mcp.md)
 
 Output capture needs **both** pty-proxy and the daemon running. Nothing is
 captured by default. See [Capturing Command Output](../guide/output-capture.md)
@@ -47,7 +45,7 @@ for setup, retention limits, and privacy.
 
 ## Initialization
 
-The simplest way to enable pty-proxy is via your Atuin config (`~/.config/atuin/config.toml`) — no extra shell config needed:
+The simplest way to enable pty-proxy is via your Atuin config (`~/.atuin/config.toml`) — no extra shell config needed:
 
 ```toml
 [pty_proxy]
@@ -62,6 +60,14 @@ With this set, your existing `atuin init` line starts the proxy automatically.
     sits, and everything sourced *before* that line runs a second time inside
     the proxy. This is harmless, but for the fastest startup keep your
     `atuin init` line as high in your shell config as possible.
+
+!!! note "Linux virtual consoles"
+
+    A PTY proxy will not be automatically spawned directly inside a Linux
+    virtual console (`/dev/tty1`, `/dev/tty2`, etc.) because this would
+    interfere with programs that need direct console access, like `chvt`,
+    `setfont`, and `startx`. However, you can still run `atuin pty-proxy` to
+    start a proxy manually.
 
 Alternatively, you can initialize pty-proxy explicitly in your shell config. Place the init line shown below as high in the document as possible, _before_ your normal `atuin init` call. Both methods can coexist safely — the proxy only starts once.
 
@@ -92,14 +98,14 @@ Alternatively, you can initialize pty-proxy explicitly in your shell config. Pla
     Run in *Nushell*:
 
     ```shell
-    mkdir ~/.local/share/atuin/
-    atuin pty-proxy init nu | save -f ~/.local/share/atuin/pty-proxy-init.nu
+    mkdir ~/.atuin/
+    atuin pty-proxy init nu | save -f ~/.atuin/pty-proxy-init.nu
     ```
 
     Add to `config.nu`, **before** the regular `atuin init`:
 
     ```shell
-    source ~/.local/share/atuin/pty-proxy-init.nu
+    source ~/.atuin/pty-proxy-init.nu
     ```
     Nushell's `source` command requires a static file path, so you must
     pre-generate the file.

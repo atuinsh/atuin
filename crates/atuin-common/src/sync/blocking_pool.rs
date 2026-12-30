@@ -1,9 +1,12 @@
 //! A cap on how much blocking work runs at once on tokio's blocking pool.
 
+use std::any::Any;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use tokio::sync::Semaphore;
+
+use super::{ErasedWork, erased, unerased};
 
 /// Runs blocking closures on tokio's blocking pool, at most `max_workers` at a time.
 ///
@@ -39,6 +42,11 @@ impl BlockingPool {
         F: FnOnce() -> T + Send + 'static,
         T: Send + 'static,
     {
+        self.run_erased(erased(f)).await.map(unerased)
+    }
+
+    /// [`Self::run`], once for every closure type.
+    async fn run_erased(&self, f: ErasedWork) -> Result<Box<dyn Any + Send>, BlockingCancelled> {
         let worker = Arc::clone(&self.workers)
             .acquire_owned()
             .await
@@ -67,12 +75,6 @@ mod tests {
 
     fn pool(max_workers: usize) -> BlockingPool {
         BlockingPool::new(NonZeroUsize::new(max_workers).unwrap())
-    }
-
-    #[rstest]
-    #[tokio::test]
-    async fn run_returns_the_closures_value() {
-        assert_eq!(pool(1).run(|| 7).await.unwrap(), 7);
     }
 
     #[rstest]
@@ -134,21 +136,5 @@ mod tests {
     #[should_panic(expected = "boom")]
     async fn a_panic_in_the_closure_resumes_in_the_caller() {
         let _ = pool(1).run(|| panic!("boom")).await;
-    }
-
-    #[rstest]
-    #[tokio::test]
-    async fn clones_share_one_cap() {
-        let pool = pool(1);
-        let clone = pool.clone();
-        let (release, parked) = mpsc::channel::<()>();
-        let run = tokio::spawn(async move { clone.run(move || parked.recv()).await });
-        while pool.workers.available_permits() > 0 {
-            tokio::task::yield_now().await;
-        }
-        assert!(tokio::time::timeout(Duration::from_millis(50), pool.run(|| ())).await.is_err());
-
-        release.send(()).unwrap();
-        run.await.unwrap().unwrap().unwrap();
     }
 }

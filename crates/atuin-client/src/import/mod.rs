@@ -10,6 +10,7 @@ use crate::history::History;
 
 pub mod bash;
 pub mod fish;
+pub mod mcfly;
 pub mod nu;
 pub mod nu_histdb;
 pub mod powershell;
@@ -73,7 +74,7 @@ fn get_histpath<D>(def: D) -> Result<PathBuf>
 where
     D: FnOnce() -> Result<PathBuf>,
 {
-    if let Ok(p) = std::env::var("HISTFILE") {
+    if let Ok(p) = atuin_common::env::var("HISTFILE") {
         Ok(PathBuf::from(p))
     } else {
         def()

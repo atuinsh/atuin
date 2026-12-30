@@ -1,0 +1,57 @@
+{"type":"metadata","protocol_version":"1.5","created_at":1795600000000,"min_protocol_version":"1.5"}
+{"type":"environment.set_binding","environmentId":"local","agentId":"main","time":1795600001000}
+{"type":"permission.set_mode","agentId":"main","mode":"auto","time":1795600002000}
+{"type":"turn.prompt","agentId":"main","input":[{"type":"text","text":"Why does `cargo test` fail in calc?"}],"origin":{"kind":"user"},"promptId":"msg_p0","turnId":0,"trigger":"normal","time":1795600003000}
+{"type":"context.append_message","agentId":"main","message":{"role":"user","content":[{"type":"text","text":"Why does `cargo test` fail in calc?"}],"toolCalls":[],"id":"msg_p0","origin":{"kind":"user"}},"time":1795600004000}
+{"type":"context.append_message","agentId":"main","message":{"role":"user","content":[{"type":"text","text":"<system-reminder>\nToday's date is 2026-11-25.\n</system-reminder>"}],"toolCalls":[],"origin":{"kind":"injection","variant":"date_change"}},"time":1795600005000}
+{"type":"context.append_loop_event","agentId":"main","event":{"type":"step.begin","uuid":"aaaaaaaa-0000-4000-8000-0000000001s1","turnId":"0","step":1},"time":1795600006000}
+{"type":"llm.request","agentId":"main","kind":"loop","provider":"anthropic","model":"claude-opus-5-5","modelAlias":"router/claude-opus-5-5","messageCount":3,"turnStep":"0.1","time":1795600007000}
+{"type":"usage.record","agentId":"main","model":"router/claude-opus-5-5","usage":{"inputOther":10,"output":20,"inputCacheRead":300,"inputCacheCreation":40},"usageScope":"turn","time":1795600008000}
+{"type":"context.append_loop_event","agentId":"main","event":{"type":"content.part","uuid":"aaaaaaaa-0000-4000-8000-0000000001p0","turnId":"0","step":1,"stepUuid":"aaaaaaaa-0000-4000-8000-0000000001s1","part":{"type":"think","think":"The test output will say.","encrypted":"AAAA"}},"time":1795600009000}
+{"type":"context.append_loop_event","agentId":"main","event":{"type":"content.part","uuid":"aaaaaaaa-0000-4000-8000-0000000001p1","turnId":"0","step":1,"stepUuid":"aaaaaaaa-0000-4000-8000-0000000001s1","part":{"type":"text","text":"I'll run the tests."}},"time":1795600010000}
+{"type":"context.append_loop_event","agentId":"main","event":{"type":"tool.call","uuid":"aaaaaaaa-0000-4000-8000-0000000001c0","turnId":"0","step":1,"stepUuid":"aaaaaaaa-0000-4000-8000-0000000001s1","toolCallId":"toolu_01","name":"Bash","args":{"command":"cargo test","cwd":"/work/calc"},"display":{"kind":"command"}},"time":1795600011000}
+{"type":"context.append_loop_event","agentId":"main","event":{"type":"tool.result","parentUuid":"aaaaaaaa-0000-4000-8000-0000000001c0","toolCallId":"toolu_01","result":{"output":"test add ... FAILED\nexpected 4, got 5","durationMs":12,"isError":true}},"time":1795600012000}
+{"type":"context.append_loop_event","agentId":"main","event":{"type":"step.end","uuid":"aaaaaaaa-0000-4000-8000-0000000001s1","turnId":"0","step":1,"finishReason":"tool_use","usage":{"inputOther":10,"output":20,"inputCacheRead":300,"inputCacheCreation":40},"messageId":"msg_aaaaaaaa"},"time":1795600013000}
+{"type":"context.append_loop_event","agentId":"main","event":{"type":"step.begin","uuid":"aaaaaaaa-0000-4000-8000-0000000002s2","turnId":"0","step":2},"time":1795600014000}
+{"type":"llm.request","agentId":"main","kind":"loop","provider":"anthropic","model":"claude-opus-5-5","modelAlias":"router/claude-opus-5-5","messageCount":3,"turnStep":"0.2","time":1795600015000}
+{"type":"usage.record","agentId":"main","model":"router/claude-opus-5-5","usage":{"inputOther":5,"output":30,"inputCacheRead":340,"inputCacheCreation":0},"usageScope":"turn","time":1795600016000}
+{"type":"context.append_loop_event","agentId":"main","event":{"type":"content.part","uuid":"aaaaaaaa-0000-4000-8000-0000000002p0","turnId":"0","step":2,"stepUuid":"aaaaaaaa-0000-4000-8000-0000000002s2","part":{"type":"text","text":"`add` adds one too many: it returns `a + b + 1`."}},"time":1795600017000}
+{"type":"context.append_loop_event","agentId":"main","event":{"type":"step.end","uuid":"aaaaaaaa-0000-4000-8000-0000000002s2","turnId":"0","step":2,"finishReason":"end_turn","usage":{"inputOther":5,"output":30,"inputCacheRead":340,"inputCacheCreation":0},"messageId":"msg_aaaaaaaa"},"time":1795600018000}
+{"type":"turn.ended","agentId":"main","turnId":0,"reason":"completed","durationMs":5000,"time":1795600019000}
+{"type":"prompt.completed","agentId":"main","promptId":"msg_p0","reason":"completed","time":1795600020000}
+{"type":"turn.prompt","agentId":"main","input":[{"type":"text","text":"Fix it by rewriting the whole file"}],"origin":{"kind":"user"},"promptId":"msg_p1","turnId":1,"trigger":"normal","time":1795600021000}
+{"type":"context.append_message","agentId":"main","message":{"role":"user","content":[{"type":"text","text":"Fix it by rewriting the whole file"}],"toolCalls":[],"id":"msg_p1","origin":{"kind":"user"}},"time":1795600022000}
+{"type":"context.append_loop_event","agentId":"main","event":{"type":"step.begin","uuid":"bbbbbbbb-0000-4000-8000-0000000001s1","turnId":"1","step":1},"time":1795600023000}
+{"type":"llm.request","agentId":"main","kind":"loop","provider":"anthropic","model":"claude-opus-5-5","modelAlias":"router/claude-opus-5-5","messageCount":3,"turnStep":"1.1","time":1795600024000}
+{"type":"usage.record","agentId":"main","model":"router/claude-opus-5-5","usage":{"inputOther":3,"output":10,"inputCacheRead":380,"inputCacheCreation":0},"usageScope":"turn","time":1795600025000}
+{"type":"context.append_loop_event","agentId":"main","event":{"type":"content.part","uuid":"bbbbbbbb-0000-4000-8000-0000000001p0","turnId":"1","step":1,"stepUuid":"bbbbbbbb-0000-4000-8000-0000000001s1","part":{"type":"text","text":"Rewriting `src/lib.rs`."}},"time":1795600026000}
+{"type":"context.append_loop_event","agentId":"main","event":{"type":"step.end","uuid":"bbbbbbbb-0000-4000-8000-0000000001s1","turnId":"1","step":1,"finishReason":"end_turn","usage":{"inputOther":3,"output":10,"inputCacheRead":380,"inputCacheCreation":0},"messageId":"msg_bbbbbbbb"},"time":1795600027000}
+{"type":"turn.ended","agentId":"main","turnId":1,"reason":"completed","durationMs":5000,"time":1795600028000}
+{"type":"prompt.completed","agentId":"main","promptId":"msg_p1","reason":"completed","time":1795600029000}
+{"type":"agent.switched","agentId":"main","branch":"b1","reason":"undo","base":{"branch":"main","line":21},"turns":1,"legacyUndoLine":32,"time":1795600030000}
+{"type":"context.undo","agentId":"main","count":1,"time":1795600031000}
+{"type":"context.undone","agentId":"main","turns":1,"fromTurnId":1,"time":1795600032000}
+{"type":"turn.prompt","agentId":"main","input":[{"type":"text","text":"Fix just the `add` function"}],"origin":{"kind":"user"},"promptId":"msg_p2","turnId":2,"trigger":"normal","time":1795600033000}
+{"type":"context.append_message","agentId":"main","message":{"role":"user","content":[{"type":"text","text":"Fix just the `add` function"}],"toolCalls":[],"id":"msg_p2","origin":{"kind":"user"}},"time":1795600034000}
+{"type":"context.append_loop_event","agentId":"main","event":{"type":"step.begin","uuid":"cccccccc-0000-4000-8000-0000000001s1","turnId":"2","step":1},"time":1795600035000}
+{"type":"llm.request","agentId":"main","kind":"loop","provider":"anthropic","model":"claude-opus-5-5","modelAlias":"router/claude-opus-5-5","messageCount":3,"turnStep":"2.1","time":1795600036000}
+{"type":"usage.record","agentId":"main","model":"router/claude-opus-5-5","usage":{"inputOther":4,"output":25,"inputCacheRead":400,"inputCacheCreation":10},"usageScope":"turn","time":1795600037000}
+{"type":"context.append_loop_event","agentId":"main","event":{"type":"tool.call","uuid":"cccccccc-0000-4000-8000-0000000001c0","turnId":"2","step":1,"stepUuid":"cccccccc-0000-4000-8000-0000000001s1","toolCallId":"toolu_02","name":"Edit","args":{"path":"src/lib.rs","old_string":"a + b + 1","new_string":"a + b"},"display":{"kind":"command"}},"time":1795600038000}
+{"type":"context.append_loop_event","agentId":"main","event":{"type":"tool.result","parentUuid":"cccccccc-0000-4000-8000-0000000001c0","toolCallId":"toolu_02","result":{"output":"Edited src/lib.rs","durationMs":12}},"time":1795600039000}
+{"type":"context.append_loop_event","agentId":"main","event":{"type":"step.end","uuid":"cccccccc-0000-4000-8000-0000000001s1","turnId":"2","step":1,"finishReason":"tool_use","usage":{"inputOther":4,"output":25,"inputCacheRead":400,"inputCacheCreation":10},"messageId":"msg_cccccccc"},"time":1795600040000}
+{"type":"context.append_loop_event","agentId":"main","event":{"type":"step.begin","uuid":"cccccccc-0000-4000-8000-0000000002s2","turnId":"2","step":2},"time":1795600041000}
+{"type":"llm.request","agentId":"main","kind":"loop","provider":"anthropic","model":"claude-opus-5-5","modelAlias":"router/claude-opus-5-5","messageCount":3,"turnStep":"2.2","time":1795600042000}
+{"type":"usage.record","agentId":"main","model":"router/claude-opus-5-5","usage":{"inputOther":2,"output":12,"inputCacheRead":420,"inputCacheCreation":0},"usageScope":"turn","time":1795600043000}
+{"type":"context.append_loop_event","agentId":"main","event":{"type":"content.part","uuid":"cccccccc-0000-4000-8000-0000000002p0","turnId":"2","step":2,"stepUuid":"cccccccc-0000-4000-8000-0000000002s2","part":{"type":"text","text":"Fixed: `add` now returns `a + b`."}},"time":1795600044000}
+{"type":"context.append_loop_event","agentId":"main","event":{"type":"step.end","uuid":"cccccccc-0000-4000-8000-0000000002s2","turnId":"2","step":2,"finishReason":"end_turn","usage":{"inputOther":2,"output":12,"inputCacheRead":420,"inputCacheCreation":0},"messageId":"msg_cccccccc"},"time":1795600045000}
+{"type":"turn.ended","agentId":"main","turnId":2,"reason":"completed","durationMs":5000,"time":1795600046000}
+{"type":"prompt.completed","agentId":"main","promptId":"msg_p2","reason":"completed","time":1795600047000}
+{"type":"full_compaction.begin","agentId":"main","source":"auto","time":1795600048000}
+{"type":"context.apply_compaction","agentId":"main","summary":"The user asked why calc's tests failed; `add` returned a + b + 1, and it was fixed.","contextSummary":"The conversation so far has been compacted.","compactedCount":9,"tokensBefore":900,"tokensAfter":80,"wireLines":{"start":1,"end":49},"time":1795600049000}
+{"type":"full_compaction.complete","agentId":"main","time":1795600050000}
+{"type":"turn.prompt","agentId":"main","input":[{"type":"text","text":"Run the tests again"}],"origin":{"kind":"user"},"promptId":"msg_p3","turnId":3,"trigger":"normal","time":1795600051000}
+{"type":"context.append_message","agentId":"main","message":{"role":"user","content":[{"type":"text","text":"Run the tests again"}],"toolCalls":[],"id":"msg_p3","origin":{"kind":"user"}},"time":1795600052000}
+{"type":"context.append_loop_event","agentId":"main","event":{"type":"step.begin","uuid":"dddddddd-0000-4000-8000-0000000001s1","turnId":"3","step":1},"time":1795600053000}
+{"type":"context.append_loop_event","agentId":"main","event":{"type":"step.end","uuid":"dddddddd-0000-4000-8000-0000000001s1","turnId":"3","step":1,"finishReason":"error"},"time":1795600054000}
+{"type":"turn.ended","agentId":"main","turnId":3,"reason":"failed","durationMs":5000,"time":1795600055000,"error":{"code":"provider.api_error","message":"Context window is full.","retryable":false}}
+{"type":"prompt.completed","agentId":"main","promptId":"msg_p3","reason":"failed","time":1795600056000}

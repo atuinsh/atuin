@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
-use time::OffsetDateTime;
+use jiff::Timestamp;
 
 use crate::harnesstools::note::{Part, render, tool_note};
 use crate::harnesstools::session::{Content, Role, StopReason, ToolCallId, Usage};
@@ -16,10 +16,12 @@ pub struct RehydrateMessage {
     /// back verbatim so re-capturing the rehydrated transcript dedups against the synced rows.
     pub source_id: String,
     pub parent_source_id: Option<String>,
-    pub timestamp: OffsetDateTime,
+    pub timestamp: Timestamp,
     pub role: Role,
     pub content: Vec<Content>,
     pub model: Option<String>,
+    /// Who served `model`, when capture knows.
+    pub provider: Option<String>,
     pub usage: Option<Usage>,
     pub stop_reason: Option<StopReason>,
     pub turn_id: Option<String>,
@@ -37,7 +39,7 @@ pub struct RehydrateSession {
     pub original_cwd: Option<PathBuf>,
     pub git_branch: Option<String>,
     pub model: Option<String>,
-    pub started_at: OffsetDateTime,
+    pub started_at: Timestamp,
     pub messages: Vec<RehydrateMessage>,
     /// Set on a fork ([`crate::harnesstools::fork`]): the session it was forked from, which the
     /// writer links it to the way its harness links a fork of its own.
@@ -56,6 +58,24 @@ pub struct ForkOf {
     pub path: Option<PathBuf>,
 }
 
+/// A session written out by [`Harness::rehydrate`](crate::harnesstools::Harness::rehydrate).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Rehydrated {
+    /// Where it went, as [`Harness::locate`](crate::harnesstools::Harness::locate) finds it.
+    pub path: PathBuf,
+    /// What the writer had to leave out for the harness to take it, for the user to read beside
+    /// the status line: `trimmed 11 tool outputs to fit Hermes's 5 MiB import limit`.
+    pub note: Option<String>,
+}
+
+impl Rehydrated {
+    /// Written out whole, at `path`.
+    #[must_use]
+    pub const fn at(path: PathBuf) -> Self {
+        Self { path, note: None }
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum RehydrateError {
     #[error("{0} sessions can't be rehydrated")]
@@ -70,18 +90,19 @@ pub enum RehydrateError {
     Io(#[from] std::io::Error),
 }
 
-/// What a restored tool result says when capture kept no output (it keeps none now): the formats
-/// all want some output for a result, and an empty one would tell the model the tool printed
-/// nothing.
+/// What a restored tool result says when capture kept no output (`threads.capture_tools` off, a policy
+/// withheld it, or it was over the size limit): the formats all want some output for a result, and
+/// an empty one would tell the model the tool printed nothing.
 pub const UNCAPTURED_OUTPUT: &str = "(output not captured)";
 
 /// How a writer lays out the calls [`flatten_uncaptured_calls`] turns into notes.
 pub enum Flatten<'f> {
     /// Every run of assistant rows holding such a call (the rows between two the writer sends as
-    /// something else: a prompt, a result it keeps) is merged into the run's first row, its text
+    /// something else: a prompt, a result it keeps) is merged into the run's last row, its text
     /// and notes rendered as one text, so the run stays one assistant message once the results
-    /// between its rows are dropped. For formats that write every row under its source id, and
-    /// whose harnesses send consecutive assistant rows as separate messages (Claude Code, pi).
+    /// between its rows are dropped, and its tip keeps its id: what goes on from it elsewhere
+    /// follows the same row it does here. For formats that write every row under its source id,
+    /// and whose harnesses send consecutive assistant rows as separate messages (Claude Code, pi).
     Runs,
     /// Each call's note joins the text of the latest assistant row before it that `host` takes
     /// (given the host and the call's row), with nothing but reasoning, empty rows or other
@@ -95,7 +116,48 @@ pub enum Flatten<'f> {
     },
 }
 
-/// A tool call capture kept without its input: capture now syncs a call's name only.
+/// `rows` with none before its parent, otherwise in the order given. Sync stores rows in
+/// timestamp order, and a continuation from a machine whose clock is behind sorts before the
+/// rows it follows: a harness whose log is linear (Codex, opencode, Copilot) would then resume
+/// from an older reply. Each row follows the row it names, so a row whose parent comes later
+/// waits for it, and comes right after it, its own followers after that; rows naming no parent,
+/// or one not among `rows`, keep their place. Nothing is dropped: rows that wait for each other
+/// (which capture never produces) come last, in the order given.
+#[must_use]
+pub fn parent_order(rows: Vec<RehydrateMessage>) -> Vec<RehydrateMessage> {
+    let ids: HashSet<String> = rows.iter().map(|m| m.source_id.clone()).collect();
+    let mut emitted: HashSet<String> = HashSet::with_capacity(rows.len());
+    // Rows waiting for their parent, by its id, each with its place in `rows`.
+    let mut waiting: HashMap<String, Vec<(usize, RehydrateMessage)>> = HashMap::new();
+    let mut ordered = Vec::with_capacity(rows.len());
+
+    for (place, row) in rows.into_iter().enumerate() {
+        let later_parent = row
+            .parent_source_id
+            .as_ref()
+            .filter(|p| **p != row.source_id && ids.contains(*p) && !emitted.contains(*p));
+        if let Some(parent) = later_parent {
+            waiting.entry(parent.clone()).or_default().push((place, row));
+            continue;
+        }
+        let mut ready = vec![row];
+        while let Some(row) = ready.pop() {
+            emitted.insert(row.source_id.clone());
+            if let Some(followers) = waiting.remove(&row.source_id) {
+                ready.extend(followers.into_iter().rev().map(|(_, row)| row));
+            }
+            ordered.push(row);
+        }
+    }
+
+    let mut stuck: Vec<(usize, RehydrateMessage)> = waiting.into_values().flatten().collect();
+    stuck.sort_by_key(|(place, _)| *place);
+    ordered.extend(stuck.into_iter().map(|(_, row)| row));
+    ordered
+}
+
+/// A tool call capture kept without its input (`threads.capture_tools` off, a policy withheld it, or it
+/// was over the size limit): only its name is synced.
 #[must_use]
 pub fn is_uncaptured(content: &Content) -> bool {
     matches!(content, Content::ToolUse(call) if call.input.is_null())
@@ -103,11 +165,11 @@ pub fn is_uncaptured(content: &Content) -> bool {
 
 /// `messages` with every tool call captured without its input turned into a note in the text of
 /// its assistant turn ([`tool_note`]: `[ran a shell command]`, the same one several times in a
-/// row counted, `×3`), and its result dropped.
+/// row counted, `×3`), and its result (and any patch of it) dropped.
 ///
 /// No harness's API takes a call without its input (Claude's `tool_use.input` must be an object,
 /// a Codex `function_call`'s `arguments` a JSON string, ...), and one made up would tell the model
-/// it called a tool on nothing. Calls kept with their input (older records) stay calls.
+/// it called a tool on nothing. Calls kept with their input stay calls.
 ///
 /// Rows keep their source ids: a row whose content changed reads back under its own id, which
 /// capture already holds, so re-capturing the transcript pushes nothing for it; a row merged away
@@ -118,6 +180,22 @@ pub fn flatten_uncaptured_calls(
     messages: &[RehydrateMessage],
     how: &Flatten<'_>,
 ) -> Vec<RehydrateMessage> {
+    flatten(messages, how).0
+}
+
+/// [`flatten_uncaptured_calls`] with [`Flatten::Runs`], and each row of a merged run before its
+/// last, by source id, with that last row's, which holds what the row said.
+#[must_use]
+pub fn merge_uncaptured_runs(
+    messages: &[RehydrateMessage],
+) -> (Vec<RehydrateMessage>, HashMap<String, String>) {
+    flatten(messages, &Flatten::Runs)
+}
+
+fn flatten(
+    messages: &[RehydrateMessage],
+    how: &Flatten<'_>,
+) -> (Vec<RehydrateMessage>, HashMap<String, String>) {
     let calls: HashSet<ToolCallId> = messages
         .iter()
         .filter(|m| m.role == Role::Assistant)
@@ -128,17 +206,22 @@ pub fn flatten_uncaptured_calls(
         })
         .collect();
     let mut rows = messages.to_vec();
+    let mut hosts = HashMap::new();
     if calls.is_empty() {
-        return rows;
+        return (rows, hosts);
     }
     for row in &mut rows {
-        row.content.retain(|c| !matches!(c, Content::ToolResult(r) if calls.contains(&r.call)));
+        row.content.retain(|c| match c {
+            Content::ToolResult(r) => !calls.contains(&r.call),
+            Content::Patch(p) => !calls.contains(&p.call),
+            _ => true,
+        });
     }
     match how {
-        Flatten::Runs => merge_runs(&mut rows),
+        Flatten::Runs => merge_runs(&mut rows, &mut hosts),
         Flatten::Notes { host, own } => join_notes(&mut rows, host, own),
     }
-    rows
+    (rows, hosts)
 }
 
 /// A piece of a flattened row: text or a note (rendered together), or content kept as it is.
@@ -188,7 +271,7 @@ fn failed(m: &RehydrateMessage) -> bool {
 }
 
 /// [`Flatten::Runs`].
-fn merge_runs(rows: &mut [RehydrateMessage]) {
+fn merge_runs(rows: &mut [RehydrateMessage], hosts: &mut HashMap<String, String>) {
     let mut at = 0;
     while at < rows.len() {
         if rows[at].role != Role::Assistant {
@@ -201,13 +284,13 @@ fn merge_runs(rows: &mut [RehydrateMessage]) {
             .map_or(rows.len(), |n| at + n);
         let run = &mut rows[at..end];
         if run.iter().any(|m| m.content.iter().any(is_uncaptured)) {
-            merge_run(run);
+            merge_run(run, hosts);
         }
         at = end;
     }
 }
 
-fn merge_run(run: &mut [RehydrateMessage]) {
+fn merge_run(run: &mut [RehydrateMessage], hosts: &mut HashMap<String, String>) {
     // A failed call's row stays where it is (the harnesses leave those out of what they send the
     // model), its calls flattened in place: merged, its error would fail the whole turn.
     for row in run.iter_mut().filter(|m| m.role == Role::Assistant && failed(m)) {
@@ -215,10 +298,9 @@ fn merge_run(run: &mut [RehydrateMessage]) {
     }
     let merged: Vec<usize> =
         (0..run.len()).filter(|&i| run[i].role == Role::Assistant && !failed(&run[i])).collect();
-    let (Some(&host), Some(&last)) = (merged.first(), merged.last()) else {
+    let Some(&host) = merged.last() else {
         return;
     };
-    let last_stop = run[last].stop_reason.clone();
     let mut all = Vec::new();
     for &i in &merged {
         // Neither writer keeps reasoning (capture keeps only that there was some): left in, it
@@ -226,14 +308,16 @@ fn merge_run(run: &mut [RehydrateMessage]) {
         let content = std::mem::take(&mut run[i].content);
         all.extend(pieces(content.into_iter().filter(|c| !is_reasoning(c)).collect()));
     }
+    for row in &run[..host] {
+        hosts.insert(row.source_id.clone(), run[host].source_id.clone());
+    }
     let host = &mut run[host];
     host.content = assemble(all);
     // The turn ends as its last row did, but not on a call it no longer makes.
     let calls = host.content.iter().any(|c| matches!(c, Content::ToolUse(_)));
-    host.stop_reason = match last_stop {
-        Some(StopReason::ToolUse) if !calls => Some(StopReason::EndTurn),
-        other => other,
-    };
+    if host.stop_reason == Some(StopReason::ToolUse) && !calls {
+        host.stop_reason = Some(StopReason::EndTurn);
+    }
 }
 
 /// [`Flatten::Notes`].
@@ -403,7 +487,8 @@ pub(crate) fn break_line_cycles(lines: &mut [serde_json::Value], id_key: &str, l
 
 /// The field of a written line recording the synced rows its writer wrote no line for (merged
 /// into another by [`flatten_uncaptured_calls`], or with nothing the format can carry), each with
-/// the line it went into: `"atuinMerged": {"<row>": "<line>"}`, the line being the row's nearest
+/// the line it went into: `"atuinMerged": {"<row>": "<line>"}`, the line being the last of the
+/// row's merged run, which holds what it said ([`merge_uncaptured_runs`]), else the row's nearest
 /// written ancestor (Claude Code, pi; `""` for a row before any line, which a row hanging from it
 /// then hangs from too), or the written row before it (Codex, whose rows are placed by number).
 ///
@@ -444,15 +529,24 @@ pub(crate) mod testing {
     use super::*;
     use crate::harnesstools::session::{ToolResult, ToolUse};
 
-    /// `content` of a `role` row as capture syncs it (the daemon's `sanitize_message`): calls
-    /// without their input, results without their output, reasoning as a marker, text only of
-    /// what the user or the model said, nothing kept raw.
+    /// `content` of a `role` row as capture syncs it with `threads.capture_tools` off (the daemon's
+    /// `sanitize`): calls without their input, results without their output, no patches,
+    /// reasoning as a marker, text only of what the user or the model said, nothing kept raw.
     pub fn sanitize(role: &Role, content: &[Content]) -> Vec<Content> {
+        sanitize_as(role, content, false)
+    }
+
+    /// [`sanitize`], keeping tool inputs, outputs and patches when `tools` (`threads.capture_tools`
+    /// on, the default).
+    pub fn sanitize_as(role: &Role, content: &[Content], tools: bool) -> Vec<Content> {
         let conversation = matches!(role, Role::User | Role::Assistant);
         content
             .iter()
             .filter_map(|c| match c {
                 Content::Text(_) if conversation => Some(c.clone()),
+                Content::ToolUse(_) | Content::ToolResult(_) | Content::Patch(_) if tools => {
+                    Some(c.clone())
+                }
                 Content::ToolUse(call) => Some(Content::ToolUse(ToolUse {
                     input: serde_json::Value::Null,
                     ..call.clone()
@@ -465,15 +559,22 @@ pub(crate) mod testing {
                 Content::Summary(_) | Content::Error(_) | Content::ReasoningSummary { .. } => {
                     Some(c.clone())
                 }
-                Content::Text(_) | Content::Other(_) => None,
+                Content::Text(_) | Content::Other(_) | Content::Patch(_) | Content::Unknown(_) => {
+                    None
+                }
             })
             .collect()
     }
 
     /// `rows` as capture syncs them (see [`sanitize`]).
-    pub fn synced(mut rows: Vec<RehydrateMessage>) -> Vec<RehydrateMessage> {
+    pub fn synced(rows: Vec<RehydrateMessage>) -> Vec<RehydrateMessage> {
+        synced_as(rows, false)
+    }
+
+    /// `rows` as capture syncs them, keeping tool payloads when `tools` (see [`sanitize_as`]).
+    pub fn synced_as(mut rows: Vec<RehydrateMessage>, tools: bool) -> Vec<RehydrateMessage> {
         for row in &mut rows {
-            row.content = sanitize(&row.role, &row.content);
+            row.content = sanitize_as(&row.role, &row.content, tools);
         }
         rows
     }

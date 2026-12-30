@@ -1,18 +1,18 @@
-use std::env;
 use std::sync::LazyLock;
 
 use atuin_common::filter::OrFilter;
 use atuin_common::rmp::decode::{self, Bytes, DecodeError};
 use atuin_common::rmp::encode::{self, ByteBuf, EncodeError};
 use atuin_common::secrets::contains_secret;
-use atuin_common::time::OffsetDateTimeExt;
+use atuin_common::string::NonNulStr;
+use atuin_common::time::TimestampExt;
 use atuin_common::utils::{normalize_optional_string, uuid_v7};
 use atuin_domain::record::{CmdOrigin, DecryptedData, UNKNOWN_USER};
 use easy_cast::Conv;
 use eyre::Result;
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use thiserror;
-use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::settings::Settings;
@@ -21,12 +21,27 @@ pub(crate) mod builder;
 pub mod capture;
 pub mod store;
 
+pub use builder::HistoryImported;
 pub use capture::CommandCapture;
 
 /// Known AI agent author values. Used by [`History::is_agent`] to guess who ran a command when the
 /// entry does not state it, and so when matching against [`AuthorPattern::AllAgent`] and
 /// [`AuthorPattern::AllUser`].
-pub const KNOWN_AGENTS: &[&str] = &["claude-code", "codex", "copilot", "opencode", "pi"];
+pub const KNOWN_AGENTS: &[&str] = &[
+    "amp",
+    "antigravity",
+    "claude-code",
+    "codex",
+    "copilot",
+    "grok",
+    "hermes",
+    "kimi",
+    "kiro",
+    "omp",
+    "opencode",
+    "pi",
+    "vibe",
+];
 
 /// The spelling of [`AuthorPattern::AllUser`] on the command line and in the MCP tool schema.
 pub const AUTHOR_FILTER_ALL_USER: &str = "$all-user";
@@ -46,7 +61,10 @@ pub fn is_known_agent(author: &str) -> bool {
 /// kind, and [`History::is_agent`] falls back to inspecting the author name. A stored value we
 /// don't recognise (written by a future version with more kinds) decodes as "not stated" too:
 /// [`Self::from_repr`] returns `None` rather than an error.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, clap::ValueEnum, strum_macros::FromRepr)]
+#[derive(
+    Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, clap::ValueEnum, strum_macros::FromRepr,
+)]
+#[serde(rename_all = "lowercase")]
 #[repr(u8)]
 pub enum AuthorKind {
     /// A human ran this command.
@@ -68,7 +86,7 @@ impl AuthorKind {
     /// The kind stated by the invoking integration's environment (`ATUIN_HISTORY_AUTHOR_KIND`).
     #[must_use]
     pub fn probe_current() -> Option<Self> {
-        let value = env::var(HISTORY_AUTHOR_KIND_ENV).ok()?;
+        let value = atuin_common::env::var(HISTORY_AUTHOR_KIND_ENV).ok()?;
         clap::ValueEnum::from_str(&value, true).ok()
     }
 }
@@ -117,6 +135,14 @@ pub fn all_user_author_filter() -> OrFilter<&'static [AuthorPattern]> {
     FILTER.as_slice_filter()
 }
 
+/// An author filter that only allows agent commands (i.e., [`AuthorPattern::AllAgent`]).
+pub fn all_agent_author_filter() -> OrFilter<&'static [AuthorPattern]> {
+    static FILTER: LazyLock<OrFilter<Vec<AuthorPattern>>> = LazyLock::new(|| {
+        OrFilter::from_list(vec![AuthorPattern::AllAgent]).expect("the vector is not empty")
+    });
+    FILTER.as_slice_filter()
+}
+
 const HISTORY_AUTHOR_ENV: &str = "ATUIN_HISTORY_AUTHOR";
 const HISTORY_AUTHOR_KIND_ENV: &str = "ATUIN_HISTORY_AUTHOR_KIND";
 const HISTORY_INTENT_ENV: &str = "ATUIN_HISTORY_INTENT";
@@ -124,7 +150,7 @@ const HISTORY_INTENT_ENV: &str = "ATUIN_HISTORY_INTENT";
 /// The author identity exported by the invoking integration (`ATUIN_HISTORY_AUTHOR`).
 #[must_use]
 pub fn probe_author() -> Option<String> {
-    normalize_optional_string(env::var(HISTORY_AUTHOR_ENV).ok())
+    normalize_optional_string(atuin_common::env::var(HISTORY_AUTHOR_ENV).ok())
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd, derive_more::Display)]
@@ -183,7 +209,7 @@ impl Version {
     }
 }
 
-/// Number of fields [`History::serialize`] writes.
+/// Number of fields [`History::encode_record`] writes.
 ///
 /// This is deliberately not [`Version::min_fields`]: fields appended to the latest version grow
 /// this count, while `min_fields` stays at the 12 fields V2 launched with so that entries written
@@ -296,6 +322,39 @@ impl HistoryId {
     }
 }
 
+/// The ID and start time of a shell [session](History::session).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShellSession {
+    pub id: Uuid,
+    pub start: Timestamp,
+}
+
+impl ShellSession {
+    /// Parse a UUIDv7 session ID.
+    #[must_use]
+    pub fn parse(session: &str) -> Option<Self> {
+        // A session id is not guaranteed to be one of our UUIDv7s: ATUIN_SESSION comes from the
+        // environment, and a stray value whose version nibble reads as v1/v6/v7 can carry a
+        // timestamp far outside the unix-nanos range. Treat such a session as having no start time
+        // rather than overflowing.
+        let id = Uuid::parse_str(session).ok()?;
+        let (seconds, nanos) = id.get_timestamp()?.to_unix();
+        let start = i64::try_from(seconds)
+            .ok()?
+            .checked_mul(1_000_000_000)?
+            .checked_add(i64::from(nanos))?;
+
+        let start = Timestamp::from_nanosecond(start.into()).ok()?;
+        Some(Self { id, start })
+    }
+
+    /// The [start](Self::start) time, represented as nanoseconds since the Unix epoch.
+    #[must_use]
+    pub fn start_unix_nanos(&self) -> i64 {
+        i64::conv(self.start.as_nanosecond())
+    }
+}
+
 /// Client-side history entry.
 ///
 /// Client stores data unencrypted, and only encrypts it before sending to the server.
@@ -307,17 +366,25 @@ impl HistoryId {
 //
 // ## Implementation Notes
 //
-// New fields must be added to `History::{serialize,deserialize}` in a backwards
+// New fields must be added to `History::{encode_record,decode_record}` in a backwards
 // compatible way (sensible defaults and careful `nfields` handling).
-#[derive(Debug, Clone, PartialEq, Eq)]
+//
+// The derived `Serialize` is the JSON that `atuin history list --style json` prints, and users'
+// scripts parse it. Adding a field is fine; be very, very careful renaming or retyping one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct History {
     /// A client-generated ID, used to identify the entry when syncing.
     ///
     /// Stored as `client_id` in the database.
     pub id: HistoryId,
     /// When the command was run.
-    pub timestamp: OffsetDateTime,
-    /// How long the command took to run.
+    pub timestamp: Timestamp,
+    /// How long the command took to run, in nanoseconds, or `-1` while it is running.
+    //
+    // TODO(markovejnovic): Make this an `Option<Duration>` so a running command is `None` rather
+    //                      than `-1`. The JSON from `atuin history list --style json` carries the
+    //                      `-1` too.
+    #[serde(rename = "duration_ns")]
     pub duration: i64,
     /// The exit code of the command.
     pub exit: i64,
@@ -328,13 +395,14 @@ pub struct History {
     /// The session ID, associated with a terminal session.
     pub session: String,
     /// The hostname of the machine the command was run on.
+    #[serde(rename = "hostname")]
     pub cmd_origin: CmdOrigin,
     /// Who wrote this command (human user or automation/agent identity).
     pub author: String,
     /// Optional rationale for why the command was executed.
     pub intent: Option<String>,
     /// Timestamp, which is set when the entry is deleted, allowing a soft delete.
-    pub deleted_at: Option<OffsetDateTime>,
+    pub deleted_at: Option<Timestamp>,
     /// The shell used to run the command.
     pub shell: Option<String>,
     /// Whether a human or an agent wrote this command, if whatever captured it said so.
@@ -351,6 +419,26 @@ pub struct HistoryStats {
     pub exits: Vec<(i64, i64)>,
     pub day_of_week: Vec<(String, i64)>,
     pub duration_over_time: Vec<(String, i64)>,
+}
+
+/// The first command that an agent ran.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FirstAgentCommand {
+    pub author: String,
+    pub at: Timestamp,
+}
+
+/// How often a command ran, and when it first and last did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandRuns {
+    pub command: String,
+    pub runs: u32,
+    /// How many of the runs exited non-zero, not counting the `-1` of a run whose exit is unknown.
+    pub failures: u32,
+    pub first: Timestamp,
+    pub last: Timestamp,
+    /// A directory the command ran in.
+    pub cwd: String,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -384,7 +472,7 @@ impl<'a> From<DecodeError<'a>> for HistoryDeserializeError<'a> {
 impl History {
     #[allow(clippy::too_many_arguments)]
     fn new(
-        timestamp: OffsetDateTime,
+        timestamp: Timestamp,
         command: String,
         cwd: String,
         exit: i64,
@@ -393,19 +481,19 @@ impl History {
         cmd_origin: Option<CmdOrigin>,
         author: Option<String>,
         intent: Option<String>,
-        deleted_at: Option<OffsetDateTime>,
+        deleted_at: Option<Timestamp>,
         shell: Option<String>,
         author_kind: Option<AuthorKind>,
     ) -> Self {
         let session = session
-            .or_else(|| env::var("ATUIN_SESSION").ok())
+            .or_else(|| atuin_common::env::var("ATUIN_SESSION").ok())
             .unwrap_or_else(|| uuid_v7().as_simple().to_string());
         let cmd_origin = cmd_origin.unwrap_or_else(CmdOrigin::probe_current);
         let author = normalize_optional_string(author)
-            .or_else(|| normalize_optional_string(env::var(HISTORY_AUTHOR_ENV).ok()))
+            .or_else(|| normalize_optional_string(atuin_common::env::var(HISTORY_AUTHOR_ENV).ok()))
             .unwrap_or_else(|| cmd_origin.user().to_string());
         let intent = normalize_optional_string(intent)
-            .or_else(|| normalize_optional_string(env::var(HISTORY_INTENT_ENV).ok()));
+            .or_else(|| normalize_optional_string(atuin_common::env::var(HISTORY_INTENT_ENV).ok()));
         let shell = normalize_optional_string(shell);
 
         Self {
@@ -423,6 +511,15 @@ impl History {
             shell,
             author_kind,
         }
+    }
+
+    /// Whether the exit code, duration and directory all have the defaults that an importer gives
+    /// a command whose shell history didn't record them.
+    #[must_use]
+    pub fn has_import_defaults(&self) -> bool {
+        self.exit == HistoryImported::DEFAULT_EXIT
+            && self.duration == HistoryImported::DEFAULT_DURATION
+            && self.cwd == HistoryImported::UNKNOWN_CWD
     }
 
     /// Whether an AI agent, rather than a human, ran this command.
@@ -462,7 +559,7 @@ impl History {
     /// V2 is designed to allow new fields to be added without incrementing the version. V1 cannot
     /// accommodate this because its deserialization routine errors if more than 11 fields are
     /// provided.
-    pub fn serialize(&self) -> Result<DecryptedData, EncodeError> {
+    pub fn encode_record(&self) -> Result<DecryptedData, EncodeError> {
         let mut output = ByteBuf::new();
 
         // write the version
@@ -470,7 +567,7 @@ impl History {
         encode::write_array_len(&mut output, LATEST_SERIALIZED_FIELDS)?;
 
         encode::write_str(&mut output, &self.id.to_string())?;
-        encode::write_u64(&mut output, u64::conv(self.timestamp.unix_timestamp_nanos()))?;
+        encode::write_u64(&mut output, u64::conv(self.timestamp.as_nanosecond()))?;
         encode::write_sint(&mut output, self.duration)?;
         encode::write_sint(&mut output, self.exit)?;
         encode::write_str(&mut output, &self.command)?;
@@ -480,7 +577,7 @@ impl History {
 
         encode::write_optional(
             &mut output,
-            self.deleted_at.map(|d| u64::conv(d.unix_timestamp_nanos())),
+            self.deleted_at.map(|d| u64::conv(d.as_nanosecond())),
             encode::write_u64,
         )?;
         encode::write_str(&mut output, self.author.as_str())?;
@@ -494,7 +591,7 @@ impl History {
         Ok(DecryptedData(output.into_vec()))
     }
 
-    pub fn deserialize<'a>(
+    pub fn decode_record<'a>(
         bytes: &'a [u8],
         version: &'a str,
     ) -> std::result::Result<Self, HistoryDeserializeError<'a>> {
@@ -567,7 +664,7 @@ impl History {
 
         Ok(Self {
             id: id.parse().map_err(HistoryDeserializeError::MalformedHistoryId)?,
-            timestamp: OffsetDateTime::from_unix_nanos_u64(timestamp),
+            timestamp: Timestamp::from_unix_nanos_u64(timestamp),
             duration,
             exit,
             command,
@@ -576,7 +673,7 @@ impl History {
             author: author.unwrap_or_else(|| cmd_origin.user().to_string()),
             cmd_origin,
             intent,
-            deleted_at: deleted_at.map(OffsetDateTime::from_unix_nanos_u64),
+            deleted_at: deleted_at.map(Timestamp::from_unix_nanos_u64),
             shell,
             author_kind,
         })
@@ -591,7 +688,7 @@ impl History {
     /// use atuin_client::history::History;
     ///
     /// let history: History = History::import()
-    ///     .timestamp(time::OffsetDateTime::now_utc())
+    ///     .timestamp(jiff::Timestamp::now())
     ///     .command("ls -la")
     ///     .build()
     ///     .into();
@@ -602,7 +699,7 @@ impl History {
     /// use atuin_client::history::History;
     ///
     /// let history: History = History::import()
-    ///     .timestamp(time::OffsetDateTime::now_utc())
+    ///     .timestamp(jiff::Timestamp::now())
     ///     .command("ls -la")
     ///     .cwd("/home/user")
     ///     .exit(0)
@@ -638,7 +735,7 @@ impl History {
     /// use atuin_client::history::History;
     ///
     /// let history: History = History::capture()
-    ///     .timestamp(time::OffsetDateTime::now_utc())
+    ///     .timestamp(jiff::Timestamp::now())
     ///     .command("ls -la")
     ///     .cwd("/home/user")
     ///     .build()
@@ -652,7 +749,7 @@ impl History {
     ///
     /// // this will not compile because `cwd` is missing
     /// let history: History = History::capture()
-    ///     .timestamp(time::OffsetDateTime::now_utc())
+    ///     .timestamp(jiff::Timestamp::now())
     ///     .command("ls -la")
     ///     .build()
     ///     .into();
@@ -676,11 +773,11 @@ impl History {
     /// use atuin_client::history::History;
     ///
     /// let history: History = History::daemon()
-    ///     .timestamp(time::OffsetDateTime::now_utc())
+    ///     .timestamp(jiff::Timestamp::now())
     ///     .command("ls -la")
     ///     .cwd("/home/user")
     ///     .session("018deb6e8287781f9973ef40e0fde76b")
-    ///     .cmd_origin(atuin_domain::record::CmdOrigin::try_from("computer:ellie").unwrap())
+    ///     .cmd_origin("computer:ellie".parse::<atuin_domain::record::CmdOrigin>().unwrap())
     ///     .build()
     ///     .into();
     /// ```
@@ -692,7 +789,7 @@ impl History {
     ///
     /// // this will not compile because `hostname` is missing
     /// let history: History = History::daemon()
-    ///     .timestamp(time::OffsetDateTime::now_utc())
+    ///     .timestamp(jiff::Timestamp::now())
     ///     .command("ls -la")
     ///     .cwd("/home/user")
     ///     .session("018deb6e8287781f9973ef40e0fde76b")
@@ -712,7 +809,7 @@ impl History {
     ///
     /// // this will not compile because `id` field is missing
     /// let history: History = History::from_db()
-    ///     .timestamp(time::OffsetDateTime::now_utc())
+    ///     .timestamp(jiff::Timestamp::now())
     ///     .command("ls -la".to_string())
     ///     .cwd("/home/user".to_string())
     ///     .exit(0)
@@ -737,44 +834,103 @@ impl History {
 
     #[must_use]
     pub fn should_save(&self, settings: &Settings) -> bool {
+        self.should_save_with(settings, settings.secrets_filter)
+    }
+
+    #[must_use]
+    fn should_save_with(&self, settings: &Settings, secrets_filter: bool) -> bool {
         !(self.command.starts_with(' ')
             || self.command.is_empty()
             || settings.history_filter.is_match(&self.command)
             || settings.cwd_filter.is_match(&self.cwd)
-            || (settings.secrets_filter && contains_secret(&self.command)))
+            || (secrets_filter && contains_secret(&self.command)))
+    }
+
+    /// Normalize `self.command` for storage (per `settings.strip_trailing_whitespace`) and return
+    /// whether this entry should be saved according to `settings`.
+    ///
+    /// Drops commands containing a NUL byte, empty commands, leading-space commands, and anything
+    /// excluded by `history_filter`, `cwd_filter`, or `secrets_filter`.
+    #[must_use]
+    pub fn prepare_for_storage(&mut self, settings: &Settings) -> bool {
+        self.prepare_for_storage_with(
+            settings,
+            settings.secrets_filter,
+            settings.strip_trailing_whitespace,
+        )
+    }
+
+    /// Like [`Self::prepare_for_storage`], with explicit overrides for `secrets_filter` and
+    /// `strip_trailing_whitespace` (e.g. from an invoking shell whose environment differs from
+    /// the daemon's).
+    #[must_use]
+    pub fn prepare_for_storage_with(
+        &mut self,
+        settings: &Settings,
+        secrets_filter: bool,
+        strip_trailing_whitespace: bool,
+    ) -> bool {
+        let normalized_len =
+            normalize_command_for_storage_with(&self.command, strip_trailing_whitespace).len();
+        if normalized_len != self.command.len() {
+            self.command.truncate(normalized_len);
+        }
+
+        // A command containing a NUL byte could never have been executed by a shell
+        // (argv entries are C strings), so it can only come from a broken caller such
+        // as an agent hook. Drop it rather than committing garbage to history.
+        if let Err(err) = NonNulStr::new(&self.command) {
+            tracing::debug!("dropping command containing a NUL byte at index {}", err.index);
+            return false;
+        }
+
+        self.should_save_with(settings, secrets_filter)
+    }
+}
+
+/// Strip unescaped trailing spaces and tabs from `command` when `settings.strip_trailing_whitespace`
+/// is enabled.
+#[must_use]
+pub fn normalize_command_for_storage<'a>(command: &'a str, settings: &Settings) -> &'a str {
+    normalize_command_for_storage_with(command, settings.strip_trailing_whitespace)
+}
+
+#[must_use]
+fn normalize_command_for_storage_with(command: &str, strip_trailing_whitespace: bool) -> &str {
+    if !strip_trailing_whitespace {
+        return command;
+    }
+
+    let trimmed = command.trim_end_matches([' ', '\t']);
+    if trimmed.len() == command.len() {
+        return command;
+    }
+
+    let trailing_backslashes =
+        trimmed.as_bytes().iter().rev().take_while(|&&byte| byte == b'\\').count();
+
+    if trailing_backslashes % 2 == 1 {
+        command
+    } else {
+        trimmed
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use atuin_common::filter::OrFilter;
     use atuin_domain::record::CmdOrigin;
+    use jiff::Timestamp;
     use regex::RegexSet;
     use rstest::*;
-    use time::macros::datetime;
 
-    use super::{AuthorKind, AuthorPattern, History, all_user_author_filter, is_known_agent};
+    use super::{AuthorKind, History, ShellSession};
     use crate::history::Version;
     use crate::settings::Settings;
-
-    /// Whether an author filter permits `history`, mirroring the SQL that
-    /// [`apply_author_filter`](crate::database::OptFilters::authors) builds.
-    ///
-    /// There are only three ways a filter can admit an author, so each is one binary search rather
-    /// than a scan that reinterprets every element in turn. No guard against an author *named*
-    /// `$all-agent` is needed: such an author is an [`AuthorPattern::Name`], a different value from
-    /// [`AuthorPattern::AllAgent`].
-    fn author_matches_filters(history: &History, filters: OrFilter<&[AuthorPattern]>) -> bool {
-        // `contains` is true for an "all" filter, so that case needs no separate check.
-        filters.contains(&AuthorPattern::Name(history.author.clone()))
-            || (filters.contains(&AuthorPattern::AllUser) && !history.is_agent())
-            || (filters.contains(&AuthorPattern::AllAgent) && history.is_agent())
-    }
 
     fn entry(author: &str, origin: &str, author_kind: Option<AuthorKind>) -> History {
         #[allow(deprecated, reason = "the bare-hostname test case has no `:` separator")]
         History::import()
-            .timestamp(time::OffsetDateTime::now_utc())
+            .timestamp(jiff::Timestamp::now())
             .command("git status")
             .cmd_origin(CmdOrigin::parse_lenient(origin))
             .author(author)
@@ -807,7 +963,7 @@ mod tests {
         #[case] expected: bool,
     ) {
         let history: History = History::capture()
-            .timestamp(time::OffsetDateTime::now_utc())
+            .timestamp(jiff::Timestamp::now())
             .command(command)
             .cwd(cwd)
             .build()
@@ -850,7 +1006,7 @@ mod tests {
         #[case] expected: Option<AuthorKind>,
     ) {
         let history: History = History::capture()
-            .timestamp(time::OffsetDateTime::now_utc())
+            .timestamp(jiff::Timestamp::now())
             .command("git status")
             .cwd("/")
             .author(author)
@@ -859,34 +1015,6 @@ mod tests {
             .build()
             .into();
         assert_eq!(history.author_kind, expected);
-    }
-
-    #[rstest]
-    fn known_agents_include_pi() {
-        let agents = OrFilter::from_list(vec![AuthorPattern::AllAgent]).unwrap();
-        let users = OrFilter::from_list(vec![AuthorPattern::AllUser]).unwrap();
-        let pi = entry("pi", "raspberry:ellie", None);
-        let ellie = entry("ellie", "raspberry:ellie", None);
-
-        assert!(is_known_agent("pi"));
-        assert!(author_matches_filters(&pi, agents.as_slice_filter()));
-        assert!(!author_matches_filters(&pi, users.as_slice_filter()));
-        assert!(!author_matches_filters(&ellie, agents.as_slice_filter()));
-        assert!(author_matches_filters(&ellie, users.as_slice_filter()));
-    }
-
-    #[rstest]
-    fn an_all_author_filter_matches_everyone() {
-        let all = OrFilter::all();
-        assert!(author_matches_filters(&entry("pi", "raspberry:ellie", None), all));
-        assert!(author_matches_filters(&entry("ellie", "raspberry:ellie", None), all));
-    }
-
-    #[rstest]
-    fn the_all_user_filter_excludes_agents() {
-        let filter = all_user_author_filter();
-        assert!(!author_matches_filters(&entry("pi", "raspberry:ellie", None), filter));
-        assert!(author_matches_filters(&entry("ellie", "raspberry:ellie", None), filter));
     }
 
     /// An agent name is only evidence of an agent when it is not also the username: a user called
@@ -924,7 +1052,7 @@ mod tests {
         };
 
         let stripe_key: History = History::capture()
-            .timestamp(time::OffsetDateTime::now_utc())
+            .timestamp(jiff::Timestamp::now())
             .command("curl foo.com/bar?key=sk_test_1234567890abcdefghijklmnop")
             .cwd("/")
             .build()
@@ -936,13 +1064,13 @@ mod tests {
     #[rstest]
     #[case::basic(History {
         id: "66d16cbee7cd47538e5c5b8b44e9006e".parse().unwrap(),
-        timestamp: datetime!(2023-05-28 18:35:40.633872 +00:00),
+        timestamp: "2023-05-28T18:35:40.633872+00:00".parse::<Timestamp>().unwrap(),
         duration: 49_206_000,
         exit: 0,
         command: "git status".to_owned(),
         cwd: "/Users/conrad.ludgate/Documents/code/atuin".to_owned(),
         session: "b97d9a306f274473a203d2eba41f9457".to_owned(),
-        cmd_origin: CmdOrigin::try_from("fvfg936c0kpf:conrad.ludgate").unwrap(),
+        cmd_origin: "fvfg936c0kpf:conrad.ludgate".parse::<CmdOrigin>().unwrap(),
         author: "conrad.ludgate".to_owned(),
         intent: None,
         deleted_at: None,
@@ -951,28 +1079,28 @@ mod tests {
     })]
     #[case::deleted(History {
         id: "66d16cbee7cd47538e5c5b8b44e9006e".parse().unwrap(),
-        timestamp: datetime!(2023-05-28 18:35:40.633872 +00:00),
+        timestamp: "2023-05-28T18:35:40.633872+00:00".parse::<Timestamp>().unwrap(),
         duration: 49_206_000,
         exit: 0,
         command: "git status".to_owned(),
         cwd: "/Users/conrad.ludgate/Documents/code/atuin".to_owned(),
         session: "b97d9a306f274473a203d2eba41f9457".to_owned(),
-        cmd_origin: CmdOrigin::try_from("fvfg936c0kpf:conrad.ludgate").unwrap(),
+        cmd_origin: "fvfg936c0kpf:conrad.ludgate".parse::<CmdOrigin>().unwrap(),
         author: "conrad.ludgate".to_owned(),
         intent: None,
-        deleted_at: Some(datetime!(2023-11-19 20:18 +00:00)),
+        deleted_at: Some("2023-11-19T20:18:00+00:00".parse::<Timestamp>().unwrap()),
         shell: Some("bash".into()),
         author_kind: Some(AuthorKind::User),
     })]
     #[case::with_author_and_intent(History {
         id: "66d16cbee7cd47538e5c5b8b44e9006e".parse().unwrap(),
-        timestamp: datetime!(2023-05-28 18:35:40.633872 +00:00),
+        timestamp: "2023-05-28T18:35:40.633872+00:00".parse::<Timestamp>().unwrap(),
         duration: 49_206_000,
         exit: 0,
         command: "git status".to_owned(),
         cwd: "/Users/conrad.ludgate/Documents/code/atuin".to_owned(),
         session: "b97d9a306f274473a203d2eba41f9457".to_owned(),
-        cmd_origin: CmdOrigin::try_from("fvfg936c0kpf:conrad.ludgate").unwrap(),
+        cmd_origin: "fvfg936c0kpf:conrad.ludgate".parse::<CmdOrigin>().unwrap(),
         author: "claude".to_owned(),
         intent: Some("check repository status".to_owned()),
         deleted_at: None,
@@ -980,10 +1108,10 @@ mod tests {
         author_kind: Some(AuthorKind::Agent),
     })]
     fn serialize_deserialize_roundtrip(#[case] history: History) {
-        let serialized = history.serialize().expect("failed to serialize history");
+        let serialized = history.encode_record().expect("failed to serialize history");
         assert_eq!(&serialized.0[0..3], [205, 0, 2], "should encode as history v2");
 
-        let deserialized = History::deserialize(&serialized.0, Version::LATEST.name())
+        let deserialized = History::decode_record(&serialized.0, Version::LATEST.name())
             .expect("failed to deserialize history");
         assert_eq!(history, deserialized);
     }
@@ -1017,16 +1145,16 @@ mod tests {
     fn expected_v2() -> History {
         History {
             id: "66d16cbee7cd47538e5c5b8b44e9006e".parse().unwrap(),
-            timestamp: datetime!(2023-05-28 18:35:40.633872 +00:00),
+            timestamp: "2023-05-28T18:35:40.633872+00:00".parse::<Timestamp>().unwrap(),
             duration: 49_206_000,
             exit: 0,
             command: "git status".to_owned(),
             cwd: "/Users/conrad.ludgate/Documents/code/atuin".to_owned(),
             session: "b97d9a306f274473a203d2eba41f9457".to_owned(),
-            cmd_origin: CmdOrigin::try_from("fvfg936c0kpf:conrad.ludgate").unwrap(),
+            cmd_origin: "fvfg936c0kpf:conrad.ludgate".parse::<CmdOrigin>().unwrap(),
             author: "conrad.ludgate".to_owned(),
             intent: Some("sample intent".to_owned()),
-            deleted_at: Some(time::OffsetDateTime::from_unix_timestamp(1_784_080_673).unwrap()),
+            deleted_at: Some(jiff::Timestamp::from_second(1_784_080_673).unwrap()),
             shell: Some("zsh".into()),
             author_kind: None,
         }
@@ -1056,13 +1184,13 @@ mod tests {
             author_kind: Some(AuthorKind::Agent),
             ..expected_v2()
         };
-        let mut bytes = history.serialize().unwrap().0;
+        let mut bytes = history.encode_record().unwrap().0;
 
         assert_eq!(bytes[3], 0x90 | 13, "v2 should encode 13 fields");
         bytes[3] = 0x90 | 12;
         bytes.pop();
 
-        assert_eq!(History::deserialize(&bytes, Version::Two.name()).unwrap(), History {
+        assert_eq!(History::decode_record(&bytes, Version::Two.name()).unwrap(), History {
             author_kind: None,
             ..history
         });
@@ -1071,18 +1199,106 @@ mod tests {
     #[rstest]
     #[case::from_v0(Version::Zero, BYTES_V0, expected_v0())]
     #[case::from_v1(Version::One, BYTES_V1, expected_v1())]
-    #[case::from_v2(Version::Two, &expected_v2().serialize().unwrap(), expected_v2())]
+    #[case::from_v2(Version::Two, &expected_v2().encode_record().unwrap(), expected_v2())]
     fn deserialize_across_versions(
         #[case] source: Version,
         #[case] bytes: &[u8],
         #[case] expected: History,
         #[values(Version::Zero, Version::One, Version::Two)] decode_as: Version,
     ) {
-        let got = History::deserialize(bytes, decode_as.name());
+        let got = History::decode_record(bytes, decode_as.name());
         if decode_as == source {
             assert_eq!(got.unwrap(), expected, "{decode_as}");
         } else {
             assert!(got.is_err(), "unexpected success deserializing as {decode_as}");
         }
+    }
+
+    /// `ATUIN_SESSION` comes from the environment: a stray value whose version nibble reads as a
+    /// timestamped UUID can carry a timestamp far outside the unix-nanos range, which must mean
+    /// "no start time" rather than an overflow.
+    #[rstest]
+    #[case::a_real_v7_session(atuin_common::utils::uuid_v7().to_string(), true)]
+    #[case::not_a_uuid("not-a-uuid".to_string(), false)]
+    #[case::out_of_range_timestamp("ffffffff-ffff-1fff-bfff-ffffffffffff".to_string(), false)]
+    fn shell_session_tolerates_hostile_session_ids(
+        #[case] session_id: String,
+        #[case] has_start: bool,
+    ) {
+        assert_eq!(ShellSession::parse(&session_id).is_some(), has_start);
+    }
+
+    /// The JSON of `atuin history list --style json`, which users' scripts parse.
+    #[rstest]
+    #[case::finished(
+        History { author_kind: Some(AuthorKind::Agent), ..expected_v2() },
+        serde_json::json!({
+            "id": "66d16cbee7cd47538e5c5b8b44e9006e",
+            "timestamp": "2023-05-28T18:35:40.633872Z",
+            "duration_ns": 49_206_000,
+            "exit": 0,
+            "command": "git status",
+            "cwd": "/Users/conrad.ludgate/Documents/code/atuin",
+            "session": "b97d9a306f274473a203d2eba41f9457",
+            "hostname": "fvfg936c0kpf:conrad.ludgate",
+            "author": "conrad.ludgate",
+            "intent": "sample intent",
+            "deleted_at": "2026-07-15T01:57:53Z",
+            "shell": "zsh",
+            "author_kind": "agent",
+        }),
+    )]
+    #[case::running(
+        History {
+            duration: -1,
+            exit: -1,
+            intent: None,
+            deleted_at: None,
+            shell: None,
+            author_kind: None,
+            ..expected_v2()
+        },
+        serde_json::json!({
+            "id": "66d16cbee7cd47538e5c5b8b44e9006e",
+            "timestamp": "2023-05-28T18:35:40.633872Z",
+            "duration_ns": -1,
+            "exit": -1,
+            "command": "git status",
+            "cwd": "/Users/conrad.ludgate/Documents/code/atuin",
+            "session": "b97d9a306f274473a203d2eba41f9457",
+            "hostname": "fvfg936c0kpf:conrad.ludgate",
+            "author": "conrad.ludgate",
+            "intent": null,
+            "deleted_at": null,
+            "shell": null,
+            "author_kind": null,
+        }),
+    )]
+    fn serializes_to_json(#[case] history: History, #[case] expected: serde_json::Value) {
+        assert_eq!(serde_json::to_value(&history).unwrap(), expected);
+    }
+
+    /// A command has the import defaults only if its exit code, duration and directory all have
+    /// them.
+    #[rstest]
+    #[case::imported(-1, -1, "unknown", true)]
+    #[case::recorded_exit(0, -1, "unknown", false)]
+    #[case::recorded_duration(-1, 5_000_000_000, "unknown", false)]
+    #[case::known_directory(-1, -1, "/home/u", false)]
+    fn import_defaults(
+        #[case] exit: i64,
+        #[case] duration: i64,
+        #[case] cwd: &str,
+        #[case] expected: bool,
+    ) {
+        let history: History = History::import()
+            .timestamp(Timestamp::now())
+            .command("ls")
+            .cwd(cwd)
+            .exit(exit)
+            .duration(duration)
+            .build()
+            .into();
+        assert_eq!(history.has_import_defaults(), expected);
     }
 }

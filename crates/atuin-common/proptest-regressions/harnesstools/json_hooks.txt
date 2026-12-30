@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc ee0818e625982c875c36c2d3b9c3a1e9682413d0a178ef86e0a62b605050cb76 # shrinks to mut hooks = {"PreToolUse": Array [Object {"matcher": String("^Bash$"), "hooks": Array [Object {"type": String("command"), "command": String("atuin hook codex")}]}, Object {"matcher": String("^Bash$"), "hooks": Array []}]}
+cc bf2ed27d1f820f5065149edfd5f5a2719cb5fc17deac0e4025f48437fbadbe6d # shrinks to hooks = {"PostToolUse": Array [Object {"matcher": String("^Bash$"), "hooks": Array [Object {"type": String("command"), "command": String("/opt/atuin/bin/atuin hook claude-code")}]}]}, with_prompt = true, history_change = Keep, prompt_change = Install

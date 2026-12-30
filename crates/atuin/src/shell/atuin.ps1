@@ -31,11 +31,15 @@ if (!(Get-Module PSReadLine -ErrorAction Ignore)) {
 
 New-Module -Name Atuin -ScriptBlock {
     if (-not $env:ATUIN_SESSION -or $env:ATUIN_PID -ne $PID) {
-        $env:ATUIN_SESSION = atuin uuid
+        $env:ATUIN_SESSION = if ([guid].GetMethod('CreateVersion7', [type[]]@())) {
+            [guid]::CreateVersion7().ToString('N')
+        } else {
+            atuin uuid
+        }
         $env:ATUIN_PID = $PID
     }
 
-    $script:atuinHistoryId = $null
+    $env:ATUIN_HISTORY_ID = $null
     $script:previousPSConsoleHostReadLine = $Function:PSConsoleHostReadLine
 
     # The ReadLine overloads changed with breaking changes over time, make sure the one we expect is available.
@@ -68,7 +72,7 @@ New-Module -Name Atuin -ScriptBlock {
 
         ## 2. Report the status of the previous command to Atuin (atuin history end).
 
-        if ($script:atuinHistoryId) {
+        if ($env:ATUIN_HISTORY_ID) {
             try {
                 # The duration is not recorded in old PowerShell versions, let Atuin handle it. $null arguments are ignored.
                 $duration = (Get-History -Count 1).Duration.Ticks * 100
@@ -77,7 +81,7 @@ New-Module -Name Atuin -ScriptBlock {
                 # Fire and forget the atuin history end command to avoid blocking the shell during a potential sync.
                 $process = New-Object System.Diagnostics.Process
                 $process.StartInfo.FileName = "atuin"
-                $process.StartInfo.Arguments = "history end --hook --exit=$exitCode $durationArg -- $script:atuinHistoryId"
+                $process.StartInfo.Arguments = "history end --hook --exit=$exitCode $durationArg -- $env:ATUIN_HISTORY_ID"
                 $process.StartInfo.UseShellExecute = $false
                 $process.StartInfo.CreateNoWindow = $true
                 $process.StartInfo.RedirectStandardInput = $true
@@ -93,7 +97,7 @@ New-Module -Name Atuin -ScriptBlock {
                 # An error would occur if the user removes atuin from the PATH, for instance.
             }
             finally {
-                $script:atuinHistoryId = $null
+                $env:ATUIN_HISTORY_ID = $null
             }
         }
 
@@ -120,7 +124,7 @@ New-Module -Name Atuin -ScriptBlock {
         try {
             $env:ATUIN_COMMAND_LINE = $line
             $env:ATUIN_SHELL = "powershell"
-            $script:atuinHistoryId = atuin history start --hook --command-from-env
+            $env:ATUIN_HISTORY_ID = atuin history start --hook --command-from-env
         }
         catch {
             # Ignore errors to avoid breaking the shell, see above.
@@ -237,6 +241,7 @@ New-Module -Name Atuin -ScriptBlock {
 
     $ExecutionContext.SessionState.Module.OnRemove += {
         $env:ATUIN_SESSION = $null
+        $env:ATUIN_HISTORY_ID = $null
         $Function:PSConsoleHostReadLine = $script:previousPSConsoleHostReadLine
     }
 

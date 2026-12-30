@@ -1,18 +1,17 @@
-use std::ffi::{CStr, c_int};
-use std::num::NonZeroU32;
-use std::ops::ControlFlow;
+use std::ffi::CStr;
 use std::path::{Path, PathBuf};
 use std::str::Utf8Error;
 use std::sync::Arc;
 use std::time::Duration;
 
-use sqlx::error::DatabaseError;
 use sqlx::sqlite::{LockedSqliteHandle, SqlitePool};
 use thiserror::Error;
 use tracing::warn;
 
-use crate::futures::Backoff;
 use crate::sync::EagerFutureCell;
+
+/// How long startup metadata queries retry when SQLite reports a transient lock error.
+const LOCK_RETRY_TIMEOUT: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Error)]
 pub enum VersionError {
@@ -32,50 +31,6 @@ pub enum SqlitePathError {
 
     #[error("failed to acquire a connection to query the sqlite path: {0}")]
     Acquire(#[from] Arc<sqlx::Error>),
-}
-
-/// Check whether a sqlx error is `SQLITE_BUSY` or `SQLITE_LOCKED`.
-fn err_is_locked(err: &sqlx::Error) -> bool {
-    err.as_database_error()
-        .and_then(DatabaseError::code)
-        .and_then(|code| code.parse::<c_int>().ok())
-        .is_some_and(|code| {
-            let primary = code & 0xff;
-            primary == libsqlite3_sys::SQLITE_BUSY || primary == libsqlite3_sys::SQLITE_LOCKED
-        })
-}
-
-/// Perform a SQL operation, retrying with backoff if the database is locked.
-///
-/// SQLite's busy handler (sqlx sets `busy_timeout` to 5s by default) only covers `SQLITE_BUSY`. In
-/// shared-cache mode (used for in-memory databases), an in-progress schema change on another
-/// connection causes the operation to fail with `SQLITE_LOCKED_SHAREDCACHE` immediately.
-async fn retry_while_locked<T, F, R>(mut f: F) -> Result<T, sqlx::Error>
-where
-    F: FnMut() -> R,
-    R: Future<Output = Result<T, sqlx::Error>>,
-{
-    const TIMEOUT: Duration = Duration::from_millis(500);
-    const BACKOFF: Backoff = Backoff::Exponential {
-        initial: Duration::from_millis(20),
-        max: Duration::from_millis(200),
-        factor: NonZeroU32::new(2).unwrap(),
-    };
-
-    BACKOFF
-        .retry(
-            || {
-                let attempt = f();
-                async move {
-                    match attempt.await {
-                        Err(err) if err_is_locked(&err) => ControlFlow::Continue(err),
-                        result => ControlFlow::Break(result),
-                    }
-                }
-            },
-            TIMEOUT,
-        )
-        .await?
 }
 
 /// Metadata which is queried on startup, and never again.
@@ -100,12 +55,9 @@ struct FfiInfo {
 
 impl FfiInfo {
     async fn query(pool: &SqlitePool) -> Self {
-        // Connections can potentially fail. Under some operations (migrations, for example), sqlite
-        // can return SQLITE_BUSY or SQLITE_LOCKED. In effect, this means the whole database is
-        // locked by someone else and the lock will be removed soon-ish.
-        //
-        // `retry_while_locked` will perform that retry logic.
-        let mut conn = match retry_while_locked(|| pool.acquire()).await {
+        // Connections can fail transiently during operations such as migrations when SQLite
+        // returns `SQLITE_BUSY` or `SQLITE_LOCKED`.
+        let mut conn = match super::retry_when_locked(LOCK_RETRY_TIMEOUT, || pool.acquire()).await {
             Ok(conn) => conn,
             Err(err) => return Self::unavailable(err),
         };
@@ -222,7 +174,7 @@ impl Info {
     }
 
     async fn query_version(pool: &SqlitePool) -> Result<semver::Version, VersionError> {
-        let str: String = retry_while_locked(|| {
+        let str: String = super::retry_when_locked(LOCK_RETRY_TIMEOUT, || {
             crate::db::query_scalar("SELECT sqlite_version()").fetch_one(pool)
         })
         .await?;

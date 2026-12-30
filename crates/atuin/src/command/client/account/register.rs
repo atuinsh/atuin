@@ -1,13 +1,16 @@
+use std::sync::Arc;
+
 use atuin_client::auth::{self, AuthClient, AuthResponse};
 use atuin_client::record::sqlite_store::SqliteStore;
 use atuin_client::settings::{Settings, SyncAuth};
 use atuin_common::encryption::paseto_v4;
+use atuin_common::userio;
 use clap::Parser;
 use eyre::{Result, bail};
 use secrecy::ExposeSecret;
 
-use super::PasswordArg;
 use super::login::or_user_input;
+use super::{NewPassword, SecretArg};
 use crate::i18n::fl;
 
 #[derive(Parser, Debug)]
@@ -16,7 +19,7 @@ pub struct Cmd {
     pub username: Option<String>,
 
     #[clap(long, short, help = fl!("arg-password"))]
-    pub password: Option<PasswordArg>,
+    pub password: Option<SecretArg>,
 
     #[clap(long, short)]
     pub email: Option<String>,
@@ -24,21 +27,21 @@ pub struct Cmd {
 
 impl Cmd {
     #[allow(clippy::too_many_lines)]
-    pub async fn run(&self, settings: &Settings, store: &SqliteStore) -> Result<()> {
+    pub async fn run(&self, settings: &Arc<Settings>, store: &SqliteStore) -> Result<()> {
         match settings.resolve_sync_auth().await {
             SyncAuth::Hub { .. } => {
-                println!("{}", fl!("account-hub-authenticated"));
-                println!("{}", fl!("account-run-logout"));
+                userio::log::info!("account-hub-authenticated");
+                userio::log::info!("account-run-logout");
                 return Ok(());
             }
             SyncAuth::Legacy { .. } => {
-                println!("{}", fl!("register-legacy-already"));
-                println!("{}", fl!("account-run-logout"));
+                userio::log::info!("register-legacy-already");
+                userio::log::info!("account-run-logout");
                 return Ok(());
             }
             SyncAuth::HubViaCli { .. } => {
-                println!("{}", fl!("register-has-legacy-session"));
-                println!("{}", fl!("register-logout-first"));
+                userio::log::info!("register-has-legacy-session");
+                userio::log::info!("register-logout-first");
                 return Ok(());
             }
             SyncAuth::NotLoggedIn { .. } => {}
@@ -49,7 +52,7 @@ impl Cmd {
             // `--password -` does not swallow stdin before the browser flow.
             let password = match (&self.username, &self.email) {
                 (Some(_), Some(_)) => {
-                    PasswordArg::resolve(self.password.as_ref(), std::io::stdin().lock())?
+                    SecretArg::resolve_password(self.password.as_ref(), std::io::stdin().lock())?
                 }
                 _ => None,
             };
@@ -67,17 +70,21 @@ impl Cmd {
                 let response = client.register(username, email, password).await?;
 
                 match response {
-                    AuthResponse::Success { session, auth_type } => {
-                        let meta = Settings::meta_store().await?;
+                    AuthResponse::Success {
+                        session,
+                        auth_type,
+                        user_id,
+                    } => {
+                        let meta = settings.meta_store().await?;
                         let is_hub_token = auth_type.as_deref() == Some("hub")
                             || atuin_client::meta::is_hub_token(&session);
 
                         if is_hub_token {
-                            meta.save_hub_session(&session).await?;
+                            meta.save_hub_session(&session, user_id.as_deref()).await?;
                         } else {
                             meta.save_session(&session).await?;
-                            println!("\n{}", fl!("account-not-migrated-note"));
-                            println!("{}", fl!("account-not-migrated-hint"));
+                            userio::log::info!("account-not-migrated-note");
+                            userio::log::info!("account-not-migrated-hint");
                         }
                     }
                     AuthResponse::TwoFactorRequired => {
@@ -87,10 +94,10 @@ impl Cmd {
 
                 let _key = paseto_v4::Key::try_load_or_generate(&settings.key_path)?;
 
-                println!("{}", fl!("register-success-key"));
-                println!("{}", fl!("register-key-warning"));
+                userio::log::info!("register-success-key");
+                userio::log::info!("register-key-warning");
             } else {
-                println!("{}\n", fl!("register-headless-incomplete"));
+                userio::log::info!("register-headless-incomplete");
 
                 // Interactive registration: delegate to the browser OAuth flow.
                 // Registration on Hub happens on the website; the CLI just needs
@@ -100,6 +107,8 @@ impl Cmd {
                     password: None,
                     key: None,
                     totp_code: None,
+                    token: None,
+                    reset_store: false,
                     from_registration: true,
                 }
                 .run(settings, store)
@@ -107,12 +116,13 @@ impl Cmd {
             }
         } else {
             // Legacy registration flow
-            println!("{}", fl!("register-legacy-start"));
+            userio::log::info!("register-legacy-start");
 
             let username = or_user_input(self.username.clone(), &fl!("prompt-username"));
             let email = or_user_input(self.email.clone(), &fl!("prompt-email"));
-            let password = PasswordArg::resolve(self.password.as_ref(), std::io::stdin().lock())?
-                .unwrap_or_else(super::login::read_user_password);
+            let password =
+                SecretArg::resolve_password(self.password.as_ref(), std::io::stdin().lock())?
+                    .map_or_else(|| NewPassword::Register.read(), Ok)?;
 
             if password.expose_secret().is_empty() {
                 bail!(fl!("account-provide-password"));
@@ -127,13 +137,13 @@ impl Cmd {
             )
             .await?;
 
-            let meta = Settings::meta_store().await?;
+            let meta = settings.meta_store().await?;
             meta.save_session(&session.session).await?;
 
             let _key = paseto_v4::Key::try_load_or_generate(&settings.key_path)?;
 
-            println!("{}", fl!("register-success-key"));
-            println!("{}", fl!("register-key-warning"));
+            userio::log::info!("register-success-key");
+            userio::log::info!("register-key-warning");
         }
 
         Ok(())

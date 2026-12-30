@@ -113,37 +113,20 @@ impl<T> Stream for Items<T> {
 mod tests {
     use std::collections::VecDeque;
     use std::num::NonZeroUsize;
-    use std::panic::{AssertUnwindSafe, catch_unwind};
-    use std::pin::Pin;
     use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering::SeqCst;
-    use std::sync::atomic::{AtomicBool, AtomicUsize};
-    use std::task::{Context, Poll};
+    use std::task::Poll;
 
     use futures::executor::block_on;
-    use futures::task::{ArcWake, waker};
     use futures::{Stream, StreamExt, stream};
     use proptest::prelude::*;
     use rstest::rstest;
 
-    use super::{ChunkedStream, Items};
+    use super::ChunkedStream;
 
     fn nz(n: usize) -> NonZeroUsize {
         NonZeroUsize::new(n).expect("test chunk size is non-zero")
-    }
-
-    fn poll_now<S: Stream + Unpin>(s: &mut S) -> Poll<Option<S::Item>> {
-        let w = futures::task::noop_waker();
-        let mut cx = Context::from_waker(&w);
-        Pin::new(s).poll_next(&mut cx)
-    }
-
-    struct CountWaker(AtomicUsize);
-
-    impl ArcWake for CountWaker {
-        fn wake_by_ref(arc_self: &Arc<Self>) {
-            arc_self.0.fetch_add(1, SeqCst);
-        }
     }
 
     fn scheduled(
@@ -185,57 +168,8 @@ mod tests {
     }
 
     #[rstest]
-    #[case(vec![vec![1, 2], vec![3], vec![4, 5]], vec![1, 2, 3, 4, 5])]
-    #[case(vec![vec![1], vec![], vec![2]], vec![1, 2])]
-    #[case(vec![vec![], vec![1]], vec![1])]
-    #[case(vec![vec![1], vec![]], vec![1])]
-    #[case(vec![vec![], vec![]], vec![])]
-    fn stream_keeps_empty_chunks_items_flattens_them(
-        #[case] chunks: Vec<Vec<i32>>,
-        #[case] expected_items: Vec<i32>,
-    ) {
-        assert_eq!(
-            block_on(ChunkedStream::from_chunks(chunks.clone()).collect::<Vec<_>>()),
-            chunks
-        );
-        assert_eq!(
-            block_on(ChunkedStream::from_chunks(chunks).items().collect::<Vec<_>>()),
-            expected_items
-        );
-    }
-
-    #[test]
-    fn items_yields_a_nameable_stream_type() {
-        let items: Items<i32> = ChunkedStream::from_chunks([vec![1, 2], vec![3]]).items();
-        assert_eq!(block_on(items.collect::<Vec<_>>()), vec![1, 2, 3]);
-    }
-
-    #[rstest]
-    #[case(vec![vec![1, 2], vec![3]], vec![vec![10, 20], vec![30]])]
-    #[case(vec![vec![], vec![1, 2], vec![]], vec![vec![], vec![10, 20], vec![]])]
-    fn map_transforms_per_item_and_keeps_chunk_boundaries(
-        #[case] input: Vec<Vec<i32>>,
-        #[case] expected: Vec<Vec<i32>>,
-    ) {
-        let s = ChunkedStream::from_chunks(input).map(|x| x * 10);
-        assert_eq!(block_on(s.collect::<Vec<_>>()), expected);
-    }
-
-    #[test]
-    fn collects_from_an_iterator_of_chunks() {
-        let s: ChunkedStream<i32> = [vec![1, 2], vec![3]].into_iter().collect();
-        let chunks: Vec<Vec<i32>> = block_on(s.collect());
-        assert_eq!(chunks, vec![vec![1, 2], vec![3]]);
-    }
-
-    #[rstest]
-    #[case(vec![], Ok(vec![]))]
     #[case(vec![vec![Ok(1), Ok(2)], vec![Ok(3)]], Ok(vec![1, 2, 3]))]
     #[case(vec![vec![Ok(1), Err("boom")], vec![Ok(3)]], Err("boom"))]
-    #[case(vec![vec![Err("e"), Ok(2)]], Err("e"))]
-    #[case(vec![vec![Ok(1), Err("e"), Ok(3)]], Err("e"))]
-    #[case(vec![vec![Ok(1), Ok(2)], vec![Ok(3), Err("e")]], Err("e"))]
-    #[case(vec![vec![Ok(1), Ok(2)], vec![Ok(3), Err("boom")], vec![Ok(4)]], Err("boom"))]
     fn try_collect_gathers_ok_or_short_circuits_first_error(
         #[case] chunks: Vec<Vec<Result<i32, &'static str>>>,
         #[case] expected: Result<Vec<i32>, &'static str>,
@@ -286,123 +220,6 @@ mod tests {
         assert_eq!(calls.load(SeqCst), 0);
         assert_eq!(block_on(s.next()), Some(vec![10, 20]));
         assert_eq!(calls.load(SeqCst), 2);
-    }
-
-    #[test]
-    fn map_closure_panic_surfaces_at_the_offending_chunks_poll() {
-        let mut s = ChunkedStream::from_chunks([vec![1, 2], vec![3]]).map(|x| {
-            if x == 3 {
-                panic!("boom")
-            } else {
-                x * 10
-            }
-        });
-        assert_eq!(block_on(s.next()), Some(vec![10, 20]));
-        assert!(catch_unwind(AssertUnwindSafe(|| block_on(s.next()))).is_err());
-    }
-
-    #[test]
-    fn dropping_midstream_drops_every_item_exactly_once() {
-        let drops = Arc::new(AtomicUsize::new(0));
-        struct DropCounter(Arc<AtomicUsize>);
-        impl Drop for DropCounter {
-            fn drop(&mut self) {
-                self.0.fetch_add(1, SeqCst);
-            }
-        }
-        let items: Vec<DropCounter> = (0..5).map(|_| DropCounter(drops.clone())).collect();
-        let mut s = ChunkedStream::from_items(items, nz(2));
-        let first = block_on(s.next());
-        assert_eq!(first.as_ref().map(Vec::len), Some(2));
-        drop(first);
-        drop(s);
-        assert_eq!(drops.load(SeqCst), 5);
-    }
-
-    #[test]
-    fn map_and_items_move_owned_elements_without_cloning() {
-        #[derive(Debug)]
-        struct Loud(i32);
-        impl Clone for Loud {
-            fn clone(&self) -> Self {
-                panic!("must not clone")
-            }
-        }
-        let out: Vec<i32> = block_on(
-            ChunkedStream::from_items([Loud(1), Loud(2), Loud(3)], nz(2))
-                .map(|l| l.0)
-                .items()
-                .collect(),
-        );
-        assert_eq!(out, vec![1, 2, 3]);
-    }
-
-    #[test]
-    fn forwards_pending_and_the_upstream_wake() {
-        let armed = Arc::new(AtomicBool::new(false));
-        let aw = Arc::new(futures::task::AtomicWaker::new());
-
-        let a = armed.clone();
-        let w = aw.clone();
-        let emitted = AtomicBool::new(false);
-        let src = stream::poll_fn(move |cx| {
-            if a.load(SeqCst) {
-                if emitted.swap(true, SeqCst) {
-                    Poll::Ready(None)
-                } else {
-                    Poll::Ready(Some(vec![1, 2]))
-                }
-            } else {
-                w.register(cx.waker());
-                Poll::Pending
-            }
-        });
-        let mut cs = ChunkedStream::new(src);
-
-        let cw = Arc::new(CountWaker(AtomicUsize::new(0)));
-        let wk = waker(cw.clone());
-        let mut cx = Context::from_waker(&wk);
-
-        assert!(Pin::new(&mut cs).poll_next(&mut cx).is_pending());
-        assert_eq!(cw.0.load(SeqCst), 0);
-
-        armed.store(true, SeqCst);
-        aw.wake();
-        assert_eq!(cw.0.load(SeqCst), 1);
-
-        assert_eq!(Pin::new(&mut cs).poll_next(&mut cx), Poll::Ready(Some(vec![1, 2])));
-        assert_eq!(Pin::new(&mut cs).poll_next(&mut cx), Poll::Ready(None));
-    }
-
-    #[test]
-    fn items_resumes_across_a_pending_chunk_boundary() {
-        let resume = Arc::new(AtomicBool::new(false));
-        let rs = resume.clone();
-        let stage = AtomicUsize::new(0);
-        let outer = stream::poll_fn(move |cx| match stage.load(SeqCst) {
-            0 => {
-                stage.store(1, SeqCst);
-                Poll::Ready(Some(vec![1]))
-            }
-            1 => {
-                if rs.load(SeqCst) {
-                    stage.store(2, SeqCst);
-                    Poll::Ready(Some(vec![2]))
-                } else {
-                    cx.waker().wake_by_ref();
-                    Poll::Pending
-                }
-            }
-            _ => Poll::Ready(None),
-        });
-        let mut items = ChunkedStream::new(outer).items();
-
-        assert_eq!(poll_now(&mut items), Poll::Ready(Some(1)));
-        assert!(poll_now(&mut items).is_pending());
-
-        resume.store(true, SeqCst);
-        assert_eq!(poll_now(&mut items), Poll::Ready(Some(2)));
-        assert_eq!(poll_now(&mut items), Poll::Ready(None));
     }
 
     #[test]

@@ -8,13 +8,17 @@ use super::*;
 use crate::harnesstools::ccode::session::CcodeSession;
 use crate::harnesstools::codex::session::CodexSession;
 use crate::harnesstools::continuation::tests::{
-    CLAUDE, CODEX, OPENCODE, PI, pool, recorded, rows_of,
+    ANTIGRAVITY, CLAUDE, CODEX, COPILOT, GROK, HERMES, KIRO, OPENCODE, PI, pool, recorded, rows_of,
 };
 use crate::harnesstools::continuation::{fork_marker_text, linked_from_message};
+use crate::harnesstools::copilot::session::CopilotSession;
+use crate::harnesstools::grok::session::GrokSession;
+use crate::harnesstools::kiro::session::KiroSession;
 use crate::harnesstools::opencode::rehydrate::tests::{captured, database, opencode_import};
 use crate::harnesstools::pi::session::PiSession;
+use crate::harnesstools::session::synthetic::SYNTHETIC;
 use crate::harnesstools::session::{Content, Message, ParentKind, Role, Session, SessionId};
-use crate::harnesstools::{ccode, codex, opencode, pi};
+use crate::harnesstools::{antigravity, ccode, codex, copilot, grok, hermes, kiro, opencode, pi};
 
 /// The original's atuin id, as the picker passes it.
 const ATUIN_ID: &str = "01a0d147e7457ae280000123456789ab";
@@ -29,7 +33,7 @@ impl Message for Row {
     fn role(&self) -> Role {
         self.0.role.clone()
     }
-    fn timestamp(&self) -> Option<OffsetDateTime> {
+    fn timestamp(&self) -> Option<Timestamp> {
         None
     }
     fn content(&self) -> Vec<Content> {
@@ -57,6 +61,29 @@ async fn written(
 ) -> (Vec<RehydrateMessage>, Vec<(String, ParentKind)>) {
     let id = SessionId::from(session.id.clone());
     match harness {
+        AnyHarness::Amp(_) => unreachable!("atuin writes no Amp threads"),
+        AnyHarness::Antigravity(_) => {
+            let lines = antigravity::rehydrate::tests::written(root, session).await;
+            (rows_of(&lines), links(&session.id, &lines))
+        }
+        AnyHarness::Vibe(_) => unreachable!("only Vibe reads back what atuin writes for it"),
+        AnyHarness::Kimi(_) => unreachable!("Kimi Code forks directly from its native log"),
+        AnyHarness::Hermes(_) => {
+            let lines = hermes::rehydrate::tests::written(root, session).await;
+            (rows_of(&lines), links(&session.id, &lines))
+        }
+        AnyHarness::Kiro(_) => {
+            let path = kiro::rehydrate::rehydrate_into(root, session).unwrap();
+            let lines: Vec<_> =
+                KiroSession::open(id, path, pool()).read().try_collect().await.unwrap();
+            (rows_of(&lines), links(&session.id, &lines))
+        }
+        AnyHarness::Copilot(_) => {
+            let path = copilot::rehydrate::rehydrate_into(root, session).unwrap();
+            let lines: Vec<_> =
+                CopilotSession::open(id, path, pool()).read().try_collect().await.unwrap();
+            (rows_of(&lines), links(&session.id, &lines))
+        }
         AnyHarness::ClaudeCode(_) => {
             let path = ccode::rehydrate::rehydrate_into(root, session).unwrap();
             let lines: Vec<_> =
@@ -70,8 +97,14 @@ async fn written(
             (rows_of(&lines), links(&session.id, &lines))
         }
         AnyHarness::Pi(_) => {
-            let path =
-                pi::rehydrate::rehydrate_into(root, &root.join("sessions"), session).unwrap();
+            let path = pi::rehydrate::rehydrate_into(
+                pi::Flavour::Pi,
+                root,
+                &root.join("sessions"),
+                session,
+                None,
+            )
+            .unwrap();
             let lines: Vec<_> =
                 PiSession::open(id, path, pool()).read().try_collect().await.unwrap();
             (rows_of(&lines), links(&session.id, &lines))
@@ -106,22 +139,19 @@ async fn written(
                 .collect();
             (rows, links)
         }
+        AnyHarness::Grok(_) => {
+            let path =
+                grok::rehydrate::rehydrate_into(&root.join("sessions"), root, session).unwrap();
+            let lines: Vec<_> =
+                GrokSession::open(id, path, pool()).read().try_collect().await.unwrap();
+            (rows_of(&lines), links(&session.id, &lines))
+        }
     }
 }
 
-/// What `rows` say, without the ids a part kept whole carries (a fork's are its own).
+/// What `rows` say.
 fn said(rows: &[RehydrateMessage]) -> Vec<(Role, Vec<Content>)> {
-    let unkeyed = |c: &Content| match c {
-        Content::Other(serde_json::Value::Object(part)) => {
-            let mut part = part.clone();
-            for key in ["id", "messageID", "sessionID"] {
-                part.remove(key);
-            }
-            Content::Other(serde_json::Value::Object(part))
-        }
-        c => c.clone(),
-    };
-    rows.iter().map(|r| (r.role.clone(), r.content.iter().map(unkeyed).collect())).collect()
+    rows.iter().map(|r| (r.role.clone(), r.content.clone())).collect()
 }
 
 /// A fork, written by its harness's writer next to the original and read back by its reader, is
@@ -132,7 +162,8 @@ fn said(rows: &[RehydrateMessage]) -> Vec<(Role, Vec<Content>)> {
 #[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_fork_reads_back_as_the_original_linked_as_its_fork(
-    #[values(CLAUDE, CODEX, OPENCODE, PI)] harness: AnyHarness,
+    #[values(ANTIGRAVITY, CLAUDE, CODEX, COPILOT, GROK, HERMES, KIRO, OPENCODE, PI)]
+    harness: AnyHarness,
 ) {
     let dir = tempfile::tempdir().unwrap();
     let original = recorded(harness).await;
@@ -167,10 +198,16 @@ async fn a_fork_reads_back_as_the_original_linked_as_its_fork(
         said_rows.remove(at);
         assert!(ids(&rows).is_disjoint(&ids(&restored)));
     } else {
-        // Bar the rows keyed on the session itself (its header, its title).
+        // Bar the rows keyed on the session itself: its header and its title. Hermes's titles
+        // are unique, so a fork's title goes on its lineage, and its title row is keyed on that.
         let (fork, restored) = (ids(&rows), ids(&restored));
-        let session =
-            |id: &&String| *id == &forked.id || *id == &original.id || id.starts_with("atuin-");
+        let hermes_title = |id: &str| {
+            matches!(harness, AnyHarness::Hermes(_))
+                && id.starts_with(&format!("{SYNTHETIC}title-"))
+        };
+        let session = |id: &&String| {
+            *id == &forked.id || *id == &original.id || id.starts_with("atuin-") || hermes_title(id)
+        };
         let differ: Vec<_> =
             fork.symmetric_difference(&restored).filter(|id| !session(id)).collect();
         assert!(differ.is_empty(), "{differ:?}");

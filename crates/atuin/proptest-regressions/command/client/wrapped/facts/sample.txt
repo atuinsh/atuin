@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc ff834de089adb5839925d00215fdbf236e99eec9fa745bcef6930129f7fea425 # shrinks to rows = [Row { id: 0, command: "echo UNSAFE \u{7f}a", hour: 0 }]

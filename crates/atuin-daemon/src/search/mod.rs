@@ -65,12 +65,15 @@ const MAX_QUERY_LEN: usize = 512;
 /// client-side highlighting) must apply this.
 #[must_use]
 pub fn truncate_query(query: &str) -> &str {
-    use atuin_common::string::TruncateCharsExt;
+    use atuin_common::string::StrExt as _;
     query.truncate_chars(MAX_QUERY_LEN)
 }
 
 // Re-export the index and related types
-pub use index::{IndexFilterMode, SearchIndex};
+pub use index::{
+    AddPermit, FrecencyMultipliers, IndexFilterMode, LoadedSearch, PendingSearch, RebuildSettings,
+    RebuiltIndex, SearchIndex, SearchIndexSettings, SharedSearchIndex,
+};
 
 #[cfg(test)]
 mod tests {

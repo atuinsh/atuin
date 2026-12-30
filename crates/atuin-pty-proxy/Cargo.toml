@@ -17,31 +17,32 @@ easy-cast = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 atuin-client = { workspace = true }
-atuin-common = { workspace = true, features = ["os"] }
+atuin-common = { workspace = true, features = ["os", "terminal"] }
 atuin-vt100 = { workspace = true }
+atuin-vte = { workspace = true }
+base64 = { workspace = true }
 crossterm = { workspace = true }
+futures-util = { workspace = true }
+i18n-embed = { workspace = true }
 libc = { workspace = true }
 memchr = { workspace = true }
+percent-encoding = { workspace = true }
 portable-pty = { workspace = true }
+rust-embed = { workspace = true }
 rustix = { workspace = true }
-signal-hook = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sysinfo = { workspace = true }
 thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-tungstenite = { workspace = true }
 
 [dev-dependencies]
-divan = { workspace = true }
 parking_lot = { workspace = true }
 proptest = { workspace = true }
 regex = { workspace = true }
 rstest = { workspace = true }
 tempfile = { workspace = true }
-
-[[bench]]
-name = "markers"
-harness = false
-
-[[bench]]
-name = "stdout_write"
-harness = false
 
 [lints]
 workspace = true

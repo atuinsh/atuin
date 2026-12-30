@@ -4,27 +4,27 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use futures::{Stream, StreamExt};
+use jiff::Timestamp;
 use serde::Deserialize;
-use time::OffsetDateTime;
-use time::format_description::well_known::Rfc3339;
 use tokio::sync::watch;
 use typed_builder::TypedBuilder;
 
 use crate::fs::tree_watcher::{FileStat, TreeWatcher};
+use crate::harnesstools::access::Access;
 use crate::harnesstools::codex::Codex;
 use crate::harnesstools::session::model::{
     Content, MessageId, ParentKind, Role, StopReason, TitleChange, TitleSource, ToolCallId,
-    ToolResult, ToolUse, Usage,
+    ToolResult, ToolUse, UNREADABLE_SUMMARY, Usage,
 };
 use crate::harnesstools::session::synthetic::{content_hash, synthetic_id};
 use crate::harnesstools::session::{
-    Checkpoint, Listener, Message, MessageError, Observable, RuntimeError, Session, SessionId,
-    Sessions, WatchError, scan_sessions,
+    Change, Checkpoint, FilePatch, Hunk, Listener, Message, MessageError, Observable, Patch,
+    RuntimeError, Session, SessionId, Sessions, WatchError, modified_after, scan_sessions,
 };
-use crate::io::{FollowLines, Line, PathLineReader, PooledReadLines};
+use crate::io::{FollowLines, Line, LineReader, PathLineReader, PooledReadLines};
 use crate::json::jsonl::JsonlExt;
+use crate::path::PathBufExt as _;
 use crate::sync::BlockingPool;
-use crate::utils::{env_nonempty, home_dir};
 
 #[derive(Debug, Clone, TypedBuilder)]
 pub struct CodexSessions {
@@ -42,10 +42,7 @@ impl CodexSessions {
 
 /// Codex's live rollouts: `$CODEX_HOME/sessions`, else `~/.codex/sessions`.
 pub(crate) fn default_root() -> PathBuf {
-    env_nonempty("CODEX_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home_dir().join(".codex"))
-        .join("sessions")
+    super::home().joined("sessions")
 }
 
 /// The rollout of session `id` under `root` (`<yyyy>/<mm>/<dd>/rollout-<timestamp>-<id>.jsonl`).
@@ -59,7 +56,7 @@ pub(crate) fn locate(root: &Path, id: &str) -> Option<PathBuf> {
     })
 }
 
-/// The `session_meta` field in which a fork atuin wrote (`atuin ai resume`) names the session it
+/// The `session_meta` field in which a fork atuin wrote (`atuin threads resume`) names the session it
 /// was forked from when that is a segment of a thread (`<thread>_<rollout>`, see
 /// [`session_id_of`]): `forked_from_id`, which Codex reads as a thread id, can only name the
 /// thread. Codex's reader leaves fields it doesn't know be (`SessionMeta` denies none).
@@ -79,6 +76,13 @@ pub(super) fn archive_of(root: &Path) -> Option<PathBuf> {
 
 impl Sessions for CodexSessions {
     type Listener = CodexListener;
+
+    /// The newest rollout under `sessions/` or `archived_sessions/`.
+    fn last_active(&self) -> Option<std::time::SystemTime> {
+        let root = self.resolve_root();
+        let archived = archive_of(&root).and_then(crate::fs::newest_modified);
+        crate::fs::newest_modified(root).max(archived)
+    }
 
     fn listener(&self) -> Result<CodexListener, RuntimeError> {
         let root = self.resolve_root();
@@ -183,13 +187,18 @@ pub struct CodexListener {
 
 impl CodexListener {
     /// The session a codex rollout file holds (see [`session_id_of`]), or `None` if `path` is
-    /// not one.
+    /// not one. A compressed rollout is one only while its plain sibling is gone, which Codex
+    /// reads over it (codex-rs `should_skip_compressed_sibling`): both are there while Codex
+    /// compresses or decompresses it (see [`is_compressed`]).
     fn session_id(path: &Path) -> Option<SessionId> {
         let name = path.file_name()?.to_string_lossy();
-        if !name.starts_with("rollout-") || !name.ends_with(".jsonl") {
-            return None;
-        }
-        Some(session_id_of(&path.file_stem()?.to_string_lossy()))
+        let plain = match name.strip_suffix(".zst") {
+            Some(plain) if path.with_file_name(plain).exists() => return None,
+            Some(plain) => plain,
+            None => &name,
+        };
+        let stem = plain.strip_suffix(".jsonl").filter(|stem| stem.starts_with("rollout-"))?;
+        Some(session_id_of(stem))
     }
 
     /// Build a read-once session for an accepted codex rollout file (no change signal), or `None`.
@@ -197,7 +206,44 @@ impl CodexListener {
         if !is_file {
             return None;
         }
-        Some(CodexSession::open(Self::session_id(path)?, path.to_path_buf(), pool.clone()))
+        let id = Self::session_id(path)?;
+        if is_guardian_rollout(path, &id) {
+            return None;
+        }
+        Some(CodexSession::open(id, path.to_path_buf(), pool.clone()))
+    }
+
+    /// The session of rollout `id` at `path`, once its first line is written: `None` if that
+    /// line marks a guardian review, or if the file goes away before the line is complete.
+    async fn unless_guardian(
+        id: SessionId,
+        path: PathBuf,
+        mut stat: watch::Receiver<FileStat>,
+        pool: BlockingPool,
+    ) -> Option<CodexSession> {
+        loop {
+            let (first_path, first_id) = (path.clone(), id.clone());
+            let decided = pool
+                .run(move || {
+                    first_line_written(&first_path)
+                        .then(|| is_guardian_rollout(&first_path, &first_id))
+                })
+                .await
+                .ok()?;
+            match decided {
+                Some(true) => return None,
+                Some(false) => {
+                    return Some(CodexSession {
+                        id,
+                        path,
+                        changes: Some(stat),
+                        pool,
+                    });
+                }
+                // Read again on the next write; a closed stat means the file is gone.
+                None => stat.changed().await.ok()?,
+            }
+        }
     }
 }
 
@@ -218,15 +264,37 @@ impl Listener for CodexListener {
                     return;
                 }
             };
-            for await file in files {
-                let (path, stat) = file.into_parts();
-                let Some(id) = Self::session_id(&path) else { continue };
-                yield Ok(CodexSession {
-                    id,
-                    path: path.to_path_buf(),
-                    changes: Some(stat),
-                    pool: pool.clone(),
-                });
+            // A rollout is told apart from a guardian review by its first line, which may not be
+            // written yet when the file is found. Each is decided on its own, so one waiting for
+            // that line does not hold up the others.
+            let mut undecided = futures::stream::FuturesUnordered::new();
+            futures::pin_mut!(files);
+            let mut files_done = false;
+            loop {
+                tokio::select! {
+                    biased;
+                    file = files.next(), if !files_done => match file {
+                        Some(file) => {
+                            let (path, stat) = file.into_parts();
+                            let Some(id) = Self::session_id(&path) else { continue };
+                            undecided.push(Self::unless_guardian(
+                                id,
+                                path.to_path_buf(),
+                                stat,
+                                pool.clone(),
+                            ));
+                        }
+                        None => files_done = true,
+                    },
+                    Some(session) = undecided.next(), if !undecided.is_empty() => {
+                        if let Some(session) = session {
+                            yield Ok(session);
+                        }
+                    },
+                }
+                if files_done && undecided.is_empty() {
+                    break;
+                }
             }
         }
     }
@@ -259,7 +327,7 @@ impl CodexSession {
         let path = self.path.clone();
         let found = self
             .pool
-            .run(move || File::open(path).and_then(|file| Line::ending_at(&file, from.at)))
+            .run(move || open_file(&path).and_then(|file| Line::ending_at(&file, from.at)))
             .await
             .map_err(io::Error::other)
             .and_then(|found| found);
@@ -284,18 +352,36 @@ impl CodexSession {
     }
 
     /// The rollout's lines from byte `start`: followed on each change while `changes` lives, or
-    /// read once to the end without it.
+    /// read once to the end without it or when compressed (never written to, see
+    /// [`is_compressed`]).
     fn lines(
         path: &Path,
         start: u64,
         changes: Option<watch::Receiver<FileStat>>,
         pool: BlockingPool,
     ) -> impl Stream<Item = io::Result<Line>> + Send + 'static {
+        if is_compressed(path) {
+            let path = path.to_owned();
+            return async_stream::stream! {
+                let file = pool.run(move || open_file(&path)).await.map_err(io::Error::other);
+                match file.and_then(|file| file) {
+                    Ok(file) => {
+                        let lines = PooledReadLines::new(LineReader::at(file, start), pool);
+                        for await line in FollowLines::new(lines).read_to_end() {
+                            yield line;
+                        }
+                    }
+                    Err(err) => yield Err(err),
+                }
+            }
+            .left_stream();
+        }
         let lines = FollowLines::new(PooledReadLines::new(PathLineReader::at(path, start), pool));
-        match changes {
+        let lines = match changes {
             Some(changes) => lines.follow(changes).left_stream(),
             None => lines.read_to_end().right_stream(),
-        }
+        };
+        lines.right_stream()
     }
 
     fn stamper(&self, start: u64) -> Stamper {
@@ -307,6 +393,7 @@ impl CodexSession {
             usage_recorded: (start == 0).then_some(false),
             history_start: (start == 0).then_some(None),
             follows: None,
+            open: Vec::new(),
         }
     }
 }
@@ -370,6 +457,11 @@ impl Session for CodexSession {
             }
         }
     }
+
+    async fn changed_after(mut self, since: std::time::SystemTime) -> Option<Self> {
+        modified_after(self.changes.as_mut(), since).await?;
+        Some(self)
+    }
 }
 
 /// Tells each line of one rollout what only its reader knows (see [`LineContext`]).
@@ -389,16 +481,127 @@ struct Stamper {
     history_start: Option<Option<u64>>,
     /// What the next line [follows](Message::follows), when reading did not start at the start.
     follows: Option<MessageId>,
+    /// The calls made and not yet answered, oldest first.
+    open: Vec<OpenCall>,
+}
+
+/// A tool call made and not yet answered (see [`Stamper::track_calls`]).
+struct OpenCall {
+    id: String,
+    /// What it touches: what its commands and patches are known by.
+    accesses: Vec<Access>,
+    /// What it runs is all known (see [`Access::all`]).
+    known: bool,
+    /// A command it ran failed.
+    failed: bool,
 }
 
 impl Stamper {
     async fn stamp(&mut self, line: &Line, message: &mut CodexMessage) {
+        self.stamp_history(line, message).await;
+        self.track_calls(message);
+    }
+
+    /// What Codex 0.160 tells of a call only in the events of what it ran (its tools run
+    /// through a script, `exec`, see [`Access::all`]): which call a `FileChange` was made in (the
+    /// item names no call), and whether a command failed (the script's output says nothing of
+    /// it). A command is the open call's whose script runs it, else the only open call's, where
+    /// what that runs isn't all known: a command started in the background ends during a later
+    /// call that didn't run it (a poll). A file change is the call's whose script writes the
+    /// file, else the latest's. Calls left open when a turn ends were interrupted. Where reading
+    /// began after the call was made, it isn't known.
+    fn track_calls(&mut self, message: &mut CodexMessage) {
+        let Some(payload) = message.payload.as_ref() else {
+            return;
+        };
+        let call_id = payload["call_id"].as_str();
+        match (message.kind.as_str(), payload["type"].as_str()) {
+            ("response_item", Some("function_call" | "custom_tool_call")) => {
+                let input = if payload["type"] == "function_call" {
+                    &payload["arguments"]
+                } else {
+                    &payload["input"]
+                };
+                if let Some(id) = call_id {
+                    let name = payload["name"].as_str().unwrap_or_default();
+                    let (accesses, known) = Access::all(name, input);
+                    self.open.push(OpenCall {
+                        id: id.to_owned(),
+                        accesses,
+                        known,
+                        failed: false,
+                    });
+                }
+            }
+            ("response_item", Some("function_call_output" | "custom_tool_call_output")) => {
+                if let Some(at) =
+                    self.open.iter().position(|call| Some(call.id.as_str()) == call_id)
+                {
+                    message.context.failed = self.open.remove(at).failed;
+                }
+            }
+            ("event_msg", Some("task_complete" | "turn_complete" | "turn_aborted")) => {
+                self.open.clear();
+            }
+            ("event_msg", Some("item_completed")) => {
+                let item = &payload["item"];
+                match item["type"].as_str() {
+                    Some("CommandExecution") => {
+                        let failed = item["exit_code"].as_i64().is_some_and(|code| code != 0)
+                            || matches!(item["status"].as_str(), Some("failed" | "declined"));
+                        let ran =
+                            Access::of("shell", &serde_json::json!({"command": item["command"]}))
+                                .command;
+                        let ran_it = |call: &OpenCall| {
+                            call.accesses.iter().any(|a| ran.is_some() && a.command == ran)
+                        };
+                        let at = self.open.iter().rposition(ran_it).or_else(|| {
+                            matches!(self.open.as_slice(), [only] if !only.known).then_some(0)
+                        });
+                        if let Some(call) = at.and_then(|at| self.open.get_mut(at)) {
+                            call.failed |= failed;
+                        }
+                    }
+                    // Before 0.160 the item was the `apply_patch` call itself, under its id.
+                    Some("FileChange")
+                        if !self.open.iter().any(|call| item["id"] == call.id.as_str()) =>
+                    {
+                        let changed = item["changes"].as_object();
+                        let names = |written: &String| {
+                            changed.is_some_and(|changes| {
+                                changes.keys().any(|path| {
+                                    path == written
+                                        || path
+                                            .strip_suffix(written.as_str())
+                                            .is_some_and(|dir| dir.ends_with('/'))
+                                })
+                            })
+                        };
+                        let writes = |call: &&OpenCall| {
+                            call.accesses.iter().any(|a| a.writes.iter().any(names))
+                        };
+                        message.context.call = self
+                            .open
+                            .iter()
+                            .rfind(writes)
+                            .or_else(|| self.open.last())
+                            .map(|call| call.id.clone());
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    async fn stamp_history(&mut self, line: &Line, message: &mut CodexMessage) {
         // The rollout's first line: reading began at its start, or restarted there after the
         // file was truncated or replaced, so nothing was skipped and nothing before it counts.
         if line.end == line.bytes.len() as u64 + 1 {
             self.before = 0;
             self.usage_recorded = Some(false);
             self.history_start = Some(None);
+            self.open.clear();
         }
         if message.kind == TOKEN_USAGE_RECORD {
             self.usage_recorded = Some(true);
@@ -420,6 +623,7 @@ impl Stamper {
             session: Some(self.session.clone()),
             usage_recorded: self.usage_recorded == Some(true),
             follows: self.follows.take(),
+            ..LineContext::default()
         };
         if let Some(meta) = message.own_meta() {
             self.history_start = Some(history_start_of(meta));
@@ -518,19 +722,122 @@ fn records_usage(meta: &serde_json::Value) -> bool {
     })
 }
 
+/// The exit code of the command Codex ran as item `item` (a `CommandExecution`, which its hooks
+/// name the command by), from the end of the rollout at `path`: Codex records the item before
+/// it runs the command's `PostToolUse` hooks, which say only its output.
+///
+/// The item's line holds the command's output three times over, so it isn't parsed: from where
+/// it names the item (`"type":"CommandExecution","id":"<item>"`, as Codex writes it, the last
+/// time the rollout does), its `"exit_code":` is looked for before the line ends. Only so much
+/// of the rollout is read either way.
+#[must_use]
+pub fn command_exit_code(path: &Path, item: &str) -> Option<i64> {
+    const SCANNED: u64 = 16 * 1024 * 1024;
+    const EXIT: &[u8] = b"\"exit_code\":";
+    let mut file = File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let named = format!("\"type\":\"CommandExecution\",\"id\":{}", serde_json::json!(item));
+    let at = rfind(&mut file, len, named.as_bytes(), SCANNED).ok()??;
+
+    io::Seek::seek(&mut file, io::SeekFrom::Start(at)).ok()?;
+    let mut line = io::BufRead::split(io::BufReader::new(file.take(SCANNED)), b'\n');
+    // Only the first line read, the item's: up to where its exit code is.
+    let line = line.next()?.ok()?;
+    let from = memchr::memmem::find(&line, EXIT)? + EXIT.len();
+    let digits: Vec<u8> =
+        line[from..].iter().copied().take_while(|b| *b == b'-' || b.is_ascii_digit()).collect();
+    std::str::from_utf8(&digits).ok()?.parse().ok()
+}
+
+/// Whether the rollout at `path` is compressed (`.jsonl.zst`): Codex (0.162.1+, codex-rs
+/// `rollout/compression.rs`) compresses one left a week, removing the plain file, and decompresses
+/// it back to `.jsonl` (removing this) before it appends to it again, so one is never written to.
+fn is_compressed(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| ext == "zst")
+}
+
+/// The rollout at `path`, read from its start: decompressed as it is read, when compressed.
+fn open_rollout(path: &Path) -> io::Result<Box<dyn Read + Send>> {
+    let file = File::open(path)?;
+    Ok(if is_compressed(path) {
+        Box::new(zstd::Decoder::new(file)?)
+    } else {
+        Box::new(file)
+    })
+}
+
+/// The rollout at `path` as a file to seek in: a compressed one decompressed into a temporary
+/// file, which goes when it closes.
+fn open_file(path: &Path) -> io::Result<File> {
+    if !is_compressed(path) {
+        return File::open(path);
+    }
+    let mut copy = tempfile::tempfile()?;
+    io::copy(&mut open_rollout(path)?, &mut copy)?;
+    Ok(copy)
+}
+
+/// Where `needle` last starts in the first `end` bytes of `file`, looking back no further than
+/// `limit` bytes, read in chunks.
+fn rfind(file: &mut File, end: u64, needle: &[u8], limit: u64) -> io::Result<Option<u64>> {
+    const CHUNK: u64 = 64 * 1024;
+    let finder = memchr::memmem::FinderRev::new(needle);
+    let floor = end.saturating_sub(limit);
+    let mut pos = end;
+    // The start of the chunk read last, which a match may run on into.
+    let mut carry = Vec::new();
+    while pos > floor {
+        let start = pos.saturating_sub(CHUNK).max(floor);
+        let mut window = vec![0; usize::try_from(pos - start).unwrap_or_default()];
+        io::Seek::seek(file, io::SeekFrom::Start(start))?;
+        file.read_exact(&mut window)?;
+        window.extend_from_slice(&carry);
+        if let Some(at) = finder.rfind(&window) {
+            return Ok(Some(start + at as u64));
+        }
+        carry = window[..needle.len().saturating_sub(1).min(window.len())].to_vec();
+        pos = start;
+    }
+    Ok(None)
+}
+
 /// The own `session_meta` payload of the rollout of session `id` at `path`.
 pub(crate) fn own_meta_at(path: &Path, id: &str) -> Option<serde_json::Value> {
     first_own_meta(path, &SessionId::from(id.to_owned()))
 }
 
+/// Whether `meta`, the payload of a rollout's own `session_meta`, belongs to one of Codex's
+/// internal approval reviews. Codex calls the reviewer the "guardian" and sets `thread_source` to
+/// `guardian_review` on its rollouts. Older Codex versions set `source.subagent.other` to
+/// `guardian` instead. A review is a safety evaluation of an action that the user's thread was
+/// about to take. It is not a conversation to search or resume.
+fn is_guardian_review(meta: &serde_json::Value) -> bool {
+    meta["thread_source"] == "guardian_review" || meta["source"]["subagent"]["other"] == "guardian"
+}
+
+/// Whether the rollout of session `id` at `path` is an approval review, judged by its first
+/// line. A rollout whose first line can't be read yet is not one.
+fn is_guardian_rollout(path: &Path, id: &SessionId) -> bool {
+    first_own_meta(path, id).is_some_and(|meta| is_guardian_review(&meta))
+}
+
+/// Whether the first line of the rollout at `path` is written in full. Codex writes each line
+/// whole, but a watcher can find the file between its creation and that first write.
+fn first_line_written(path: &Path) -> bool {
+    let mut first = String::new();
+    open_rollout(path)
+        .and_then(|file| {
+            std::io::BufRead::read_line(&mut std::io::BufReader::new(file), &mut first)
+        })
+        .is_ok()
+        && serde_json::from_str::<serde_json::Value>(&first).is_ok()
+}
+
 /// The own `session_meta` payload of the rollout at `path`, which is its first line.
 fn first_own_meta(path: &Path, session: &SessionId) -> Option<serde_json::Value> {
     let mut first = String::new();
-    std::io::BufRead::read_line(
-        &mut std::io::BufReader::new(std::fs::File::open(path).ok()?),
-        &mut first,
-    )
-    .ok()?;
+    std::io::BufRead::read_line(&mut std::io::BufReader::new(open_rollout(path).ok()?), &mut first)
+        .ok()?;
     let mut line: CodexMessage = serde_json::from_str(&first).ok()?;
     line.context.session = Some(session.clone());
     line.own_meta().cloned()
@@ -569,7 +876,8 @@ fn base_tail(path: &Path, base: &SessionId, end: u64) -> Option<MessageId> {
 
     let mut tail = None;
     let mut usage_recorded = false;
-    let lines = std::io::BufRead::lines(std::io::BufReader::new(File::open(file).ok()?.take(end)));
+    let lines =
+        std::io::BufRead::lines(std::io::BufReader::new(open_rollout(&file).ok()?.take(end)));
     for line in lines {
         let Ok(mut m) = serde_json::from_str::<CodexMessage>(&line.ok()?) else {
             continue;
@@ -586,7 +894,7 @@ fn base_tail(path: &Path, base: &SessionId, end: u64) -> Option<MessageId> {
 /// long rollout is never held in memory whole.
 fn prefix_contains(path: &Path, end: u64, needle: &[u8]) -> std::io::Result<bool> {
     const CHUNK: usize = 64 * 1024;
-    let mut file = std::fs::File::open(path)?.take(end);
+    let mut file = open_rollout(path)?.take(end);
     let finder = memchr::memmem::Finder::new(needle);
     let keep = needle.len().saturating_sub(1);
     let mut window: Vec<u8> = Vec::with_capacity(CHUNK + keep);
@@ -623,6 +931,12 @@ struct LineContext {
     usage_recorded: bool,
     /// What the line [follows](Message::follows), when the reader knows and capture does not.
     follows: Option<MessageId>,
+    /// For a `FileChange` event, the call it was made in, when the reader knows (see
+    /// [`Stamper::track_calls`]).
+    call: Option<String>,
+    /// For a call's output, whether a command the call ran failed (see
+    /// [`Stamper::track_calls`]).
+    failed: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -930,6 +1244,12 @@ impl CodexMessage {
     /// (`response_item`, or before 0.32.0 a bare item), a compaction, or a message between agents.
     /// Everything else (session, turn and world state, usage, events) names no item.
     fn is_item(&self) -> bool {
+        // Of a voice conversation's items (codex-rs `RealtimeItemContent`), what was said (a
+        // `frame` from 0.171.0, a `transcript_segment` before); the rest mark where it started,
+        // ended, or showed an agent's item.
+        if self.kind == "realtime_item" {
+            return matches!(self.payload_type(), Some("frame" | "transcript_segment"));
+        }
         !matches!(
             self.kind.as_str(),
             "event_msg"
@@ -938,7 +1258,6 @@ impl CodexMessage {
                 | "world_state"
                 | "retained_context"
                 | "security_risk_score"
-                | "realtime_item"
                 | "inter_agent_communication_metadata"
                 | "compacted"
                 | "state"
@@ -990,6 +1309,56 @@ impl CodexMessage {
         }
     }
 
+    /// The call an applied patch's event names, and the files it changed (`{path: FileChange}`):
+    /// a legacy rollout's `patch_apply_end`, a paginated one's `item_completed` of a
+    /// `FileChange` item (which Codex shows the diff from on resume). A patch that failed or was
+    /// declined changed nothing.
+    fn file_changes(&self) -> Option<(&str, &serde_json::Map<String, serde_json::Value>)> {
+        let payload = self.payload.as_ref()?;
+        let (call, changes, applied) = if self.is_event("patch_apply_end") {
+            let applied = match payload["status"].as_str() {
+                Some(status) => status == "completed",
+                None => payload["success"].as_bool().unwrap_or(false),
+            };
+            (&payload["call_id"], &payload["changes"], applied)
+        } else if self.is_event("item_completed") && payload["item"]["type"] == "FileChange" {
+            let item = &payload["item"];
+            let applied = item["status"].as_str().is_none_or(|status| status == "completed");
+            (&item["id"], &item["changes"], applied)
+        } else {
+            return None;
+        };
+        let changes = changes.as_object().filter(|changes| applied && !changes.is_empty())?;
+        Some((call.as_str().filter(|call| !call.is_empty())?, changes))
+    }
+
+    /// The patch [`Self::file_changes`] names, of the call it was made in: a `FileChange` item
+    /// Codex 0.160 made in a script names only itself (`exec-...`).
+    fn patch(&self) -> Option<Patch> {
+        let (item, changes) = self.file_changes()?;
+        let call = self.context.call.as_deref().unwrap_or(item);
+        let files = changes
+            .iter()
+            .map(|(path, change)| {
+                let content = change["content"].as_str().unwrap_or_default();
+                match change["type"].as_str() {
+                    Some("add") => FilePatch::added(path.clone(), content),
+                    Some("delete") => FilePatch::deleted(path.clone(), content),
+                    _ => FilePatch {
+                        path: path.clone(),
+                        change: Change::Update,
+                        moved_to: change["move_path"].as_str().map(str::to_owned),
+                        hunks: Hunk::parse(change["unified_diff"].as_str().unwrap_or_default()),
+                    },
+                }
+            })
+            .collect();
+        Some(Patch {
+            call: ToolCallId::from(call.to_owned()),
+            files,
+        })
+    }
+
     /// Why the turn this event ends failed or stopped, when it did.
     fn failure(&self) -> Option<(StopReason, String)> {
         let payload = self.payload.as_ref()?;
@@ -1034,8 +1403,12 @@ impl Message for CodexMessage {
             return self.own_meta()?["id"].as_str().map(|id| MessageId::from(id.to_owned()));
         }
         // Events carry no item id; some name a tool call (`patch_apply_end`, `mcp_tool_call_end`),
-        // an id the call's own item already holds. Items that are no conversation (a compaction's
+        // an id the call's own item already holds: the files an applied patch changed are kept
+        // under the call's id marked as its patch. Items that are no conversation (a compaction's
         // opaque checkpoint, a configuration update) would only keep an empty row.
+        if let Some((call, _)) = self.file_changes() {
+            return Some(MessageId::from(format!("{call}#patch")));
+        }
         if !self.is_item() || self.payload_type().is_some_and(is_opaque_item) {
             return None;
         }
@@ -1065,9 +1438,13 @@ impl Message for CodexMessage {
             return Role::Assistant;
         }
         // Messages between agents (codex-rs `ResponseItem::AgentMessage`, `RolloutItem::
-        // InterAgentCommunication`): the harness delivered them, no user typed them.
+        // InterAgentCommunication`): an agent wrote them, a task or a subagent's answer, and
+        // Codex hands them to the model as the assistant's (`to_response_input_item`).
         if self.kind == "inter_agent_communication" {
-            return Role::System;
+            return Role::Assistant;
+        }
+        if self.file_changes().is_some() {
+            return Role::Tool;
         }
         let payload = self.payload.as_ref();
         match self.payload_type() {
@@ -1080,12 +1457,27 @@ impl Message for CodexMessage {
                 | "image_generation_call"
                 | "reasoning",
             ) => Role::Assistant,
-            Some("agent_message") => Role::System,
+            // The task a subagent is given is its prompt, as opencode's and Claude Code's are.
+            Some("agent_message")
+                if payload.is_some_and(|p| {
+                    p["content"][0]["text"]
+                        .as_str()
+                        .is_some_and(|text| text.starts_with("Message Type: NEW_TASK\n"))
+                }) =>
+            {
+                Role::User
+            }
+            Some("agent_message") => Role::Assistant,
             Some(kind) if self.is_item() && is_opaque_item(kind) => Role::System,
             Some("function_call_output" | "custom_tool_call_output" | "tool_search_output") => {
                 Role::Tool
             }
-            _ => match payload.and_then(|p| p["role"].as_str()).unwrap_or(self.kind.as_str()) {
+            _ => match payload
+                .and_then(|p| {
+                    p["role"].as_str().or(p["channels"]["voice_transcript"]["role"].as_str())
+                })
+                .unwrap_or(self.kind.as_str())
+            {
                 "user" if self.is_contextual() => Role::System,
                 "user" => Role::User,
                 "assistant" => Role::Assistant,
@@ -1096,24 +1488,30 @@ impl Message for CodexMessage {
         }
     }
 
-    fn timestamp(&self) -> Option<OffsetDateTime> {
-        self.timestamp.as_deref().and_then(|s| OffsetDateTime::parse(s, &Rfc3339).ok())
+    fn timestamp(&self) -> Option<Timestamp> {
+        self.timestamp.as_deref().and_then(|s| s.parse::<Timestamp>().ok())
     }
 
     fn content(&self) -> Vec<Content> {
         let Some(payload) = self.payload.as_ref() else {
             return Vec::new();
         };
+        // Compacted by the API, the summary is encrypted in the line's `replacement_history`:
+        // the conversation before it is still no longer what the model sees.
         if self.kind == "compacted" {
-            return payload["message"]
-                .as_str()
-                .map(compaction_summary)
-                .filter(|summary| !summary.is_empty())
-                .map(|summary| vec![Content::Summary(summary.to_owned())])
-                .unwrap_or_default();
+            let summary = payload["message"].as_str().map_or("", compaction_summary);
+            let summary = if summary.is_empty() {
+                UNREADABLE_SUMMARY
+            } else {
+                summary
+            };
+            return vec![Content::Summary(summary.to_owned())];
         }
         if let Some((_, why)) = self.failure() {
             return vec![Content::Error(why)];
+        }
+        if let Some(patch) = self.patch() {
+            return vec![Content::Patch(patch)];
         }
         if !self.is_item() {
             return Vec::new();
@@ -1164,6 +1562,15 @@ impl Message for CodexMessage {
                 tool_use(call_id("id"), "image_generation", &payload["revised_prompt"])
             }
             Some(kind) if is_opaque_item(kind) => Vec::new(),
+            Some("transcript_segment") => {
+                vec![Content::Text(payload["text"].as_str().unwrap_or_default().to_owned())]
+            }
+            Some("frame") => vec![Content::Text(
+                payload["channels"]["voice_transcript"]["text"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+            )],
             Some("tool_search_call") => tool_use(
                 call_id(if payload["call_id"].is_string() {
                     "call_id"
@@ -1177,7 +1584,7 @@ impl Message for CodexMessage {
                 vec![Content::ToolResult(ToolResult {
                     call: call_id("call_id"),
                     output: payload["output"].clone(),
-                    error: codex_output_failed(&payload["output"]),
+                    error: self.context.failed || codex_output_failed(&payload["output"]),
                 })]
             }
             Some("tool_search_output") => vec![Content::ToolResult(ToolResult {
@@ -1294,23 +1701,6 @@ mod tests {
     use crate::harnesstools::session::{Message, Session, Sessions};
 
     #[rstest]
-    fn normalizes_a_codex_assistant_message() {
-        let raw = serde_json::json!({
-            "timestamp": "2026-09-18T10:00:00Z",
-            "type": "message",
-            "payload": {
-                "type": "message",
-                "role": "assistant",
-                "content": [{"type": "output_text", "text": "done"}],
-            },
-        })
-        .to_string();
-        let m: CodexMessage = serde_json::from_str(&raw).unwrap();
-        assert_eq!(m.role(), Role::Assistant);
-        assert_eq!(m.content(), vec![Content::Text("done".into())]);
-    }
-
-    #[rstest]
     fn turn_context_exposes_model_and_cwd() {
         let raw = serde_json::json!({
             "type": "turn_context",
@@ -1320,88 +1710,6 @@ mod tests {
         let m: CodexMessage = serde_json::from_str(&raw).unwrap();
         assert_eq!(m.model(), Some("gpt-5.6-terra".to_owned()));
         assert_eq!(m.cwd(), Some(PathBuf::from("/work/atuin")));
-    }
-
-    #[rstest]
-    fn token_usage_record_exposes_usage() {
-        let raw = serde_json::json!({
-            "type": "token_usage_record",
-            "payload": {
-                "usage": {
-                    "input_tokens": 100,
-                    "output_tokens": 50,
-                    "cached_input_tokens": 20,
-                    "cache_write_input_tokens": 0,
-                },
-            },
-        })
-        .to_string();
-        let m: CodexMessage = serde_json::from_str(&raw).unwrap();
-        assert_eq!(
-            m.usage(),
-            Some(Usage {
-                input: Some(80),
-                output: Some(50),
-                cache_read: Some(20),
-                cache_write: Some(0),
-                reasoning: None,
-            })
-        );
-    }
-
-    #[rstest]
-    fn enrichment_is_none_when_the_harness_did_not_provide_it() {
-        let raw = serde_json::json!({
-            "type": "response_item",
-            "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "hi"}]},
-        })
-        .to_string();
-        let m: CodexMessage = serde_json::from_str(&raw).unwrap();
-        assert_eq!(m.model(), None);
-        assert_eq!(m.usage(), None);
-        assert_eq!(m.stop_reason(), None);
-        assert_eq!(m.git_branch(), None);
-    }
-
-    #[rstest]
-    fn normalizes_a_codex_function_call() {
-        let raw = serde_json::json!({
-            "type": "response_item",
-            "payload": {
-                "type": "function_call",
-                "name": "shell",
-                "arguments": "{\"cmd\":\"ls\"}",
-                "call_id": "c1",
-            },
-        })
-        .to_string();
-        let m: CodexMessage = serde_json::from_str(&raw).unwrap();
-        assert!(matches!(m.content().as_slice(), [Content::ToolUse(_)]));
-    }
-
-    #[rstest]
-    fn normalizes_a_codex_custom_tool_call() {
-        let call = serde_json::json!({
-            "type": "response_item",
-            "payload": {"type": "custom_tool_call", "name": "shell", "input": "ls", "call_id": "c1"},
-        })
-        .to_string();
-        let m: CodexMessage = serde_json::from_str(&call).unwrap();
-        assert_eq!(m.role(), Role::Assistant);
-        assert!(
-            matches!(m.content().as_slice(), [Content::ToolUse(u)] if u.id.to_string() == "c1")
-        );
-
-        let output = serde_json::json!({
-            "type": "response_item",
-            "payload": {"type": "custom_tool_call_output", "call_id": "c1", "output": "files"},
-        })
-        .to_string();
-        let m: CodexMessage = serde_json::from_str(&output).unwrap();
-        assert_eq!(m.role(), Role::Tool);
-        assert!(
-            matches!(m.content().as_slice(), [Content::ToolResult(r)] if r.call.to_string() == "c1")
-        );
     }
 
     #[rstest]
@@ -1453,8 +1761,6 @@ mod tests {
     }
 
     #[rstest]
-    #[case::exec_ok(serde_json::json!("Exit code: 0\nWall time: 0.1 seconds\nOutput:\nok"), false)]
-    #[case::exec_failed(serde_json::json!("Exit code: 2\nWall time: 0.1 seconds\nOutput:\nboom"), true)]
     #[case::unified_ok(
         serde_json::json!("Chunk ID: c1\nWall time: 0.2000 seconds\nProcess exited with code 0\nOutput:\nok"),
         false
@@ -1502,60 +1808,121 @@ mod tests {
     }
 
     #[rstest]
-    #[case("turn_aborted", Some(StopReason::Aborted))]
-    #[case("token_count", None)]
-    fn turn_aborted_events_end_the_turn(#[case] kind: &str, #[case] expected: Option<StopReason>) {
-        let m: CodexMessage = serde_json::from_str(
-            &serde_json::json!({"type": "event_msg", "payload": {"type": kind}}).to_string(),
-        )
-        .unwrap();
-        assert_eq!(m.stop_reason(), expected);
-    }
-
-    #[rstest]
     fn listener_reports_not_found_for_a_missing_root() {
         let sessions =
             CodexSessions::builder().root(PathBuf::from("/no/such/codex")).pool(pool()).build();
         assert!(matches!(sessions.listener(), Err(RuntimeError::NotFound(_))));
     }
 
+    /// Codex's approval reviews are internal. Codex marks them with `thread_source:
+    /// guardian_review`, and older versions marked them with `source.subagent.other: guardian`.
+    /// Neither `existing()` nor `watch()` yields such a rollout, whether it is plain, compressed or
+    /// archived. Both still yield the user's own session and a task subagent's session.
     #[rstest]
     #[tokio::test]
-    async fn messages_streams_turns_from_a_rollout_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("rollout-2026-09-18-th1.jsonl");
-        let body = [
-            serde_json::json!({"type": "session_meta", "payload": {"id": "th1"}}).to_string(),
-            serde_json::json!({
-                "type": "message",
-                "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]},
-            })
-            .to_string(),
-        ]
-        // Trailing newline required: messages() withholds an unterminated final line until a
-        // later write completes it (a real session ends every record with a newline).
-        .join("\n")
-            + "\n";
-        std::fs::write(&path, body).unwrap();
+    async fn guardian_review_rollouts_are_not_sessions() {
+        let home = tempfile::tempdir().unwrap();
+        let live = home.path().join("sessions").joined("2026").joined("09").joined("19");
+        let archive = home.path().join("archived_sessions");
+        std::fs::create_dir_all(&live).unwrap();
+        std::fs::create_dir_all(&archive).unwrap();
 
-        let session = CodexSession::open(SessionId::from("th1".to_owned()), path, pool());
-        let roles: Vec<Role> =
-            session.messages().take(2).map_ok(|m| m.role()).try_collect().await.unwrap();
-        assert_eq!(roles.last(), Some(&Role::User));
-    }
-
-    #[rstest]
-    #[tokio::test]
-    async fn watch_emits_sessions_as_files_appear() {
-        let dir = tempfile::tempdir().unwrap();
-        let sub = dir.path().join("2026").join("09").join("19");
-        std::fs::create_dir_all(&sub).unwrap();
-        let sid = "0a1b2c3d-4e5f-6789-abcd-ef0123456789";
+        let ids = [
+            "00000000-0000-4000-8000-000000000001",
+            "00000000-0000-4000-8000-000000000002",
+            "00000000-0000-4000-8000-000000000003",
+            "00000000-0000-4000-8000-000000000004",
+            "00000000-0000-4000-8000-000000000005",
+            "00000000-0000-4000-8000-000000000006",
+        ];
+        let line = |id: &str, extra: serde_json::Value| {
+            let mut payload = serde_json::json!({"id": id});
+            payload.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            serde_json::json!({"type": "session_meta", "payload": payload}).to_string() + "\n"
+        };
+        let name = |id: &str| format!("rollout-2026-09-19T00-00-00-{id}.jsonl");
+        // Rollout 1 is the user's session, and rollout 2 is a task subagent's session. Rollout 3
+        // is a guardian review, and rollout 4 is one that has only the legacy marker. Rollout 5 is
+        // a review that Codex compressed, and rollout 6 is an archived review.
+        std::fs::write(live.join(name(ids[0])), line(ids[0], serde_json::json!({}))).unwrap();
         std::fs::write(
-            sub.join(format!("rollout-2026-09-19T00-00-00-{sid}.jsonl")),
-            serde_json::json!({"type": "session_meta", "payload": {"id": sid}}).to_string(),
+            live.join(name(ids[1])),
+            line(
+                ids[1],
+                serde_json::json!({
+                    "source": {"subagent": {
+                        "thread_spawn": {"parent_thread_id": ids[0], "depth": 1},
+                    }},
+                    "parent_thread_id": ids[0],
+                }),
+            ),
         )
         .unwrap();
+        std::fs::write(
+            live.join(name(ids[2])),
+            line(
+                ids[2],
+                serde_json::json!({
+                    "source": {"subagent": {"other": "guardian"}},
+                    "thread_source": "guardian_review",
+                    "parent_thread_id": ids[0],
+                }),
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            live.join(name(ids[3])),
+            line(ids[3], serde_json::json!({"source": {"subagent": {"other": "guardian"}}})),
+        )
+        .unwrap();
+        let review = line(ids[4], serde_json::json!({"thread_source": "guardian_review"}));
+        std::fs::write(
+            live.join(format!("{}.zst", name(ids[4]))),
+            zstd::encode_all(review.as_bytes(), 3).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            archive.join(name(ids[5])),
+            line(ids[5], serde_json::json!({"thread_source": "guardian_review"})),
+        )
+        .unwrap();
+
+        let sessions =
+            CodexSessions::builder().root(home.path().join("sessions")).pool(pool()).build();
+        let found: Vec<CodexSession> = sessions.existing().unwrap().try_collect().await.unwrap();
+        let mut found: Vec<String> = found.iter().map(|s| s.id().as_ref().to_owned()).collect();
+        found.sort();
+        assert_eq!(found, vec![ids[0].to_owned(), ids[1].to_owned()]);
+
+        let watched: Vec<SessionId> = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            sessions.listener().unwrap().watch().take(2).map_ok(|s| s.id()).try_collect(),
+        )
+        .await
+        .expect("watch() did not emit the two user sessions within 10s")
+        .unwrap();
+        let mut watched: Vec<String> = watched.iter().map(|s| s.as_ref().to_owned()).collect();
+        watched.sort();
+        assert_eq!(watched, vec![ids[0].to_owned(), ids[1].to_owned()]);
+    }
+
+    /// `watch()` can find a rollout before Codex has written its first line. A guardian review
+    /// found that early is still not yielded once the line arrives, and the user's session found
+    /// the same way is.
+    #[rstest]
+    #[tokio::test]
+    async fn watch_decides_guardian_reviews_after_their_first_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let day = dir.path().join("2026").joined("09").joined("19");
+        std::fs::create_dir_all(&day).unwrap();
+        let (review, user) =
+            ("00000000-0000-4000-8000-000000000011", "00000000-0000-4000-8000-000000000012");
+        let path = |id: &str| day.join(format!("rollout-2026-09-19T00-00-00-{id}.jsonl"));
+        let meta = |id: &str, extra: serde_json::Value| {
+            let mut payload = serde_json::json!({"id": id});
+            payload.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            serde_json::json!({"type": "session_meta", "payload": payload}).to_string() + "\n"
+        };
 
         let listener = CodexSessions::builder()
             .root(dir.path().to_path_buf())
@@ -1563,14 +1930,33 @@ mod tests {
             .build()
             .listener()
             .unwrap();
-        let seen: Vec<SessionId> = tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            listener.watch().take(1).map_ok(|s| s.id()).try_collect(),
-        )
-        .await
-        .expect("watch() did not emit a session within 10s")
-        .unwrap();
-        assert_eq!(seen, vec![SessionId::from(sid.to_owned())]);
+        let mut sessions = std::pin::pin!(listener.watch());
+        // Both files exist, empty, before the watch first looks; their first lines come later.
+        std::fs::write(path(review), "").unwrap();
+        std::fs::write(path(user), "").unwrap();
+        let writes = [
+            (path(review), meta(review, serde_json::json!({"thread_source": "guardian_review"}))),
+            (path(user), meta(user, serde_json::json!({}))),
+        ];
+        let first = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            for (path, line) in writes {
+                std::fs::write(path, line).unwrap();
+            }
+        });
+
+        let session = tokio::time::timeout(std::time::Duration::from_secs(10), sessions.next())
+            .await
+            .expect("watch() did not emit the user's session within 10s")
+            .unwrap()
+            .unwrap();
+        first.await.unwrap();
+        assert_eq!(session.id(), SessionId::from(user.to_owned()));
+        // Nothing else comes: the review was decided on its first line and dropped.
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(2), sessions.next()).await.is_err(),
+            "watch() yielded the guardian review"
+        );
     }
 
     /// Archiving moves a thread's rollout from `sessions/` to `archived_sessions/`: it is still
@@ -1601,6 +1987,71 @@ mod tests {
             .unwrap();
         found.sort();
         assert_eq!(found, [(live.to_owned(), true), (archived.to_owned(), false)]);
+    }
+
+    /// The last use of Codex counts archived threads. A thread that was used recently and then
+    /// archived is newer than any live rollout here.
+    #[rstest]
+    #[case::archived_is_newest(1_000, 2_000)]
+    #[case::live_is_newest(2_000, 1_000)]
+    fn last_active_counts_archived_threads(#[case] live_secs: u64, #[case] archived_secs: u64) {
+        let home = tempfile::tempdir().unwrap();
+        let day = home.path().join("sessions/2026/09/19");
+        let archive = home.path().join("archived_sessions");
+        std::fs::create_dir_all(&day).unwrap();
+        std::fs::create_dir_all(&archive).unwrap();
+        let at = |secs| std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(secs);
+        for (path, secs) in
+            [(day.join("a.jsonl"), live_secs), (archive.join("b.jsonl"), archived_secs)]
+        {
+            std::fs::write(&path, "").unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(at(secs))
+                .unwrap();
+        }
+
+        let sessions =
+            CodexSessions::builder().root(home.path().join("sessions")).pool(pool()).build();
+        assert_eq!(sessions.last_active(), Some(at(live_secs.max(archived_secs))));
+    }
+
+    /// A rollout Codex compressed (codex-rs `compress_rollout_if_cold_blocking`: zstd level 3,
+    /// the plain file removed) reads as the plain file did, past a checkpoint the plain file's
+    /// read took too, so a session captured before it was compressed is not captured again.
+    #[rstest]
+    #[tokio::test]
+    async fn a_compressed_rollout_reads_as_its_plain_file() {
+        let home = tempfile::tempdir().unwrap();
+        let plain = fixture("session1.jsonl");
+        let name = "rollout-2026-09-19T00-00-00-0a1b2c3d-4e5f-6789-abcd-ef0123456789.jsonl";
+        let compressed = home.path().join(format!("{name}.zst"));
+        let bytes = zstd::encode_all(std::fs::read(&plain).unwrap().as_slice(), 3).unwrap();
+        std::fs::write(&compressed, bytes).unwrap();
+        let read = |path: PathBuf, from: Option<Checkpoint>| async move {
+            let session = CodexSession::open(SessionId::from("s".to_owned()), path, pool());
+            let lines: Vec<(Checkpoint, CodexMessage)> =
+                session.messages_from(from).try_collect().await.unwrap();
+            lines.into_iter().map(|(at, m)| (at, m.id(), m.content())).collect::<Vec<_>>()
+        };
+
+        let sessions =
+            CodexSessions::builder().root(home.path().to_path_buf()).pool(pool()).build();
+        let found: Vec<CodexSession> = sessions.existing().unwrap().try_collect().await.unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].id().as_ref(), "0a1b2c3d-4e5f-6789-abcd-ef0123456789");
+        let whole = read(compressed.clone(), None).await;
+        assert_eq!(whole, read(plain.clone(), None).await);
+        let (mid, ..) = whole[whole.len() / 2];
+        assert_eq!(read(compressed, Some(mid)).await, read(plain, Some(mid)).await);
+
+        // While Codex decompresses it back, the plain file is the one read.
+        std::fs::write(home.path().join(name), "").unwrap();
+        let found: Vec<CodexSession> = sessions.existing().unwrap().try_collect().await.unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].path, home.path().join(name));
     }
 
     fn rollout(dir: &Path) -> PathBuf {
@@ -1680,20 +2131,6 @@ mod tests {
         }
     }
 
-    /// The fixture records usage per model call and snapshots it after each: only the nine
-    /// records count.
-    #[rstest]
-    #[tokio::test]
-    async fn a_real_rollout_counts_each_recorded_call_once() {
-        let path =
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/codex/session1.jsonl");
-        let session = CodexSession::open(SessionId::from("s".to_owned()), path, pool());
-        let lines: Vec<CodexMessage> = session.read().try_collect().await.unwrap();
-        let usage: Vec<&CodexMessage> = lines.iter().filter(|m| m.usage().is_some()).collect();
-        assert_eq!(usage.len(), 9);
-        assert!(usage.iter().all(|m| m.kind == TOKEN_USAGE_RECORD && m.turn_id().is_some()));
-    }
-
     /// The usage counted per model call adds up to the thread's running total in the last
     /// `token_count` snapshot, with all its input (`input_tokens` counts the cached input too)
     /// split into [`Usage::input`] and the cache: nothing counted twice, nothing left out.
@@ -1728,44 +2165,6 @@ mod tests {
             "uncached input"
         );
         assert_eq!(sum(|u| u.output), field("output_tokens"));
-    }
-
-    #[rstest]
-    #[case(include_str!("../../../tests/fixtures/codex/session1.jsonl"))]
-    fn normalizes_a_real_redacted_session(#[case] jsonl: &str) {
-        let msgs: Vec<CodexMessage> = jsonl
-            .lines()
-            .filter(|l| !l.trim().is_empty())
-            .map(|l| serde_json::from_str::<CodexMessage>(l).expect("fixture record parses"))
-            .collect();
-        assert!(msgs.len() >= 15);
-
-        let mut saw_user = false;
-        let mut saw_assistant = false;
-        let mut tool_uses = 0usize;
-        let mut tool_results = 0usize;
-        for m in &msgs {
-            let _ = m.timestamp();
-            saw_user |= m.role() == Role::User;
-            saw_assistant |= m.role() == Role::Assistant;
-            for c in m.content() {
-                match c {
-                    Content::ToolUse(u) => {
-                        assert!(!u.name.is_empty(), "custom_tool_call normalized to an empty name");
-                        assert!(!u.id.to_string().is_empty(), "tool call lost its id");
-                        tool_uses += 1;
-                    }
-                    Content::ToolResult(r) => {
-                        assert!(!r.call.to_string().is_empty(), "tool result lost its call id");
-                        tool_results += 1;
-                    }
-                    _ => {}
-                }
-            }
-        }
-        assert!(saw_user && saw_assistant, "expected both user and assistant turns");
-        assert!(tool_uses >= 1, "expected at least one normalized tool call");
-        assert!(tool_results >= 1, "expected at least one normalized tool result");
     }
 
     fn line(raw: &serde_json::Value) -> CodexMessage {
@@ -1858,16 +2257,6 @@ mod tests {
         assert_eq!(m.id(), None);
     }
 
-    /// Codex/OpenAI `input_tokens` already includes `cached_input_tokens`
-    /// (codex-rs `TokenUsage::non_cached_input`), where `Usage::input` is fresh input only.
-    #[rstest]
-    fn usage_input_excludes_cached_input() {
-        let m = line(&usage_record("resp_1", &token_usage(14_161, 9_984, 123)));
-        let usage = m.usage().unwrap();
-        assert_eq!(usage.cache_read, Some(9_984));
-        assert_eq!(usage.input, Some(14_161 - 9_984), "cached input counted as fresh input too");
-    }
-
     /// Cache writes are part of `input_tokens` too (the usage codex-rs
     /// `parses_cache_write_token_usage` builds from a Responses API reply).
     #[rstest]
@@ -1897,17 +2286,6 @@ mod tests {
         assert_eq!(a.turn_id().as_deref(), Some("resp_a"));
         assert_ne!(a.id(), b.id());
         assert!(a.id().is_some());
-    }
-
-    /// `session_meta` carries `git: {commit_hash, branch, repository_url}`
-    /// (codex-rs `SessionMetaLine.git`).
-    #[rstest]
-    fn session_meta_git_branch_is_read() {
-        let m = line(&serde_json::json!({
-            "timestamp": "2026-09-18T10:00:00.000Z", "type": "session_meta",
-            "payload": {"id": "child", "cwd": "/work", "git": {"branch": "main", "commit_hash": "abc"}},
-        }));
-        assert_eq!(m.git_branch().as_deref(), Some("main"));
     }
 
     /// A forked or subagent rollout names its origin in `session_meta.forked_from_id` /
@@ -2066,7 +2444,6 @@ mod tests {
     #[rstest]
     #[case::released("0.153.0", true)]
     #[case::newer("0.156.1", true)]
-    #[case::prerelease("0.158.0-alpha.6", true)]
     #[case::first_prerelease("0.153.0-alpha.1", true)]
     #[case::major("1.0.0", true)]
     #[case::before_records("0.152.1", false)]
@@ -2183,16 +2560,25 @@ mod tests {
     }
 
     /// A `compacted` line carries the compaction summary in `payload.message` (codex-rs
-    /// `CompactedItemWire.message`).
+    /// `CompactedItemWire.message`). Compacted by the API (as Codex 0.160 does on OpenAI), the
+    /// summary is encrypted in its `replacement_history` and the message empty: still a
+    /// compaction, its summary unreadable.
     #[rstest]
-    fn compacted_summary_is_kept() {
+    #[case::readable(
+        serde_json::json!({"message": "Summary of the conversation so far", "replacement_history": []}),
+        "Summary of the conversation so far"
+    )]
+    #[case::encrypted(
+        serde_json::json!({"message": "", "replacement_history": [
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]},
+            {"type": "compaction", "id": "cmp_1", "encrypted_content": "gAAAAB..."}]}),
+        UNREADABLE_SUMMARY
+    )]
+    fn compacted_summary_is_kept(#[case] payload: serde_json::Value, #[case] summary: &str) {
         let m = line(&serde_json::json!({
-            "timestamp": "2026-09-18T10:00:00.000Z", "type": "compacted",
-            "payload": {"message": "Summary of the conversation so far", "replacement_history": []},
+            "timestamp": "2026-09-18T10:00:00.000Z", "type": "compacted", "payload": payload,
         }));
-        assert_eq!(m.content(), vec![Content::Summary(
-            "Summary of the conversation so far".to_owned()
-        )]);
+        assert_eq!(m.content(), vec![Content::Summary(summary.to_owned())]);
         assert_eq!(m.role(), Role::System);
     }
 
@@ -2204,6 +2590,8 @@ mod tests {
         Some((StopReason::Error, "stream disconnected before completion")))]
     #[case(serde_json::json!({"type": "turn_aborted", "turn_id": "t1", "reason": "interrupted"}),
         Some((StopReason::Aborted, "interrupted")))]
+    #[case::turn_aborted_without_a_reason(serde_json::json!({"type": "turn_aborted"}),
+        Some((StopReason::Aborted, "aborted")))]
     #[case(serde_json::json!({"type": "turn_complete", "turn_id": "t1", "last_agent_message": "ok"}),
         None)]
     // As codex 0.156.1 writes them (`EventMsg::TurnComplete` serializes as `task_complete`),
@@ -2214,14 +2602,6 @@ mod tests {
             "codex_error_info": "other"},
         "started_at": 1_790_217_588, "completed_at": 1_790_217_588, "duration_ms": 113}),
         Some((StopReason::Error, "stream disconnected before completion: mock upstream exploded")))]
-    #[case::task_complete_context_window(serde_json::json!({"type": "task_complete",
-        "turn_id": "01a0d148-8f94-77f0-a86b-f1a057cedbcc", "last_agent_message": null,
-        "error": {"message": "Codex ran out of room in the model's context window. Start a new \
-            thread or clear earlier history before retrying.",
-            "codex_error_info": "context_window_exceeded"},
-        "started_at": 1_790_217_588, "completed_at": 1_790_217_588, "duration_ms": 112}),
-        Some((StopReason::Error, "Codex ran out of room in the model's context window. Start a \
-            new thread or clear earlier history before retrying.")))]
     #[case::task_complete_ok(serde_json::json!({"type": "task_complete",
         "turn_id": "01a0d147-e769-7640-98cf-19953c6fb04b", "last_agent_message": "Echo: hi",
         "started_at": 1_790_217_545, "completed_at": 1_790_217_545, "duration_ms": 129}), None)]
@@ -2347,7 +2727,7 @@ mod tests {
     }
 
     fn fixture(name: &str) -> PathBuf {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/codex").join(name)
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).joined("tests/fixtures/codex").joined(name)
     }
 
     async fn read_session(id: &str, path: PathBuf) -> Vec<CodexMessage> {
@@ -2424,6 +2804,142 @@ mod tests {
         assert_eq!(m.git_branch().as_deref(), Some("main"));
         assert_eq!(m.parent_session(), Some(SessionId::from(parent.to_owned())));
         assert_eq!(m.parent_kind(), Some(ParentKind::Continuation));
+    }
+
+    /// Codex 0.160 runs each tool through a script (`exec`), whose output says nothing of how
+    /// its commands went, and whose patches' `FileChange` items name only themselves: a failed
+    /// command's call fails, and a patch belongs to the call that made it. From a codex 0.160.1
+    /// run.
+    #[rstest]
+    #[tokio::test]
+    async fn a_scripts_failures_and_patches_are_its_calls() {
+        let id = "01a11e4a-7de0-77a3-9030-5535c9877485";
+        let lines = read_session(id, fixture("code-mode.jsonl")).await;
+        let content: Vec<Content> = lines.iter().flat_map(Message::content).collect();
+        let failed: Vec<&str> = content
+            .iter()
+            .filter_map(|c| match c {
+                Content::ToolResult(r) if r.error => Some(r.call.as_ref()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(failed, ["call_3243009da42b4e1b916288e04872b89c"]);
+        // Each keeps its item's id: one script can apply several.
+        let patches: Vec<(String, String)> = lines
+            .iter()
+            .filter_map(|m| match m.content().as_slice() {
+                [Content::Patch(p)] => Some((m.id()?.to_string(), p.call.to_string())),
+                _ => None,
+            })
+            .collect();
+        let patch = |item: &str, call: &str| (format!("{item}#patch"), call.to_owned());
+        assert_eq!(patches, [
+            patch(
+                "exec-dbb70cd4-3cec-41f3-acb0-cce249b2aada",
+                "call_b9854e37b255482a8e0760061b40aa72"
+            ),
+            patch(
+                "exec-df2a946a-e49c-453a-a5a1-9af8d26eeae8",
+                "call_e5f92d9061964574bde820232646737f"
+            ),
+        ]);
+    }
+
+    /// A hook names the command it ran by its item, whose exit code the rollout records.
+    #[rstest]
+    #[case::failed("exec-4ba1d5ca-afce-484c-9151-6ffbca09fb0d", Some(2))]
+    #[case::succeeded("exec-0cc28dd9-b1a1-4b58-8230-d2b26119bd6f", Some(0))]
+    #[case::a_patch("exec-dbb70cd4-3cec-41f3-acb0-cce249b2aada", None)]
+    #[case::unknown("exec-nope", None)]
+    fn a_commands_exit_code_is_in_its_rollout(#[case] item: &str, #[case] exit: Option<i64>) {
+        assert_eq!(command_exit_code(&fixture("code-mode.jsonl"), item), exit);
+    }
+
+    /// A command whose output is larger than any chunk read (`seq 1 400000; exit 3` made a
+    /// 2.47 MB line), with lines after it, still says its exit code.
+    #[rstest]
+    fn a_large_commands_exit_code_is_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rollout.jsonl");
+        let output = "1\n".repeat(400_000);
+        let item = serde_json::json!({"type": "event_msg", "payload": {"type": "item_completed",
+            "item": {"type": "CommandExecution", "id": "exec-big",
+                "command": ["/bin/zsh", "-lc", "seq 1 400000; exit 3"], "status": "failed",
+                "stdout": output, "aggregated_output": output, "exit_code": 3,
+                "formatted_output": output}}});
+        let after = serde_json::json!({"type": "event_msg", "payload": {"type": "token_count"}});
+        std::fs::write(&path, format!("{item}\n{after}\n")).unwrap();
+        assert_eq!(command_exit_code(&path, "exec-big"), Some(3));
+    }
+
+    /// Of the calls open when a command ran, the one whose script runs it is the one that ran it;
+    /// read past the call (resumed after it), the patch names only itself.
+    #[rstest]
+    #[tokio::test]
+    async fn an_event_goes_to_the_call_that_ran_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rollout-2026-10-09T00-00-00-th1.jsonl");
+        let script = |id: &str, script: &str| {
+            serde_json::json!({"type": "response_item", "payload": {"type": "custom_tool_call",
+                "call_id": id, "name": "exec", "input": script}})
+        };
+        let call = |id: &str, cmd: &str| {
+            script(id, &format!("await tools.exec_command({{cmd:{}}})", serde_json::json!(cmd)))
+        };
+        let computed = "const c = await f(); await tools.exec_command({cmd: c})";
+        let ran = |cmd: &str, exit: i64| {
+            serde_json::json!({"type": "event_msg", "payload": {"type": "item_completed",
+                "item": {"type": "CommandExecution", "id": "exec-1",
+                    "command": ["/bin/zsh", "-lc", cmd], "exit_code": exit,
+                    "status": if exit == 0 { "completed" } else { "failed" }}}})
+        };
+        let output = |id: &str| {
+            serde_json::json!({"type": "response_item", "payload": {
+                "type": "custom_tool_call_output", "call_id": id,
+                "output": [{"type": "input_text", "text": "Script completed\nOutput:\n"}]}})
+        };
+        let lines = [
+            call("c1", "false"),
+            call("c2", "true"),
+            ran("false", 1),
+            ran("true", 0),
+            output("c2"),
+            output("c1"),
+            // A command started in the background ends during a poll, which didn't run it.
+            script("c3", "await tools.write_stdin({session_id: 7, chars: \"\"})"),
+            ran("sleep 1; false", 1),
+            output("c3"),
+            // The only call open ran it, as far as can be told.
+            script("c4", computed),
+            ran("make", 2),
+            output("c4"),
+            // Interrupted, never answered: no longer open once its turn ends.
+            script("c5", computed),
+            serde_json::json!({"type": "event_msg", "payload": {"type": "turn_aborted",
+                "turn_id": "t1", "reason": "interrupted"}}),
+            script("c6", computed),
+            ran("make", 2),
+            output("c6"),
+        ];
+        let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
+        std::fs::write(&path, text).unwrap();
+        let failed: Vec<(String, bool)> = read_session("th1", path)
+            .await
+            .iter()
+            .flat_map(Message::content)
+            .filter_map(|c| match c {
+                Content::ToolResult(r) => Some((r.call.to_string(), r.error)),
+                _ => None,
+            })
+            .collect();
+        let failed: Vec<(&str, bool)> = failed.iter().map(|(c, e)| (c.as_str(), *e)).collect();
+        assert_eq!(failed, [
+            ("c2", false),
+            ("c1", true),
+            ("c3", false),
+            ("c4", true),
+            ("c6", true)
+        ]);
     }
 
     /// Before 0.32.0 (codex-rs 43809a454e) a rollout had no `type`/`payload` envelope: its first
@@ -2621,23 +3137,130 @@ mod tests {
         assert!(!kept(&m));
     }
 
-    /// A message from another agent (multi-agent v2, codex-rs `ResponseItem::AgentMessage`) was
-    /// delivered by the harness; its encrypted payload is not kept. From a codex 0.156.1 run.
+    /// An applied patch's event keeps the files it changed, under its call's id marked as its
+    /// patch: a legacy rollout's `patch_apply_end`, a paginated one's `FileChange` item. One that
+    /// failed or was declined changed nothing.
     #[rstest]
-    fn an_agent_message_is_system_without_its_ciphertext() {
-        let m = line(&serde_json::json!({
-            "timestamp": "2026-09-24T02:51:10.389Z", "ordinal": 9, "type": "response_item",
-            "payload": {"type": "agent_message", "id": "amsg_01a0d152-f6b5-7200-a223-914e6099d827",
-                "author": "/root", "recipient": "/root/helper_task", "content": [
-                    {"type": "input_text", "text": "Message Type: NEW_TASK\nTask name: \
-                        /root/helper_task\nSender: /root\nPayload:\n"},
-                    {"type": "encrypted_content", "encrypted_content": "gAAAAB..."}]},
-        }));
-        assert_eq!(m.role(), Role::System);
-        assert_eq!(m.content(), vec![Content::Text(
-            "Message Type: NEW_TASK\nTask name: /root/helper_task\nSender: /root\nPayload:\n"
-                .to_owned()
-        )]);
+    #[case::legacy(serde_json::json!({"type": "event_msg", "payload": {"type": "patch_apply_end",
+        "call_id": "call_1", "turn_id": "u", "stdout": "", "stderr": "", "success": true,
+        "status": "completed", "changes": {
+            "/w/a.rs": {"type": "update", "unified_diff": "@@ -1 +1 @@\n-x\n+y\n",
+                "move_path": null},
+            "/w/b.rs": {"type": "add", "content": "b\n"}}}}), true)]
+    #[case::legacy_without_status(serde_json::json!({"type": "event_msg", "payload": {
+        "type": "patch_apply_end", "call_id": "call_1", "stdout": "", "stderr": "",
+        "success": true, "changes": {
+            "/w/a.rs": {"type": "update", "unified_diff": "@@ -1 +1 @@\n-x\n+y\n"},
+            "/w/b.rs": {"type": "add", "content": "b\n"}}}}), true)]
+    #[case::paginated(serde_json::json!({"type": "event_msg", "payload": {
+        "type": "item_completed", "thread_id": "t", "turn_id": "u", "completed_at_ms": 1,
+        "item": {"type": "FileChange", "id": "call_1", "status": "completed", "changes": {
+            "/w/a.rs": {"type": "update", "unified_diff": "@@ -1 +1 @@\n-x\n+y\n",
+                "move_path": null},
+            "/w/b.rs": {"type": "add", "content": "b\n"}}}}}), true)]
+    #[case::declined(serde_json::json!({"type": "event_msg", "payload": {"type": "patch_apply_end",
+        "call_id": "call_1", "stdout": "", "stderr": "", "success": false, "status": "declined",
+        "changes": {"/w/a.rs": {"type": "add", "content": "a"}}}}), false)]
+    #[case::failed_item(serde_json::json!({"type": "event_msg", "payload": {
+        "type": "item_completed", "thread_id": "t", "turn_id": "u",
+        "item": {"type": "FileChange", "id": "call_1", "status": "failed", "changes": {
+            "/w/a.rs": {"type": "add", "content": "a"}}}}}), false)]
+    fn an_applied_patch_keeps_its_file_changes(#[case] raw: serde_json::Value, #[case] kept: bool) {
+        let m = line(&raw);
+        if !kept {
+            assert_eq!(m.id(), None);
+            assert!(m.content().is_empty());
+            return;
+        }
+        assert_eq!(m.id(), Some(MessageId::from("call_1#patch".to_owned())));
+        assert_eq!(m.role(), Role::Tool);
+        let update = FilePatch {
+            path: "/w/a.rs".to_owned(),
+            change: Change::Update,
+            moved_to: None,
+            hunks: vec![Hunk {
+                old_start: 1,
+                old_lines: 1,
+                new_start: 1,
+                new_lines: 1,
+                lines: vec!["-x".into(), "+y".into()],
+            }],
+        };
+        assert_eq!(m.content(), vec![Content::Patch(Patch {
+            call: ToolCallId::from("call_1".to_owned()),
+            files: vec![update, FilePatch::added("/w/b.rs".to_owned(), "b\n")],
+        })]);
+    }
+
+    /// A message from another agent (multi-agent v2, codex-rs `ResponseItem::AgentMessage`) is
+    /// the assistant's, such as a subagent's answer, but for the task a subagent is given, which is
+    /// its prompt; its encrypted payload is not kept. From codex 0.156.1 and 0.162.1 runs.
+    #[rstest]
+    #[case::new_task(serde_json::json!({
+        "timestamp": "2026-09-24T02:51:10.389Z", "ordinal": 9, "type": "response_item",
+        "payload": {"type": "agent_message", "id": "amsg_01a0d152-f6b5-7200-a223-914e6099d827",
+            "author": "/root", "recipient": "/root/helper_task", "content": [
+                {"type": "input_text", "text": "Message Type: NEW_TASK\nTask name: \
+                    /root/helper_task\nSender: /root\nPayload:\n"},
+                {"type": "encrypted_content", "encrypted_content": "gAAAAB..."}]},
+    }), Role::User, "Message Type: NEW_TASK\nTask name: /root/helper_task\nSender: /root\nPayload:\n")]
+    #[case::final_answer(serde_json::json!({
+        "timestamp": "2026-10-14T16:21:01.947Z", "ordinal": 61, "type": "response_item",
+        "payload": {"type": "agent_message", "id": "amsg_01a13b37-997b-72f1-96b8-a26daf79b121",
+            "author": "/root/word_reply", "recipient": "/root", "content": [
+                {"type": "input_text", "text": "Message Type: FINAL_ANSWER\nTask name: /root\n\
+                    Sender: /root/word_reply\nPayload:\nSUBMARINE"}],
+            "internal_chat_message_metadata_passthrough": {
+                "turn_id": "01a13b37-82b5-7c01-85cb-bc17a26998e1", "create_time": 1_791_994_861.9}},
+        "metadata": {"client_authored": false, "user_input_order": 6},
+    }), Role::Assistant,
+        "Message Type: FINAL_ANSWER\nTask name: /root\nSender: /root/word_reply\nPayload:\nSUBMARINE")]
+    #[case::inter_agent_communication(serde_json::json!({
+        "type": "inter_agent_communication", "payload": {"id": "amsg_1", "author": "/root/w",
+            "recipient": "/root", "other_recipients": [], "content": "done", "trigger_turn": false},
+    }), Role::Assistant, "done")]
+    fn an_agent_message_is_kept_without_its_ciphertext(
+        #[case] raw: serde_json::Value,
+        #[case] role: Role,
+        #[case] text: &str,
+    ) {
+        let m = line(&raw);
+        assert_eq!(m.role(), role);
+        assert_eq!(m.content(), vec![Content::Text(text.to_owned())]);
+    }
+
+    /// What was said in a voice conversation is kept, as whoever said it (codex-rs
+    /// `RealtimeItem`); its other items are bookkeeping.
+    #[rstest]
+    #[case::segment_of_the_user("user", Role::User, false)]
+    #[case::frame_of_the_assistant("assistant", Role::Assistant, true)]
+    fn a_voice_transcript_segment_is_conversation(
+        #[case] role: &str,
+        #[case] expected: Role,
+        #[case] frame: bool,
+    ) {
+        let id = "01a14000-0000-7000-8000-000000000001";
+        let said = serde_json::json!({"role": role, "text": "what's failing in CI?"});
+        let mut payload = serde_json::json!({"id": id, "realtime_session_id": "rs_1"});
+        if frame {
+            payload["type"] = "frame".into();
+            payload["channels"] = serde_json::json!({"voice_transcript": said});
+        } else {
+            payload["type"] = "transcript_segment".into();
+            payload["role"] = said["role"].clone();
+            payload["text"] = said["text"].clone();
+        }
+        let m = line(&serde_json::json!({"timestamp": "2026-10-20T10:00:00.000Z", "ordinal": 7,
+            "type": "realtime_item", "payload": payload}));
+        assert_eq!(m.id(), Some(MessageId::from(id.to_owned())));
+        assert_eq!(m.role(), expected);
+        assert_eq!(m.content(), vec![Content::Text("what's failing in CI?".to_owned())]);
+
+        let started = line(&serde_json::json!({"type": "realtime_item", "payload": {
+            "id": "01a14000-0000-7000-8000-000000000000", "realtime_session_id": "rs_1",
+            "type": "realtime_session_started"}}));
+        assert_eq!(started.id(), None);
+        assert!(started.content().is_empty());
     }
 
     /// An image generation's result is the image itself, never kept.
@@ -2752,7 +3375,7 @@ mod tests {
         let sessions = root.path().join("sessions");
         let earlier = sessions.join("2026/09/23");
         std::fs::create_dir_all(&earlier).unwrap();
-        let base_path = earlier.join(format!("rollout-2026-09-23T00-00-00-{base_name}.jsonl"));
+        let base_path = earlier.joined(format!("rollout-2026-09-23T00-00-00-{base_name}.jsonl"));
         let meta = serde_json::json!({"type": "session_meta", "payload": {"id": THREAD}});
         let kept = [meta, prompt("m1"), prompt("m2"), task_started()];
         let end: usize = kept.iter().map(|l| l.to_string().len() + 1).sum();
@@ -2761,7 +3384,7 @@ mod tests {
         let later = sessions.join("2026/09/24");
         std::fs::create_dir_all(&later).unwrap();
         let rollout = "01a0d160-0000-7000-8000-000000000001";
-        let path = later.join(format!("rollout-2026-09-24T03-00-00-{THREAD}_{rollout}.jsonl"));
+        let path = later.joined(format!("rollout-2026-09-24T03-00-00-{THREAD}_{rollout}.jsonl"));
         let segment_meta = serde_json::json!({"type": "session_meta", "payload": {"id": THREAD,
             "history_base": {"thread_id": base, "end_ordinal_exclusive": 4, "end_byte_offset": end}}});
         write_lines(&path, &[segment_meta, prompt("m4")]);

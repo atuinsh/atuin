@@ -1,9 +1,11 @@
 use atuin_client::auth::{self, AuthClient, MutateResponse};
 use atuin_client::settings::Settings;
+use atuin_common::userio;
 use clap::Parser;
 use eyre::{Result, bail};
 use secrecy::{ExposeSecret, SecretString};
 
+use super::NewPassword;
 use super::login::read_secret;
 use crate::i18n::fl;
 
@@ -37,7 +39,7 @@ impl Cmd {
         }
 
         let new_password =
-            self.new_password.clone().unwrap_or_else(|| read_secret(&fl!("prompt-new-password")));
+            self.new_password.clone().map_or_else(|| NewPassword::Change.read(), Ok)?;
 
         if new_password.expose_secret().is_empty() {
             bail!(fl!("change-password-provide-new"));
@@ -61,7 +63,7 @@ impl Cmd {
             }
         }
 
-        println!("{}", fl!("change-password-success"));
+        userio::log::info!("change-password-success");
 
         Ok(())
     }

@@ -2,7 +2,7 @@
 //!
 //! Plans come from the harness tools ([`atuin_common::harnesstools::resume`]); this layer adds
 //! what only the picker knows: whether the session's transcript is on this machine, where to
-//! resume one that isn't, and the user's `[ai.sessions.resume]` templates. Planning may walk the
+//! resume one that isn't, and the user's `[threads.resume]` templates. Planning may walk the
 //! harness's session directories, so the picker asks only for the selected session, never per
 //! row.
 //!
@@ -16,23 +16,27 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use atuin_client::ai_session::{HarnessKind, SourceId};
-use atuin_client::settings::AiSessionResume;
+use atuin_client::ai_session::{HarnessKind, Head, SourceId};
+use atuin_client::settings::{AiSessionResume, Settings};
+use atuin_common::executable::is_executable_with_path_search;
 use atuin_common::harnesstools::continuation::{self, Flattened};
+use atuin_common::harnesstools::kimi::Kimi;
 use atuin_common::harnesstools::rehydrate::{
-    ForkOf, RehydrateError, RehydrateMessage, RehydrateSession,
+    ForkOf, RehydrateError, RehydrateMessage, RehydrateSession, Rehydrated,
 };
-pub use atuin_common::harnesstools::resume::{ResumeError, ResumePlan, ResumeTarget, quote};
+pub use atuin_common::harnesstools::resume::{ResumeError, ResumePlan, ResumeTarget};
 use atuin_common::harnesstools::sync::{
     AppendOptions, AppendOutcome, Liveness, LocalTip, ReplaceOutcome, SessionSync as _, SyncError,
 };
 use atuin_common::harnesstools::{AnyHarness, Harness as _, fork};
+use atuin_common::path::PathBufExt as _;
 
 use super::ResumeContext;
 use super::catchup::{self, CatchUp, Held, Step, Why};
-use super::source::{SessionRow, SessionSource, harness_label};
+use super::source::{Relation, SessionRow, SessionSource, harness_arg, harness_label};
 
 /// Why a session can be viewed but not resumed here.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -40,7 +44,7 @@ pub enum NotResumable {
     #[error("atuin can't resume {0} sessions")]
     Unsupported(&'static str),
 
-    #[error("`{0}` isn't installed here (not found on PATH)")]
+    #[error("`{0}` isn't installed here (not found in PATH)")]
     NotInstalled(String),
 
     #[error("restoring it from sync failed: {0}")]
@@ -78,6 +82,8 @@ pub struct Resume {
     pub catch_up: bool,
     /// Whether an agent here has the session open, or may have.
     pub live: bool,
+    /// What restoring or catching the session up said, to tell the user once it resumes.
+    pub note: Option<String>,
 }
 
 impl Resume {
@@ -88,6 +94,15 @@ impl Resume {
             restore: None,
             catch_up: false,
             live: false,
+            note: None,
+        }
+    }
+
+    /// A session ready to resume with `plan`, and `note` to tell once it does.
+    pub fn noted(plan: ResumePlan, note: Option<String>) -> Self {
+        Self {
+            note,
+            ..Self::ready(plan)
         }
     }
 }
@@ -98,6 +113,14 @@ pub struct Restore {
     pub cwd: PathBuf,
     /// Why that isn't the directory the session ran in, when it isn't.
     pub note: Option<String>,
+}
+
+/// A session that [`Resumer::restore`] restored from sync, ready to resume with `plan`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Restored {
+    pub plan: ResumePlan,
+    /// The status line: `restored the thread from sync`, and what else to know of it.
+    pub status: String,
 }
 
 /// What a template's `{path}` shows as in the plan for a session not yet restored: its
@@ -112,14 +135,22 @@ pub struct Continued {
     pub plan: ResumePlan,
     /// What the target couldn't take as it was.
     pub flattened: Flattened,
+    /// The host whose branch it carries, as [`catchup::host_label`] names it, when it carries one
+    /// branch of several (or one named).
+    pub along: Option<String>,
     /// Why it resumes somewhere other than the directory the session ran in, when it does.
     pub note: Option<String>,
 }
 
 impl Continued {
-    /// The status line: `continuing in Codex: 42 tool calls become notes, reasoning dropped`.
+    /// The status line: `continuing in Codex: 42 tool calls become notes`, and whose branch it
+    /// carries (`; along @3f9a12bc's branch`) when it carries one of several.
     pub fn status(&self) -> String {
-        continuing(self.target, Some(&self.flattened))
+        let status = continuing(self.target, Some(&self.flattened));
+        match &self.along {
+            Some(host) => format!("{status}; along {host}'s branch"),
+            None => status,
+        }
     }
 }
 
@@ -204,7 +235,7 @@ pub trait Resumer: Send + Sync {
         source: &dyn SessionSource,
         session: &SessionRow,
         restore: &Restore,
-    ) -> Result<ResumePlan, NotResumable>;
+    ) -> Result<Restored, NotResumable>;
 
     /// Bring this machine's copy of `session` to `head` (one of its heads; the newest when
     /// `None`) from what `source` holds of it, and plan resuming it ([`super::catchup`]): restore
@@ -218,13 +249,16 @@ pub trait Resumer: Send + Sync {
     ) -> Result<CatchUp, NotResumable> {
         let resume = self.plan(session).await?;
         let (plan, status) = match &resume.restore {
-            Some(restore) => (self.restore(source, session, restore).await?, restored(restore)),
+            Some(restore) => {
+                let restored = self.restore(source, session, restore).await?;
+                (restored.plan, Some(restored.status))
+            }
             None => (resume.plan, None),
         };
         Ok(CatchUp::Ready { plan, status })
     }
 
-    /// Switch this machine's copy of `session` to `head`'s branch (the newest it can be switched
+    /// Switch this machine's copy of `session` to `head`'s branch (the only one it can be switched
     /// to when `None`), from what `source` holds of it, and plan resuming it ([`super::catchup`]):
     /// in place, keeping the history it shares with the branch as it is, and the copy as it was
     /// as a backup. Refused, with nothing written, unless sync holds every row of the copy, no
@@ -244,13 +278,16 @@ pub trait Resumer: Send + Sync {
         Vec::new()
     }
 
-    /// Write `session`, from what `source` holds of it, out as a new session of `target`
-    /// ([`continuation`]), and plan resuming that. Only once the user has chosen to.
+    /// Write `session`, from what `source` holds of it along `head` (one of its heads; for a
+    /// session that diverged, the newest when `None`: see [`restored_session`]), out as a new
+    /// session of `target` ([`continuation`]), and plan resuming that. Only once the user has
+    /// chosen to.
     async fn continue_in(
         &self,
         _source: &dyn SessionSource,
         session: &SessionRow,
         _target: HarnessKind,
+        _head: Option<&SourceId>,
     ) -> Result<Continued, NotResumable> {
         Err(NotResumable::Unsupported(harness_label(session.handle.harness)))
     }
@@ -279,13 +316,18 @@ pub fn shell_line(plan: &ResumePlan) -> String {
 }
 
 /// What a [`HarnessResumer`] reads and writes on this machine: the harness's transcripts and
-/// the programs on `PATH`. Tests swap it for one that touches nothing.
+/// the programs in `PATH`. Tests swap it for one that touches nothing.
 #[async_trait]
 pub trait Machine: Send + Sync {
     /// Where `harness` keeps session `id` here ([`Harness::locate`]).
     ///
     /// [`Harness::locate`]: atuin_common::harnesstools::Harness::locate
     async fn locate(&self, harness: AnyHarness, id: &str) -> Option<PathBuf>;
+
+    /// Fork the active branch of a local Kimi Code session.
+    async fn fork_kimi(&self, _id: &str) -> Result<ResumeTarget, NotResumable> {
+        Err(NotResumable::Fork("Kimi Code needs the original local session".into()))
+    }
 
     /// Write `session` out for `harness` ([`Harness::rehydrate`]).
     ///
@@ -294,7 +336,7 @@ pub trait Machine: Send + Sync {
         &self,
         harness: AnyHarness,
         session: &RehydrateSession,
-    ) -> Result<PathBuf, RehydrateError>;
+    ) -> Result<Rehydrated, RehydrateError>;
 
     /// Whether `program` can be run here.
     fn installed(&self, program: &str) -> bool;
@@ -350,9 +392,35 @@ pub trait Machine: Send + Sync {
     }
 }
 
-/// What the status line says of a session restored as `restore`, when anything.
-fn restored(restore: &Restore) -> Option<String> {
-    restore.note.as_ref().map(|note| format!("restored the session from sync; {note}"))
+/// What the status line says of a session restored as `restore`: that it was, and why it resumes
+/// where it does, when that isn't where it ran.
+/// The status line of a session restored as `restore` planned, `written` saying what its writer
+/// left out, if anything.
+fn restored(restore: &Restore, written: Option<&str>) -> String {
+    let mut status = "restored the thread from sync".to_owned();
+    for note in [restore.note.as_deref(), written].into_iter().flatten() {
+        status.push_str("; ");
+        status.push_str(note);
+    }
+    status
+}
+
+/// `notes` that say anything, joined as a status line's tail: `; ` between them.
+fn joined<'a>(notes: impl IntoIterator<Item = Option<&'a str>>) -> Option<String> {
+    let notes: Vec<&str> = notes.into_iter().flatten().collect();
+    (!notes.is_empty()).then(|| notes.join("; "))
+}
+
+/// How long [`ThisMachine`] spent writing session files, if it wrote any.
+static WRITING: parking_lot::Mutex<Option<Duration>> = parking_lot::const_mutex(None);
+
+/// How long this process spent writing session files out for the harness, if it wrote any.
+pub fn time_writing() -> Option<Duration> {
+    *WRITING.lock()
+}
+
+fn wrote(started: Instant) {
+    *WRITING.lock().get_or_insert_default() += started.elapsed();
 }
 
 /// This machine, as the harnesses themselves see it.
@@ -360,6 +428,13 @@ pub struct ThisMachine;
 
 #[async_trait]
 impl Machine for ThisMachine {
+    async fn fork_kimi(&self, id: &str) -> Result<ResumeTarget, NotResumable> {
+        let started = Instant::now();
+        let target = Kimi.fork(id).await.map_err(|e| NotResumable::Fork(e.to_string()))?;
+        wrote(started);
+        Ok(target)
+    }
+
     async fn locate(&self, harness: AnyHarness, id: &str) -> Option<PathBuf> {
         harness.locate(id).await
     }
@@ -368,12 +443,17 @@ impl Machine for ThisMachine {
         &self,
         harness: AnyHarness,
         session: &RehydrateSession,
-    ) -> Result<PathBuf, RehydrateError> {
-        harness.rehydrate(session).await
+    ) -> Result<Rehydrated, RehydrateError> {
+        let started = Instant::now();
+        let written = harness.rehydrate(session).await;
+        if written.is_ok() {
+            wrote(started);
+        }
+        written
     }
 
     fn installed(&self, program: &str) -> bool {
-        on_path(program)
+        is_executable_with_path_search(program)
     }
 
     async fn local_tip(
@@ -396,7 +476,12 @@ impl Machine for ThisMachine {
         lines: &[RehydrateMessage],
         options: &AppendOptions<'_>,
     ) -> Result<AppendOutcome, SyncError> {
-        harness.append(id, base, lines, options).await
+        let started = Instant::now();
+        let appended = harness.append(id, base, lines, options).await;
+        if appended.as_ref().is_ok_and(|outcome| !outcome.appended.is_empty()) {
+            wrote(started);
+        }
+        appended
     }
 
     async fn replace(
@@ -408,7 +493,12 @@ impl Machine for ThisMachine {
         options: &AppendOptions<'_>,
         backups: &Path,
     ) -> Result<ReplaceOutcome, SyncError> {
-        harness.replace(id, base, branch, options, backups).await
+        let started = Instant::now();
+        let replaced = harness.replace(id, base, branch, options, backups).await;
+        if replaced.is_ok() {
+            wrote(started);
+        }
+        replaced
     }
 }
 
@@ -425,35 +515,28 @@ pub struct HarnessResumer {
 
 /// Where copies switched to another branch are kept as they were: `ai/switched` in atuin's data
 /// directory (`data_dir`, `ATUIN_DATA_DIR`), which no agent lists sessions from.
-pub fn switched_dir() -> PathBuf {
-    atuin_client::settings::Settings::effective_data_dir().join("ai").join("switched")
+pub fn switched_dir(settings: &Settings) -> PathBuf {
+    settings.data_dir.join("ai").joined("switched")
 }
 
 impl HarnessResumer {
-    pub fn new(context: ResumeContext, templates: AiSessionResume) -> Self {
-        Self::on(context, templates, ThisMachine)
-    }
-
-    /// The resumer, keeping copies switched to another branch in `dir` instead of
-    /// [`switched_dir`].
-    #[cfg(test)]
-    #[must_use]
-    pub fn keeping_switched_in(mut self, dir: impl Into<PathBuf>) -> Self {
-        self.switched = dir.into();
-        self
+    pub fn new(context: ResumeContext, settings: &Settings) -> Self {
+        let templates = settings.threads.resume.clone();
+        Self::on(context, templates, ThisMachine, switched_dir(settings))
     }
 
     /// A resumer looking at `machine` instead of this one.
-    pub fn on(
+    fn on(
         context: ResumeContext,
         templates: AiSessionResume,
         machine: impl Machine + 'static,
+        switched: impl Into<PathBuf>,
     ) -> Self {
         Self {
             templates,
             context,
             machine: Box::new(machine),
-            switched: switched_dir(),
+            switched: switched.into(),
         }
     }
 
@@ -465,6 +548,12 @@ impl HarnessResumer {
         kind.harness()
             .and_then(|harness| self.unwritten_plan(harness, kind, &target).ok())
             .is_some_and(|plan| self.check_installed(&plan).is_ok())
+    }
+
+    fn local_kimi_main(&self, session: &SessionRow) -> bool {
+        session.host_id == self.context.host_id
+            && session.relation != Relation::Subagent
+            && Kimi::can_fork_id(session.handle.session.as_ref())
     }
 
     fn check_installed(&self, plan: &ResumePlan) -> Result<(), NotResumable> {
@@ -493,22 +582,29 @@ impl HarnessResumer {
     }
 
     /// Write `data` out as a transcript of `kind` (`failed` says why that failed), and plan
-    /// resuming it in `data.cwd`.
+    /// resuming it in `data.cwd`. With the plan comes the writer's [`Rehydrated::note`] of what
+    /// it left out, if anything.
     async fn write_out(
         &self,
         kind: HarnessKind,
         data: &RehydrateSession,
         failed: impl FnOnce(String) -> NotResumable + Send,
-    ) -> Result<ResumePlan, NotResumable> {
+    ) -> Result<(ResumePlan, Option<String>), NotResumable> {
         let harness = kind.harness().ok_or(NotResumable::Unsupported(harness_label(kind)))?;
-        let native = match self.machine.rehydrate(harness, data).await {
-            Ok(path) | Err(RehydrateError::AlreadyExists(path)) => path,
+        if kind != HarnessKind::Kimi && harness_arg(kind).is_none() {
+            return Err(failed(format!("atuin can't write {} sessions", harness_label(kind))));
+        }
+        let written = match self.machine.rehydrate(harness, data).await {
+            Ok(written) => written,
+            Err(RehydrateError::AlreadyExists(path)) if kind != HarnessKind::Kimi => {
+                Rehydrated::at(path)
+            }
             Err(e) => return Err(failed(e.to_string())),
         };
-        let target = ResumeTarget::new(&data.id).with_cwd(&data.cwd).with_native_path(native);
+        let target = ResumeTarget::new(&data.id).with_cwd(&data.cwd).with_native_path(written.path);
         let plan = harness.resume(&target, self.templates.template(kind))?.prepare()?;
         self.check_installed(&plan)?;
-        Ok(plan)
+        Ok((plan, written.note))
     }
 
     /// [`Resumer::restore`], along `head` (see [`restored_session`]).
@@ -518,28 +614,69 @@ impl HarnessResumer {
         session: &SessionRow,
         restore: &Restore,
         head: Option<&SourceId>,
-    ) -> Result<ResumePlan, NotResumable> {
-        let data = restored_session(source, session, &restore.cwd, head)
-            .await
-            .map_err(|e| NotResumable::Restore(format!("{e:#}")))?;
-        self.write_out(session.handle.harness, &data, NotResumable::Restore).await
+    ) -> Result<Restored, NotResumable> {
+        let mut data = if session.handle.harness == HarnessKind::Kimi {
+            // The writer needs the whole tree, including undo markers beside the active path.
+            if head.is_some() {
+                return Err(NotResumable::Restore(
+                    "Kimi Code cannot restore a selected branch".into(),
+                ));
+            }
+            source.rehydrate(&session.handle, &restore.cwd).await
+        } else {
+            let one_branch = catchup::writes_one_branch(session.handle.harness);
+            restored_session(source, session, &restore.cwd, head, one_branch)
+                .await
+                .map(|(data, _)| data)
+        }
+        .map_err(|e| NotResumable::Restore(format!("{e:#}")))?;
+        data.fork_of = restored_fork_of(session);
+        let (plan, written) =
+            self.write_out(session.handle.harness, &data, NotResumable::Restore).await?;
+        Ok(Restored {
+            plan,
+            status: restored(restore, written.as_deref()),
+        })
     }
 }
 
-/// `session` as `source` holds it, to be written out and resumed in `cwd`: along `head` (or, for
-/// a session that diverged, its newest head) when there is one ([`catchup::branch_rows`]), so no
-/// other branch's messages come with it; else every row synced of it.
+/// The session that `session` was forked from, for a restore of it to name as a fork names it, when
+/// its harness writes that link on a restore. A fork is of a session of its own harness, so only
+/// such a parent counts. `None` for any other session, and for a harness whose restores write no
+/// fork link, as [`Harness::restores_fork_links`] says.
+///
+/// [`Harness::restores_fork_links`]: atuin_common::harnesstools::Harness::restores_fork_links
+fn restored_fork_of(session: &SessionRow) -> Option<ForkOf> {
+    let kind = session.handle.harness;
+    let parent = session.parent.as_ref().filter(|parent| parent.harness == kind)?;
+    let links = kind.harness().is_some_and(|harness| harness.restores_fork_links());
+    (links && session.relation == Relation::Fork).then(|| ForkOf {
+        id: parent.session.to_string(),
+        atuin_id: None,
+        path: None,
+    })
+}
+
+/// `session` as `source` holds it, to be written out and resumed in `cwd`, along one branch when
+/// [`catchup::branch_rows`] picks one, so no other branch's messages come with it. That branch is
+/// `head` when supplied. A divergent session, a Kimi session or a request for `one_branch`
+/// defaults to the newest head. Other sessions include every synced row. The result also
+/// identifies the selected head, if any.
 async fn restored_session(
     source: &dyn SessionSource,
     session: &SessionRow,
     cwd: &Path,
     head: Option<&SourceId>,
-) -> eyre::Result<RehydrateSession> {
+    one_branch: bool,
+) -> eyre::Result<(RehydrateSession, Option<Head>)> {
     let mut data = source.rehydrate(&session.handle, cwd).await?;
-    if let Some(rows) = catchup::branch_rows(source, &session.handle, head).await? {
-        data.messages = rows;
-    }
-    Ok(data)
+    let Some((rows, along)) =
+        catchup::branch_rows(source, &session.handle, head, one_branch).await?
+    else {
+        return Ok((data, None));
+    };
+    data.messages = rows;
+    Ok((data, along))
 }
 
 /// This machine's copy of a session, as [`HarnessResumer::plan_here`] read it.
@@ -569,29 +706,48 @@ impl HarnessResumer {
         }
         // The harness decides first (a subagent is never resumable, whatever is on disk).
         harness.resume_plan(&target)?;
+        let writable = harness_arg(kind).is_some();
+        // Amp keeps its threads on its servers: there is no copy here to catch up or restore.
+        if let AnyHarness::Amp(_) = harness {
+            target.cwd = Some(resolve_cwd(session.cwd.as_deref(), &self.context).cwd);
+            let resume = Resume::ready(harness.resume(&target, template)?.prepare()?);
+            self.check_installed(&resume.plan)?;
+            return Ok((resume, None));
+        }
 
         let resume = match self.machine.locate(harness, id).await {
             Some(native) => {
-                // A session restored here before (another host's, or this host's whose directory
-                // is gone too): resume where it was restored to.
-                if !session.cwd.as_deref().is_some_and(Path::is_dir) {
+                // A restored copy can use a different checkout. Kimi Code needs
+                // the local workspace that its session records.
+                if writable && !session.cwd.as_deref().is_some_and(Path::is_dir) {
                     target.cwd = Some(resolve_cwd(session.cwd.as_deref(), &self.context).cwd);
                 }
-                let target = target.with_native_path(native);
                 // Where this copy works, as it records; else where the session works here,
                 // which for another host's session isn't where it was recorded.
                 let tip = self.machine.local_tip(harness, id).await;
+                // Reading the copy can move it: a rollout Codex compressed is made plain again.
+                let native = match &tip {
+                    Ok(Some(tip)) if !native.exists() => tip.native_path.clone(),
+                    _ => native,
+                };
+                let mut target = target.with_native_path(native);
                 let recorded = tip.as_ref().ok().and_then(|t| t.as_ref()?.cwd.clone());
+                if !writable && recorded.is_some() {
+                    target.cwd.clone_from(&recorded);
+                }
                 let dir = recorded
                     .filter(|dir| dir.is_dir())
                     .or_else(|| local_dir(session.cwd.as_deref(), &self.context));
                 let live = self.machine.is_live(harness, id, dir.as_deref()).await;
                 let resume = Resume {
-                    catch_up: true,
+                    catch_up: writable,
                     live: live != Liveness::NotLive,
                     ..Resume::ready(harness.resume(&target, template)?.prepare()?)
                 };
                 (resume, Some(Copy { tip, dir }))
+            }
+            None if kind == HarnessKind::Kimi && !Kimi::can_fork_id(id) => {
+                return Err(ResumeError::NotResumable("expected a Kimi main session").into());
             }
             None => {
                 let restore = resolve_cwd(session.cwd.as_deref(), &self.context);
@@ -620,7 +776,7 @@ impl Resumer for HarnessResumer {
         source: &dyn SessionSource,
         session: &SessionRow,
         restore: &Restore,
-    ) -> Result<ResumePlan, NotResumable> {
+    ) -> Result<Restored, NotResumable> {
         self.restore_along(source, session, restore, None).await
     }
 
@@ -634,19 +790,22 @@ impl Resumer for HarnessResumer {
         let (resume, copy) = self.plan_here(session).await?;
         let ready = |plan, status| Ok(CatchUp::Ready { plan, status });
         if let Some(restore) = &resume.restore {
-            let plan = self.restore_along(source, session, restore, head).await?;
-            return ready(plan, restored(restore));
+            let restored = self.restore_along(source, session, restore, head).await?;
+            return ready(restored.plan, Some(restored.status));
         }
         let Some(Copy { tip, dir }) = copy else {
             return ready(resume.plan, None);
         };
+        if !resume.catch_up {
+            return ready(resume.plan, None);
+        }
         let tip = match tip {
             Ok(Some(tip)) => Ok(tip),
             Ok(None) => {
                 // Gone since it was located: restored, as a copy that isn't here is.
                 let restore = resolve_cwd(session.cwd.as_deref(), &self.context);
-                let plan = self.restore_along(source, session, &restore, head).await?;
-                return ready(plan, restored(&restore));
+                let restored = self.restore_along(source, session, &restore, head).await?;
+                return ready(restored.plan, Some(restored.status));
             }
             Err(e) => Err(e),
         };
@@ -670,8 +829,7 @@ impl Resumer for HarnessResumer {
         let here = &self.context.host_id;
         let tip = match tip {
             Ok(tip) => tip,
-            // A copy the agent can't read, or can't catch up (opencode 2.0's): never resumed
-            // as if it were caught up.
+            // A copy the agent can't read: never resumed as if it were caught up.
             Err(e) => {
                 let branches = catchup::branches(&analysis, None, here);
                 return Ok(held(Why::Refused(e.to_string()), kind, resume.plan, branches, chosen));
@@ -761,7 +919,8 @@ impl Resumer for HarnessResumer {
         let analysis = analysis.ok_or_else(|| {
             fail("its branches aren't known yet: the daemon hasn't synced its messages".to_owned())
         })?;
-        let head = catchup::switch_to(&analysis, kind, head, &tip).map_err(fail)?;
+        let (now, here) = (jiff::Timestamp::now(), &self.context.host_id);
+        let head = catchup::switch_to(&analysis, kind, head, &tip, now, here).map_err(fail)?;
         let running = || fail(format!("{} is running this session here", harness_label(kind)));
         // Never under an agent that may be writing the session: checked again as it is written.
         if resume.live {
@@ -819,13 +978,16 @@ impl Resumer for HarnessResumer {
         AnyHarness::all()
             .iter()
             .map(HarnessKind::from)
-            .filter(|kind| *kind != own && self.runs_here(*kind, session))
+            .filter(|kind| *kind != own && harness_arg(*kind).is_some())
+            .filter(|kind| self.runs_here(*kind, session))
             .collect()
     }
 
-    /// Every harness atuin writes forks (Copilot isn't one), when installed.
     fn can_fork(&self, session: &SessionRow) -> bool {
-        self.runs_here(session.handle.harness, session)
+        let kind = session.handle.harness;
+        (harness_arg(kind).is_some()
+            || (kind == HarnessKind::Kimi && self.local_kimi_main(session)))
+            && self.runs_here(kind, session)
     }
 
     async fn fork(
@@ -836,11 +998,36 @@ impl Resumer for HarnessResumer {
     ) -> Result<Forked, NotResumable> {
         let kind = session.handle.harness;
         let harness = kind.harness().ok_or(NotResumable::Unsupported(harness_label(kind)))?;
+        if kind == HarnessKind::Kimi {
+            if !self.local_kimi_main(session) || from.rows.is_some() || from.tip.is_some() {
+                return Err(NotResumable::Fork(
+                    "Kimi Code needs the active local main session".into(),
+                ));
+            }
+            let planned = ResumeTarget::new("atuin")
+                .with_cwd(session.cwd.as_ref().unwrap_or(&self.context.cwd));
+            self.check_installed(&self.unwritten_plan(harness, kind, &planned)?)?;
+            let target = self.machine.fork_kimi(session.handle.session.as_ref()).await?;
+            let plan = harness.resume(&target, self.templates.template(kind))?.prepare()?;
+            return Ok(Forked {
+                harness: kind,
+                id: target.id,
+                plan,
+                note: None,
+            });
+        }
+        if harness_arg(kind).is_none() {
+            return Err(NotResumable::Fork(format!(
+                "atuin can't write {} sessions",
+                harness_label(kind)
+            )));
+        }
         let fail = |e: String| NotResumable::Fork(e);
         let restore = resolve_cwd(session.cwd.as_deref(), &self.context);
         // Restored as a resume would restore it (along its newest head, when it diverged), should
         // pi need it written out below.
-        let mut original = restored_session(source, session, &restore.cwd, None)
+        let one_branch = catchup::writes_one_branch(kind);
+        let (mut original, _) = restored_session(source, session, &restore.cwd, None, one_branch)
             .await
             .map_err(|e| fail(format!("{e:#}")))?;
         // Checked before anything is written. A fork of no conversation is refused, as a
@@ -862,7 +1049,7 @@ impl Resumer for HarnessResumer {
             AnyHarness::Pi(_) => Some(match self.machine.locate(harness, id).await {
                 Some(path) => path,
                 None => match self.machine.rehydrate(harness, &original).await {
-                    Ok(path) | Err(RehydrateError::AlreadyExists(path)) => path,
+                    Ok(Rehydrated { path, .. }) | Err(RehydrateError::AlreadyExists(path)) => path,
                     Err(e) => return Err(fail(format!("restoring the original: {e}"))),
                 },
             }),
@@ -879,12 +1066,12 @@ impl Resumer for HarnessResumer {
         };
         let forked = fork::fork(harness, &original, of, from.tip.as_deref())
             .ok_or_else(|| fail(NO_TIP.to_owned()))?;
-        let plan = self.write_out(kind, &forked, fail).await?;
+        let (plan, written) = self.write_out(kind, &forked, fail).await?;
         Ok(Forked {
             harness: kind,
             id: forked.id,
             plan,
-            note: restore.note,
+            note: joined([restore.note.as_deref(), written.as_deref()]),
         })
     }
 
@@ -893,18 +1080,35 @@ impl Resumer for HarnessResumer {
         source: &dyn SessionSource,
         session: &SessionRow,
         target: HarnessKind,
+        head: Option<&SourceId>,
     ) -> Result<Continued, NotResumable> {
         let from_kind = session.handle.harness;
         let from =
             from_kind.harness().ok_or(NotResumable::Unsupported(harness_label(from_kind)))?;
         let into = target.harness().ok_or(NotResumable::Unsupported(harness_label(target)))?;
         let fail = |e: String| NotResumable::Continue(harness_label(target), e);
+        if harness_arg(target).is_none() {
+            return Err(fail("atuin can't write its threads".to_owned()));
+        }
         if from_kind == target {
             return Err(fail("it's that agent's own session".to_owned()));
         }
         let restore = resolve_cwd(session.cwd.as_deref(), &self.context);
-        let original = source
-            .rehydrate(&session.handle, &restore.cwd)
+        // A Kimi undo can move the tip back to an ancestor without adding a message.
+        // Only the local log records that switch until the next turn arrives.
+        let local_head = if from_kind == HarnessKind::Kimi && head.is_none() {
+            match self.machine.local_tip(from, session.handle.session.as_ref()).await {
+                Ok(Some(tip)) => Some(SourceId::from(
+                    tip.tip_source_id.ok_or_else(|| fail("no active Kimi branch".to_owned()))?,
+                )),
+                Ok(None) => None,
+                Err(error) => return Err(fail(error.to_string())),
+            }
+        } else {
+            None
+        };
+        let head = head.or(local_head.as_ref());
+        let (original, along) = restored_session(source, session, &restore.cwd, head, false)
             .await
             .map_err(|e| fail(format!("{e:#}")))?;
         let atuin_id = session.atuin_id.to_string();
@@ -912,12 +1116,13 @@ impl Resumer for HarnessResumer {
         // Checked before anything is written.
         let planned = ResumeTarget::new(&continued.session.id).with_cwd(&continued.session.cwd);
         self.check_installed(&self.unwritten_plan(into, target, &planned)?)?;
-        let plan = self.write_out(target, &continued.session, fail).await?;
+        let (plan, written) = self.write_out(target, &continued.session, fail).await?;
         Ok(Continued {
             target,
             plan,
             flattened: continued.flattened,
-            note: restore.note,
+            along: along.map(|head| catchup::host_label(&head, &self.context.host_id)),
+            note: joined([restore.note.as_deref(), written.as_deref()]),
         })
     }
 }
@@ -1020,26 +1225,9 @@ fn in_checkout(original: &Path, context: &ResumeContext) -> Option<PathBuf> {
     })
 }
 
-/// Whether `program` can be run: a path to a file, or a file of that name in a `PATH` directory
-/// (executable, on unix; on Windows, also with any of the `PATHEXT` extensions, as `cmd` finds
-/// `cmd.exe`).
-pub fn on_path(program: &str) -> bool {
-    find_program(program).is_some()
-}
-
-/// The file [`on_path`] finds for `program`, so that what runs is what was checked: on Windows that
-/// is `claude.cmd` for `claude`, which spawning the bare name would not find.
-pub fn find_program(program: &str) -> Option<PathBuf> {
-    if program.contains(std::path::MAIN_SEPARATOR) || program.contains('/') {
-        return runnable(Path::new(program));
-    }
-    let paths = std::env::var_os("PATH")?;
-    std::env::split_paths(&paths).find_map(|dir| runnable(&dir.join(program)))
-}
-
-/// The program a plan runs, as [`on_path`] should check it: a relative path such as
-/// `./bin/wrapper` names a file under the directory the command runs from, not the one the
-/// picker was opened in.
+/// The program a plan runs, as [`is_executable_with_path_search`] should check it: a relative
+/// path such as `./bin/wrapper` names a file under the directory the command runs from, not the
+/// one the picker was opened in.
 pub fn program_to_check(plan: &ResumePlan) -> String {
     let program = Path::new(&plan.program);
     let has_dir = plan.program.contains(std::path::MAIN_SEPARATOR) || plan.program.contains('/');
@@ -1048,34 +1236,6 @@ pub fn program_to_check(plan: &ResumePlan) -> String {
             cwd.join(program).to_string_lossy().into_owned()
         }
         _ => plan.program.clone(),
-    }
-}
-
-/// The file at `path`, if it can be run (on Windows, `path` with a `PATHEXT` extension also counts).
-fn runnable(path: &Path) -> Option<PathBuf> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        path.metadata()
-            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-            .then(|| path.to_path_buf())
-    }
-    #[cfg(windows)]
-    {
-        if path.is_file() {
-            return Some(path.to_path_buf());
-        }
-        let extensions = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into());
-        extensions.split(';').filter(|ext| !ext.is_empty()).find_map(|ext| {
-            let mut with_ext = path.as_os_str().to_owned();
-            with_ext.push(ext);
-            let with_ext = PathBuf::from(with_ext);
-            with_ext.is_file().then_some(with_ext)
-        })
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        path.is_file().then(|| path.to_path_buf())
     }
 }
 
