@@ -1,7 +1,8 @@
+use std::borrow::Cow;
 use std::collections::HashSet;
+use std::path::MAIN_SEPARATOR;
 
 use atuin_client::history::{History, HistoryId};
-use atuin_common::path::DisplayRichExt;
 use easy_cast::Conv;
 use lasso::{Rodeo, Spur};
 use tracing::instrument;
@@ -36,8 +37,7 @@ impl CommandData {
         let session = Uuid::parse_str(&history.session).ok()?;
         let timestamp = history.timestamp.as_second();
 
-        let dir_key =
-            interner.get_or_intern(history.cwd.display_rich().trailing_slash(true).to_string());
+        let dir_key = interner.get_or_intern(Self::directory_key(&history.cwd));
         let host_key = interner.get_or_intern(history.cmd_origin.as_str());
 
         Some(Self {
@@ -48,6 +48,17 @@ impl CommandData {
             hosts: HashSet::from([host_key]),
             sessions: HashSet::from([session]),
         })
+    }
+
+    /// The key that the index stores the directory `dir` under. It ends with a separator.
+    fn directory_key(dir: &str) -> Cow<'_, str> {
+        if dir.ends_with(MAIN_SEPARATOR) {
+            return Cow::Borrowed(dir);
+        }
+        let mut key = String::with_capacity(dir.len() + MAIN_SEPARATOR.len_utf8());
+        key.push_str(dir);
+        key.push(MAIN_SEPARATOR);
+        Cow::Owned(key)
     }
 
     /// Add an invocation from a history entry.
@@ -63,8 +74,7 @@ impl CommandData {
         self.count += 1;
 
         // Update pre-computed indexes for O(1) filter lookups
-        let dir_key =
-            interner.get_or_intern(history.cwd.display_rich().trailing_slash(true).to_string());
+        let dir_key = interner.get_or_intern(Self::directory_key(&history.cwd));
         self.directories.insert(dir_key);
         self.hosts.insert(interner.get_or_intern(history.cmd_origin.as_str()));
         self.sessions.insert(session);
@@ -184,6 +194,7 @@ impl CommandData {
 #[cfg(test)]
 mod tests {
     use atuin_client::settings::Search;
+    use atuin_common::path::DisplayRichExt as _;
     use jiff::Timestamp;
     use rstest::rstest;
 
