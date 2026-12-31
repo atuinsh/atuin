@@ -120,6 +120,12 @@ impl SqliteStore {
         Self::from_builder(Sqlite::builder_in_memory(), timeout).await
     }
 
+    /// The underlying connection pool. Test-only: used to damage rows.
+    #[cfg(test)]
+    pub(crate) fn pool(&self) -> &SqlitePool {
+        self.sqlite.pool()
+    }
+
     async fn from_builder(builder: SqliteBuilder<'_>, timeout: Duration) -> Result<Self> {
         let sqlite = builder.timeout(timeout).open().await?;
 
