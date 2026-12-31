@@ -90,11 +90,16 @@ impl Keymap {
         None
     }
 
-    /// Check if any binding starts with the given single key as the first key
-    /// of a multi-key sequence. Used to detect pending multi-key sequences.
+    /// Check whether any non-noop binding starts with the given single key as
+    /// the first key of a multi-key sequence. Sequences whose rules all map to
+    /// `Action::Noop` are ignored so that disabling a sequence frees its first
+    /// key.
     pub fn has_sequence_starting_with(&self, prefix: &SingleKey) -> bool {
-        self.bindings.keys().any(|ki| match ki {
-            KeyInput::Sequence(keys) => keys.first() == Some(prefix),
+        self.bindings.iter().any(|(ki, binding)| match ki {
+            KeyInput::Sequence(keys) => {
+                keys.first() == Some(prefix)
+                    && binding.rules.iter().any(|rule| rule.action != Action::Noop)
+            }
             KeyInput::Single(_) => false,
         })
     }
@@ -160,6 +165,73 @@ mod tests {
 
         let h = SingleKey::parse("h").unwrap();
         assert!(!keymap.has_sequence_starting_with(&h));
+    }
+
+    #[rstest]
+    fn has_sequence_starting_with_ignores_noop_only_sequence() {
+        let mut keymap = Keymap::new();
+        keymap.bind(KeyInput::parse("d d").unwrap(), Action::Noop);
+        keymap.bind(KeyInput::parse("d").unwrap(), Action::Delete);
+
+        let d = SingleKey::parse("d").unwrap();
+        assert!(!keymap.has_sequence_starting_with(&d));
+
+        let ctx = make_ctx(0, 0, 0, 10);
+        assert_eq!(keymap.resolve(&KeyInput::parse("d").unwrap(), &ctx), Some(Action::Delete));
+    }
+
+    #[rstest]
+    fn has_sequence_starting_with_keeps_active_sibling_sequence() {
+        let mut keymap = Keymap::new();
+        keymap.bind(KeyInput::parse("d").unwrap(), Action::Delete);
+        keymap.bind(KeyInput::parse("d d").unwrap(), Action::Noop);
+        keymap.bind(KeyInput::parse("d w").unwrap(), Action::DeleteWordAfter);
+
+        let d = SingleKey::parse("d").unwrap();
+        assert!(keymap.has_sequence_starting_with(&d));
+
+        let ctx = make_ctx(0, 0, 0, 10);
+        assert_eq!(keymap.resolve(&KeyInput::parse("d d").unwrap(), &ctx), Some(Action::Noop));
+        assert_eq!(
+            keymap.resolve(&KeyInput::parse("d w").unwrap(), &ctx),
+            Some(Action::DeleteWordAfter)
+        );
+    }
+
+    #[rstest]
+    fn has_sequence_starting_with_multiple_prefixes() {
+        let mut keymap = Keymap::new();
+        keymap.bind(KeyInput::parse("d d").unwrap(), Action::Noop);
+        keymap.bind(KeyInput::parse("g g").unwrap(), Action::ScrollToTop);
+
+        assert!(!keymap.has_sequence_starting_with(&SingleKey::parse("d").unwrap()));
+        assert!(keymap.has_sequence_starting_with(&SingleKey::parse("g").unwrap()));
+    }
+
+    #[rstest]
+    fn has_sequence_starting_with_conditional_noop() {
+        let mut keymap = Keymap::new();
+        keymap.bind_conditional(KeyInput::parse("d d").unwrap(), vec![
+            KeyRule::when(ConditionAtom::ListAtStart, Action::Noop),
+            KeyRule::always(Action::Noop),
+        ]);
+        keymap.bind_conditional(KeyInput::parse("g g").unwrap(), vec![
+            KeyRule::when(ConditionAtom::ListAtStart, Action::Noop),
+            KeyRule::always(Action::ScrollToTop),
+        ]);
+
+        assert!(!keymap.has_sequence_starting_with(&SingleKey::parse("d").unwrap()));
+        assert!(keymap.has_sequence_starting_with(&SingleKey::parse("g").unwrap()));
+    }
+
+    #[rstest]
+    fn single_key_noop_still_resolves() {
+        let mut keymap = Keymap::new();
+        let d = KeyInput::parse("d").unwrap();
+        keymap.bind(d.clone(), Action::Noop);
+
+        let ctx = make_ctx(0, 0, 0, 10);
+        assert_eq!(keymap.resolve(&d, &ctx), Some(Action::Noop));
     }
 
     #[rstest]
