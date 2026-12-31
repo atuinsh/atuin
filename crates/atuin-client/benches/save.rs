@@ -8,7 +8,7 @@
 
 mod support;
 
-use std::cell::{Cell, LazyCell};
+use std::cell::LazyCell;
 use std::hint::black_box;
 
 use atuin_client::history::History;
@@ -16,7 +16,9 @@ use atuin_client::history::store::HistoryStore;
 use atuin_client::settings::Settings;
 use atuin_common::env::MockEnv;
 use atuin_common::test_utils::corpus::Corpus;
+use atuin_domain::record::{RecordSeriesKey, RecordTag};
 use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
+use easy_cast::Conv;
 use support::{HISTORY_LINES, SEED, history};
 use tempfile::TempDir;
 
@@ -87,46 +89,58 @@ fn save(c: &mut Criterion) {
         )
     });
 
-    // Each iteration saves commands that aren't in the database yet.
-    let next = Cell::new(HISTORY_LINES);
-    let new_entries = || -> Vec<_> {
-        let first = next.replace(next.get() + SAVED);
-        (first..first + SAVED)
-            .map(|i| history(i, entries[i % HISTORY_LINES].command.clone()))
-            .collect()
-    };
+    let new = LazyCell::new(|| -> Vec<_> {
+        (0..SAVED).map(|i| history(HISTORY_LINES + i, entries[i].command.clone())).collect()
+    });
 
     c.bench_function(&format!("client_history_start/{SAVED}_commands"), |b| {
-        let db = &*db;
+        let (db, new) = (&*db, &*new);
         b.iter_batched(
-            new_entries,
-            |entries| {
-                for entry in &entries {
+            // Delete what the previous iteration saved, so that the database doesn't grow.
+            || {
+                let rows = runtime.block_on(async {
+                    let ids = new.iter().map(|entry| entry.id);
+                    db.delete_rows(ids).await.expect("the database is writable");
+                    db.history_count(true).await.expect("the database is readable")
+                });
+                assert_eq!(rows, i64::conv(HISTORY_LINES));
+            },
+            |()| {
+                for entry in new {
                     runtime.block_on(db.save(entry)).expect("the database is writable");
                 }
             },
-            BatchSize::SmallInput,
+            BatchSize::PerIteration,
         );
     });
     c.bench_function(&format!("client_history_end/{SAVED}_commands"), |b| {
-        let (db, store) = (&*db, &*store);
+        let (db, store, new) = (&*db, &*store, &*new);
+        runtime.block_on(db.save_bulk(new)).expect("the database is writable");
+        let series = RecordSeriesKey::new(store.host_id, RecordTag::History);
         b.iter_batched(
+            // Delete what the previous iteration saved, so that the store doesn't grow.
             || {
-                let entries = new_entries();
-                runtime.block_on(db.save_bulk(&entries)).expect("the database is writable");
-                entries
+                let records = runtime.block_on(async {
+                    let saved =
+                        store.store.next(&series, u64::conv(HISTORY_LINES), u64::conv(SAVED));
+                    for record in saved.await.expect("the store is readable") {
+                        store.store.delete(record.id).await.expect("the store is writable");
+                    }
+                    store.store.len(&series).await.expect("the store is readable")
+                });
+                assert_eq!(records, u64::conv(HISTORY_LINES));
             },
-            |entries| {
-                for entry in &entries {
+            |()| {
+                for entry in new {
                     runtime.block_on(async {
                         let entry = db.load(entry.id).await.expect("the database is readable");
-                        let entry = entry.expect("the command was just saved");
+                        let entry = entry.expect("the command was saved");
                         db.update(&entry).await.expect("the database is writable");
                         store.push(entry).await.expect("the store is writable");
                     });
                 }
             },
-            BatchSize::SmallInput,
+            BatchSize::PerIteration,
         );
     });
 }

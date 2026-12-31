@@ -8,7 +8,7 @@
 
 mod support;
 
-use std::cell::{Cell, LazyCell};
+use std::cell::LazyCell;
 use std::hint::black_box;
 use std::path::PathBuf;
 
@@ -98,19 +98,20 @@ fn records(c: &mut Criterion) {
     });
 }
 
+/// A database that holds the first `count` messages.
+async fn database_with(messages: &Messages, count: usize) -> AiSessionDatabase {
+    let db = AiSessionDatabase::in_memory().await.expect("the database opens");
+    for i in 0..count {
+        db.append(&messages.get(i)).await.expect("the database is writable");
+    }
+    db
+}
+
 fn database(c: &mut Criterion) {
     let runtime = support::runtime();
     let messages = LazyCell::new(Messages::new);
-    let saved = SESSIONS * SESSION_MESSAGES;
-    let db = LazyCell::new(|| {
-        runtime.block_on(async {
-            let db = AiSessionDatabase::in_memory().await.expect("the database opens");
-            for i in 0..saved {
-                db.append(&messages.get(i)).await.expect("the database is writable");
-            }
-            db
-        })
-    });
+    let db =
+        LazyCell::new(|| runtime.block_on(database_with(&messages, SESSIONS * SESSION_MESSAGES)));
 
     c.bench_function(&format!("client_thread_read/{QUERIES}x{SESSION_MESSAGES}_messages"), |b| {
         let db = &*db;
@@ -137,18 +138,20 @@ fn database(c: &mut Criterion) {
         b.iter(|| support::repeat(QUERIES, run));
     });
 
-    // Last, because it adds sessions to the database.
-    let next = Cell::new(saved);
-    c.bench_function("client_thread_append/1_message", |b| {
-        let db = &*db;
+    c.bench_function(&format!("client_thread_append/{RECORDS}_messages"), |b| {
+        let new: Vec<_> = (SESSION_MESSAGES..).take(RECORDS).map(|i| messages.get(i)).collect();
         b.iter_batched(
-            || messages.get(next.replace(next.get() + 1)),
-            |message| {
-                let appended =
-                    runtime.block_on(db.append(&message)).expect("the database is writable");
-                assert!(matches!(appended, Appended::New));
+            // A deleted session leaves a row behind, so start each iteration with a new database.
+            || runtime.block_on(database_with(&messages, SESSION_MESSAGES)),
+            |db| {
+                for message in &new {
+                    let appended =
+                        runtime.block_on(db.append(message)).expect("the database is writable");
+                    assert!(matches!(appended, Appended::New));
+                }
+                db
             },
-            BatchSize::SmallInput,
+            BatchSize::PerIteration,
         );
     });
 }

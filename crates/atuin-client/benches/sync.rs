@@ -8,7 +8,7 @@
 
 mod support;
 
-use std::cell::{Cell, LazyCell};
+use std::cell::LazyCell;
 use std::hint::black_box;
 
 use atuin_client::history::store::HistoryStore;
@@ -65,26 +65,34 @@ fn save_page(c: &mut Criterion) {
     let records = LazyCell::new(|| encrypted(HISTORY_LINES));
     let store = LazyCell::new(|| runtime.block_on(support::store(&records)));
 
-    // Each iteration saves records that aren't in the store yet.
-    let next = Cell::new(HISTORY_LINES);
-    let new_page = || {
+    let page = LazyCell::new(|| {
         let mut page = records[..RECORDS].to_vec();
-        for record in &mut page {
-            let i = next.replace(next.get() + 1);
+        for (i, record) in (HISTORY_LINES..).zip(&mut page) {
             record.id = RecordId(uuid(i));
             record.idx = u64::conv(i);
         }
         page
-    };
+    });
 
     c.bench_function(&format!("client_sync_save_page/{RECORDS}_records"), |b| {
-        let store = &*store;
+        let (store, page) = (&*store, &*page);
+        let save =
+            || runtime.block_on(store.push_batch(page.iter())).expect("the store is writable");
+        // The store ignores records that it already has.
+        support::warm_up(save);
         b.iter_batched(
-            new_page,
-            |page| {
-                runtime.block_on(store.push_batch(page.iter())).expect("the store is writable");
+            // Delete what the previous iteration saved, so that the store doesn't grow.
+            || {
+                let records = runtime.block_on(async {
+                    for record in page {
+                        store.delete(record.id).await.expect("the store is writable");
+                    }
+                    store.len_all().await.expect("the store is readable")
+                });
+                assert_eq!(records, u64::conv(HISTORY_LINES));
             },
-            BatchSize::SmallInput,
+            |()| save(),
+            BatchSize::PerIteration,
         );
     });
 }
