@@ -1,7 +1,8 @@
 -- Run a command in a floating layer over this terminal's window, and wait for the layer to close.
 --
--- Arguments: `command`, a list; `env`, a table; `cwd`, if any; and `width` and `height`, each
--- either a percentage such as "80%" or a number of cells such as "100".
+-- Arguments: `session`, the ID of the caller's session, if any; `command`, a list; `env`, a table;
+-- `cwd`, if any; and `width` and `height`, each either a percentage such as "80%" or a number of
+-- cells such as "100".
 
 local TERMINAL = "com.superlogical.terminal"
 
@@ -38,6 +39,14 @@ local function to_share(length, cells, share)
   local percent = length:match("^(.+)%%$")
   if percent then return tonumber(percent) / 100 end
   return math.min(1, tonumber(length) * share / cells)
+end
+
+-- A terminal that was started from this one, such as another terminal emulator's, inherits this
+-- one's variables. The process that Rex started in this terminal leads the terminal's session.
+local process = check(rex.block.call(TERMINAL, "process", { block_id = rex.block_id }))
+local leader = process.child and process.child.pid
+if rex.args.session and rex.args.session ~= leader then
+  error("the caller runs in another terminal", 0)
 end
 
 local window_id, width_share, height_share = find_window()

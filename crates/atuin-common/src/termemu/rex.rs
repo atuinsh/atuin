@@ -23,6 +23,9 @@ pub struct Rex;
 /// The arguments of [`SCRIPT`].
 #[derive(Serialize)]
 struct Args {
+    /// The ID of this process's session, which is the process ID of the session's leader.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    session: Option<i32>,
     command: Vec<String>,
     env: BTreeMap<String, String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -48,7 +51,15 @@ impl Rex {
 impl FloatingPane for Rex {
     fn run_floating(&self, command: &Command, (width, height): PaneSize) -> Result<(), RunError> {
         let command = PaneCommand::try_from(command)?;
+        #[cfg(unix)]
+        let session = {
+            let session = rustix::process::getsid(None).expect("this process has a session");
+            Some(session.as_raw_nonzero().get())
+        };
+        #[cfg(not(unix))]
+        let session = None;
         let args = Args {
+            session,
             command: command.argv,
             env: command.env.into_iter().collect(),
             cwd: command.cwd,
