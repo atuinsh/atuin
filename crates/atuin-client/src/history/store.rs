@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fmt::Write;
 use std::num::NonZeroUsize;
 use std::time::Duration;
@@ -504,30 +504,25 @@ impl HistoryStore {
     /// Records that are missing, aren't history, or can't be decoded are skipped.
     #[instrument(level = "trace", skip_all, fields(host = ?self.host_id, count = ids.len()))]
     async fn decode_page(&self, ids: &[RecordId]) -> Vec<HistoryRecord> {
-        let stored = self.store.get_many(ids).await.unwrap_or_else(|e| {
-            warn!("failed to read {} history records at once, reading each alone: {e}", ids.len());
-            Vec::new()
-        });
-        let mut stored: HashMap<_, _> = stored.into_iter().map(|r| (r.id, r)).collect();
-
-        let mut records = Vec::with_capacity(ids.len());
-        for id in ids {
-            let record = match stored.remove(id) {
-                Some(record) => record,
-                // The id is missing or a duplicate, or the query for the page failed. A single
-                // unreadable row fails that query. The next sync won't return these ids again, so
-                // a record that is skipped here stays out of the history database until a full
-                // rebuild.
-                None => match self.store.get(*id).await {
-                    Ok(record) => record,
+        let records = match self.store.get_many_tagged(ids, &RecordTag::History).await {
+            Ok(records) => records,
+            // One unreadable row fails the query for the whole page. The next sync won't return
+            // these ids again, so a record that is skipped here stays out of the history database
+            // until a full rebuild.
+            Err(e) => {
+                warn!("failed to read a page of history records, reading each alone: {e}");
+                let mut records = Vec::with_capacity(ids.len());
+                for id in ids {
                     // `get` logs the error.
-                    Err(_) => continue,
-                },
-            };
-            if record.tag == RecordTag::History {
-                records.push(record);
+                    if let Ok(record) = self.store.get(*id).await
+                        && record.tag == RecordTag::History
+                    {
+                        records.push(record);
+                    }
+                }
+                records
             }
-        }
+        };
 
         let key = self.encryption_key.clone();
         decode_parallel(records, move |record| (record.id, HistoryRecord::decode(&record, &key)))
@@ -972,14 +967,15 @@ mod tests {
     /// A build applies creates and deletes in the order of the ids, even if a page ends between
     /// them. A repeated id is applied again, and each undecodable record is logged.
     #[rstest]
-    fn a_build_follows_the_order_of_the_ids() {
-        const ENTRIES: usize = READ_PAGE * 3 / 4;
+    #[case::mostly_history(READ_PAGE * 3 / 4, 5)]
+    #[case::mostly_other_tags(READ_PAGE / 10, READ_PAGE * 3 / 2)]
+    fn a_build_follows_the_order_of_the_ids(#[case] entries: usize, #[case] other_tags: usize) {
         const REPEATED: usize = 20;
 
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let (history_store, db, records, undecodable, ids) = runtime.block_on(async {
             let (store, host_id, history_store) = stores().await;
-            let records: Vec<_> = (0..ENTRIES)
+            let records: Vec<_> = (0..entries)
                 .map(history_n)
                 .flat_map(|h| [HistoryRecord::Create(h.clone()), HistoryRecord::Delete(h.id)])
                 .collect();
@@ -990,8 +986,10 @@ mod tests {
             let mut undecodable = Vec::new();
             for idx in ids.len()..ids.len() + 5 {
                 undecodable.push(Skipped::Undecodable.push(&store, host_id, idx).await);
-                ids.push(Skipped::NotHistory.push(&store, host_id, idx).await);
                 ids.push(Skipped::Missing.push(&store, host_id, idx).await);
+            }
+            for idx in 0..other_tags {
+                ids.push(Skipped::NotHistory.push(&store, host_id, idx).await);
             }
             ids.extend(&undecodable);
             (history_store, memory_db().await, records, undecodable, ids)
@@ -1045,17 +1043,13 @@ mod tests {
             .execute(store.pool())
             .await
             .unwrap();
-        assert!(store.get_many(&ids).await.is_err());
+        assert!(store.get_many_tagged(&ids, &RecordTag::History).await.is_err());
 
         let logs = capture_logs();
         let created = apply(&history_store, &memory_db().await, &ids).await.unwrap().concat();
 
         assert_eq!(created, [history_n(0), history_n(2)]);
-        assert!(
-            logs.get()
-                .iter()
-                .any(|log| log.message.starts_with("failed to read 3 history records"))
-        );
+        assert!(logs.get().iter().any(|log| log.message.starts_with("failed to read a page")));
     }
 
     #[rstest]
