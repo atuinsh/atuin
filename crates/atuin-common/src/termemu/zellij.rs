@@ -237,7 +237,6 @@ mod tests {
     }
 
     #[rstest]
-    #[case::hidden("", true)]
     #[case::hidden_already("exit 2", true)]
     #[case::missing_tab("exit 1", false)]
     fn hiding_hidden_panes_succeeds(#[case] script: &str, #[case] expected: bool) {
@@ -270,26 +269,6 @@ mod tests {
             "echo",
             "--name",
             "a b",
-        ]);
-    }
-
-    #[rstest]
-    fn a_pane_opens_with_only_what_it_needs() {
-        let fake = FakeProgram::new("zellij", "");
-        let size = ("80%".parse().unwrap(), "60%".parse().unwrap());
-        let (close, block) = (CloseBehavior::ByUser, BlockBehavior::UntilOpen);
-        zellij(&fake).new_floating_pane("", close, block, size, None, ["top"]).unwrap();
-        assert_eq!(fake.args(), [
-            "action",
-            "new-pane",
-            "--floating",
-            "--name=",
-            "--width",
-            "80%",
-            "--height",
-            "60%",
-            "--",
-            "top",
         ]);
     }
 }

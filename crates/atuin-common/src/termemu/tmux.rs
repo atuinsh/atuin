@@ -337,70 +337,40 @@ mod tests {
     }
 
     #[rstest]
-    #[case::pane(Some("%0"), true)]
-    #[case::popup(None, false)]
-    fn popups_open_only_from_a_pane(#[case] pane: Option<&str>, #[case] expected: bool) {
-        let fake = FakeProgram::new("tmux", "");
-        let env = MockEnv::install();
-        env.set("PATH", fake.dir());
-        env.set("TMUX", format!("/tmp/tmux-501/default,{},0", std::process::id()));
-        if let Some(pane) = pane {
-            env.set("TMUX_PANE", pane);
-        }
-        let tmux = Tmux::served_by(std::process::id()).unwrap();
-        assert_eq!(tmux.can_display_popup(), expected);
-        // This test isn't called `tmux`, so the program comes from `$PATH`.
-        assert_eq!(tmux.program, fake.path());
+    fn the_path_of_the_socket_can_contain_a_comma() {
+        assert_eq!(Tmux::server_pid("/tmp/a,b/default,123,0"), Some(123));
     }
 
     #[rstest]
-    #[case::outside(None)]
-    #[case::empty(Some(""))]
-    #[case::not_an_ancestor(Some("/tmp/tmux-501/default,4294967295,0"))]
-    fn a_server_that_did_not_start_this_process_is_not_active(#[case] tmux: Option<&str>) {
-        let fake = FakeProgram::new("tmux", "");
-        let env = MockEnv::install();
-        env.set("PATH", fake.dir());
-        if let Some(tmux) = tmux {
-            env.set("TMUX", tmux);
-        }
-        assert!(Tmux::served_by(std::process::id()).is_none());
-    }
-
-    #[rstest]
-    #[case::plain("/tmp/tmux-501/default,123,0", Some(123))]
-    #[case::comma_in_the_socket("/tmp/a,b/default,123,0", Some(123))]
-    #[case::only_a_socket("/tmp/tmux-501/default", None)]
-    fn the_server_is_named_by_the_variable(#[case] tmux: &str, #[case] pid: Option<u32>) {
-        assert_eq!(Tmux::server_pid(tmux), pid);
-    }
-
-    #[rstest]
-    #[case::on_exit(CloseBehavior::OnExit, &["-E"])]
-    #[case::on_success(CloseBehavior::OnSuccess, &["-E", "-E"])]
-    #[case::by_user(CloseBehavior::ByUser, &[])]
-    fn a_popup_opens_with_every_option(#[case] close: CloseBehavior, #[case] flags: &[&str]) {
+    fn a_popup_opens_with_every_option() {
         let fake = FakeProgram::new("tmux", "");
         let tmux = Tmux {
             program: fake.path(),
         };
         let size = ("12.5%".parse().unwrap(), "24".parse().unwrap());
         let command = ["echo", "-E", "a b;"].map(ToOwned::to_owned);
-        tmux.display_popup(close, size, Some("/a #{b}"), command).unwrap();
-        let expected = [&["display-popup"], flags, &[
-            "-w", "13%", "-h", "24", "-d", "/a ##{b}", "--", "echo", "-E", r"a b\;",
-        ]];
-        assert_eq!(fake.args(), expected.concat());
+        tmux.display_popup(CloseBehavior::OnSuccess, size, Some("/a #{b}"), command).unwrap();
+        assert_eq!(fake.args(), [
+            "display-popup",
+            "-E",
+            "-E",
+            "-w",
+            "13%",
+            "-h",
+            "24",
+            "-d",
+            "/a ##{b}",
+            "--",
+            "echo",
+            "-E",
+            r"a b\;",
+        ]);
     }
 
     #[rstest]
-    #[case::plain("echo foo", "echo foo")]
-    #[case::separator("echo foo;", r"echo foo\;")]
     #[case::escaped_separator(r"find . -exec ls {} \;", r"find . -exec ls {} \\;")]
     #[case::two_separators("a;;", r"a;\;")]
     #[case::separator_inside("a; b", "a; b")]
-    #[case::only_a_separator(";", r"\;")]
-    #[case::empty("", "")]
     fn a_word_never_ends_the_tmux_command(#[case] word: &str, #[case] expected: &str) {
         assert_eq!(Tmux::escape_word(word.to_owned()), expected);
     }

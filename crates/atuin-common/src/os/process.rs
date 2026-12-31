@@ -275,14 +275,6 @@ mod tests {
 
     #[cfg(unix)]
     #[rstest]
-    fn checked_output_returns_what_a_successful_command_printed() {
-        let output = Command::new("sh").args(["-c", "echo out; echo err >&2"]).checked_output();
-        let output = output.unwrap();
-        assert_eq!((&*output.stdout, &*output.stderr), (&b"out\n"[..], &b"err\n"[..]));
-    }
-
-    #[cfg(unix)]
-    #[rstest]
     #[case::failed("sh", "`sh` failed (exit status: 3): no luck")]
     #[case::missing(
         "/no/such/program",

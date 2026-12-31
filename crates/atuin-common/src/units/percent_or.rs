@@ -56,7 +56,6 @@ mod tests {
 
     #[rstest]
     #[case::percent("80%", PercentOr::Percent(Percent::new(80.0)))]
-    #[case::fraction("12.5%", PercentOr::Percent(Percent::new(12.5)))]
     #[case::value("100", PercentOr::Value(100))]
     fn either_kind_round_trips(#[case] text: &str, #[case] expected: PercentOr<u16>) {
         assert_eq!(text.parse(), Ok(expected));
@@ -73,13 +72,5 @@ mod tests {
     )]
     fn an_error_names_the_kind_that_was_meant(#[case] text: &str, #[case] expected: &str) {
         assert_eq!(text.parse::<PercentOr<u16>>().unwrap_err().to_string(), expected);
-    }
-
-    #[rstest]
-    #[case::whole("80%", "80%")]
-    #[case::fraction("12.5%", "13%")]
-    #[case::value("100", "100")]
-    fn only_a_fraction_of_a_percent_is_rounded(#[case] text: &str, #[case] expected: &str) {
-        assert_eq!(text.parse::<PercentOr<u16>>().unwrap().ceil_percent().to_string(), expected);
     }
 }

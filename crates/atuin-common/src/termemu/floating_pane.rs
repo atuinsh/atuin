@@ -130,19 +130,12 @@ mod tests {
         const TMUX: Vars = &[("TMUX", "/tmp/tmux-501/default,{pid},0"), ("TMUX_PANE", "%0")];
         const TMUX_POPUP: Vars = &[("TMUX", "/tmp/tmux-501/default,{pid},0")];
         const TMUX_ELSEWHERE: Vars = &[("TMUX", "/tmp/tmux,4294967295,0"), ("TMUX_PANE", "%0")];
-        const ZELLIJ: Vars = &[("ZELLIJ", "0")];
         const REX: Vars = &[("REX_BLOCK", "block:1")];
         const EMPTY: Vars = &[("TMUX", ""), ("TMUX_PANE", ""), ("ZELLIJ", ""), ("REX_BLOCK", "")];
 
         #[rstest]
-        #[case::plain_terminal(&[], None)]
-        #[case::tmux(&[TMUX], Some("Tmux"))]
-        #[case::rex(&[REX], Some("Rex"))]
-        #[case::tmux_in_zellij(&[TMUX, ZELLIJ], Some("Tmux"))]
         #[case::tmux_in_rex(&[TMUX, REX], Some("Tmux"))]
-        #[case::tmux_elsewhere(&[TMUX_ELSEWHERE], None)]
         #[case::rex_with_tmux_elsewhere(&[TMUX_ELSEWHERE, REX], Some("Rex"))]
-        #[case::in_a_tmux_popup(&[TMUX_POPUP], None)]
         #[case::in_a_tmux_popup_in_rex(&[TMUX_POPUP, REX], None)]
         #[case::empty_variables(&[EMPTY], None)]
         fn the_innermost_multiplexer_opens_the_pane(

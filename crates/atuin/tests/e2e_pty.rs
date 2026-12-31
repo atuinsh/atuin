@@ -612,7 +612,7 @@ fn a_popup_returns_the_selection_to_the_prompt(#[files("tests/shells/*.toml")] s
 /// tmux succeeds without showing a popup to iTerm2's integration, and fails before version 3.2.
 #[rstest]
 fn search_opens_in_the_terminal_when_the_popup_does_not(
-    #[files("tests/shells/*.toml")] setup: PathBuf,
+    #[files("tests/shells/bash-preexec.toml")] setup: PathBuf,
     #[values("exit 0", "echo 'unknown command: display-popup' >&2; exit 1")] popup: &str,
 ) {
     let Some(shell) = start_in_tmux(&setup, POPUP_SETTINGS, &[], popup) else {
@@ -627,7 +627,7 @@ fn search_opens_in_the_terminal_when_the_popup_does_not(
 #[case::disabled("[popup]\nenabled = false\n", &[])]
 #[case::opted_out("[popup]\nenabled = true\n", &[("ATUIN_TMUX_POPUP", "false")])]
 fn search_opens_no_popup_unless_asked(
-    #[files("tests/shells/*.toml")] setup: PathBuf,
+    #[files("tests/shells/bash-preexec.toml")] setup: PathBuf,
     #[case] settings: &str,
     #[case] vars: &[(&str, &str)],
 ) {

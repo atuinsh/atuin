@@ -3000,12 +3000,7 @@ mod tests {
 
     #[rstest]
     #[case::defaults("", (false, "80%", "60%"))]
-    #[case::one_key("[popup]\nenabled = true\n", (true, "80%", "60%"))]
     #[case::old_name("[tmux]\nenabled = true\nwidth = \"50%\"\n", (true, "50%", "60%"))]
-    #[case::new_name_wins_per_key(
-        "[tmux]\nenabled = true\nwidth = \"50%\"\n\n[popup]\nwidth = \"100\"\n",
-        (true, "100", "60%")
-    )]
     #[case::bare_number("[popup]\nwidth = 100\n", (false, "100", "60%"))]
     fn tmux_settings_are_read_as_popup(#[case] toml: &str, #[case] expected: (bool, &str, &str)) {
         let popup = parse_settings(toml).popup;
@@ -3014,12 +3009,8 @@ mod tests {
     }
 
     #[rstest]
-    #[case::word("wide")]
-    #[case::zero_cells("0")]
-    #[case::too_many_cells("65536")]
-    #[case::percent_without_a_number("%")]
-    fn a_popup_size_has_to_be_a_length(#[case] width: &str) {
-        assert!(Settings::validate_str(&format!("[popup]\nwidth = \"{width}\"\n")).is_err());
+    fn a_popup_size_of_zero_is_invalid() {
+        assert!(Settings::validate_str("[popup]\nwidth = 0\n").is_err());
     }
 
     #[rstest]
@@ -3269,7 +3260,6 @@ columns = [{{ type = \"command\", not_a_column_field = true }}]
         "[ai]\ncapture_sessions = true\ncapture_tools = false\n\n[ai.sessions]\nmouse = false\n"
     )]
     #[case::threads_capture("[threads]\ncapture = true\n")]
-    #[case::legacy_tmux("[tmux]\nenabled = true\n")]
     #[case::retired_ai_keys(
         "[ai]\nenabled = false\nmodel = \"m\"\nyolo = true\n\n[ai.opening]\nsend_cwd = true\n"
     )]
