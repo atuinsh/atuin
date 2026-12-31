@@ -17,8 +17,10 @@ impl FakeProgram {
     /// If the program can't be written.
     #[must_use]
     pub fn new(name: &str, script: &str) -> Self {
+        // The system's temporary directory can be mounted `noexec`, as in CI.
+        let exe = std::env::current_exe().unwrap();
         let program = Self {
-            dir: tempfile::tempdir().unwrap(),
+            dir: tempfile::tempdir_in(exe.parent().unwrap()).unwrap(),
             name: name.to_owned(),
         };
         let args = program.dir.path().join("args");

@@ -353,7 +353,9 @@ mod tests {
         use std::os::unix::process::CommandExt as _;
         use std::path::Path;
 
-        let dir = tempfile::tempdir().unwrap();
+        // The system's temporary directory can be mounted `noexec`, as in CI.
+        let exe_dir = std::env::current_exe().unwrap();
+        let dir = tempfile::tempdir_in(exe_dir.parent().unwrap()).unwrap();
         let program = AbsPathBuf::canonicalize(dir.path()).unwrap();
         let program = program.as_path().join(std::ffi::OsStr::from_bytes(b"a (deleted) \xff"));
         let sleep = crate::executable::resolve_in_path(Path::new("sleep")).unwrap();
