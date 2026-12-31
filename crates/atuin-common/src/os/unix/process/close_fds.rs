@@ -1,4 +1,4 @@
-//! Implementation of [`super::CommandExt::close_fds`].
+//! Implementation of [`CommandExt::close_fds`](crate::os::process::CommandExt::close_fds).
 
 use std::os::fd::RawFd;
 use std::os::unix::process::CommandExt as _;
@@ -12,7 +12,7 @@ const FIRST_NON_STD_FD: RawFd = 3;
 /// open file descriptors.
 const FALLBACK_FD_END: RawFd = 256;
 
-/// Implementation of [`super::CommandExt::close_fds`].
+/// Implementation of [`CommandExt::close_fds`](crate::os::process::CommandExt::close_fds).
 #[allow(unsafe_code, reason = "must call `cloexec_fds` and `pre_exec`")]
 pub fn close_fds(command: &mut Command) -> &mut Command {
     // List must be obtained outside the `mark_fds` closure to ensure it remains async-signal-safe.
@@ -86,8 +86,8 @@ mod tests {
 
     use rstest::rstest;
 
-    use super::super::CommandExt as _;
     use super::*;
+    use crate::os::process::CommandExt as _;
 
     /// Serializes descriptor-limit updates and inheritable-descriptor checks across test threads.
     static INHERITABLE_FD: parking_lot::Mutex<()> = parking_lot::Mutex::new(());

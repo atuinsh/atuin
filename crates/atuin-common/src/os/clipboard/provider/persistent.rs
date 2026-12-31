@@ -6,7 +6,7 @@ use async_trait::async_trait;
 
 use super::Provider;
 use crate::os::clipboard::persistent::{Client, ClientError};
-use crate::os::unix::process::CommandExt as _;
+use crate::os::process::CommandExt as _;
 
 #[derive(Default)]
 pub struct Persistent {
