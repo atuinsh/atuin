@@ -1,8 +1,8 @@
 use std::borrow::Cow;
-use std::collections::HashSet;
 use std::path::MAIN_SEPARATOR;
 
 use atuin_client::history::{History, HistoryId};
+use atuin_common::collections::NonEmptySet;
 use easy_cast::Conv;
 use lasso::{Rodeo, Spur};
 use tracing::instrument;
@@ -22,11 +22,11 @@ pub struct CommandData {
 
     // Pre-computed indexes for O(1) filter lookups
     /// All directories where this command has been run (interned keys).
-    directories: HashSet<Spur>,
+    directories: NonEmptySet<Spur>,
     /// All hostnames where this command has been run (interned keys).
-    hosts: HashSet<Spur>,
+    hosts: NonEmptySet<Spur>,
     /// All sessions where this command has been run (as 16-byte UUIDs).
-    sessions: HashSet<Uuid>,
+    sessions: NonEmptySet<Uuid>,
 }
 
 impl CommandData {
@@ -44,9 +44,9 @@ impl CommandData {
             most_recent_id: history.id,
             most_recent_timestamp: timestamp,
             count: 1,
-            directories: HashSet::from([dir_key]),
-            hosts: HashSet::from([host_key]),
-            sessions: HashSet::from([session]),
+            directories: NonEmptySet::One(dir_key),
+            hosts: NonEmptySet::One(host_key),
+            sessions: NonEmptySet::One(session),
         })
     }
 
@@ -93,11 +93,9 @@ impl CommandData {
     /// Move the keys of this data from the interner `from` to the interner `to`. The keys must have
     /// been interned in `from`.
     pub fn reintern(&mut self, from: &Rodeo, to: &mut Rodeo) {
-        let mut move_keys = |keys: &HashSet<Spur>| -> HashSet<Spur> {
-            keys.iter().map(|key| to.get_or_intern(from.resolve(key))).collect()
-        };
-        self.directories = move_keys(&self.directories);
-        self.hosts = move_keys(&self.hosts);
+        let mut move_key = |key: &Spur| to.get_or_intern(from.resolve(key));
+        self.directories = self.directories.map(&mut move_key);
+        self.hosts = self.hosts.map(&mut move_key);
     }
 
     /// Compute frecency score based on count and recency.
@@ -182,7 +180,7 @@ impl CommandData {
         &self,
         interner: &Rodeo,
     ) -> (std::collections::BTreeSet<String>, std::collections::BTreeSet<String>, Vec<Uuid>) {
-        let resolve = |keys: &HashSet<Spur>| {
+        let resolve = |keys: &NonEmptySet<Spur>| {
             keys.iter().map(|key| interner.resolve(key).to_owned()).collect()
         };
         let mut sessions: Vec<_> = self.sessions.iter().copied().collect();

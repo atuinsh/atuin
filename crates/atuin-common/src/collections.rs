@@ -1,7 +1,7 @@
 //! Collections that the standard library lacks.
 
 use std::borrow::Borrow;
-use std::collections::{HashMap, hash_map};
+use std::collections::{HashMap, HashSet, hash_map};
 use std::hash::Hash;
 use std::num::NonZeroUsize;
 use std::time::Duration;
@@ -127,6 +127,57 @@ impl<K: Eq + Hash, V> ForgetfulMap<K, V> {
     fn make_room_for(&mut self, key: &K) {
         if self.entries.len() >= self.capacity.get() && !self.entries.contains_key(key) {
             self.entries.clear();
+        }
+    }
+}
+
+/// A hash set that always holds at least one element.
+///
+/// It allocates only from the second element on. That saves memory where there are many sets and
+/// most of them hold one element.
+#[derive(Debug, Clone)]
+pub enum NonEmptySet<T> {
+    One(T),
+    /// Boxed, so that a set that holds one element stays small.
+    Many(Box<HashSet<T>>),
+}
+
+impl<T: Eq + Hash> NonEmptySet<T> {
+    /// Add `value` to the set, if the set doesn't have it yet.
+    pub fn insert(&mut self, value: T)
+    where
+        T: Copy,
+    {
+        match self {
+            Self::One(one) if *one == value => {}
+            Self::One(one) => *self = Self::Many(Box::new(HashSet::from([*one, value]))),
+            Self::Many(many) => {
+                many.insert(value);
+            }
+        }
+    }
+
+    pub fn contains(&self, value: &T) -> bool {
+        match self {
+            Self::One(one) => one == value,
+            Self::Many(many) => many.contains(value),
+        }
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &T> {
+        let (one, many) = match self {
+            Self::One(one) => (Some(one), None),
+            Self::Many(many) => (None, Some(many.iter())),
+        };
+        one.into_iter().chain(many.into_iter().flatten())
+    }
+
+    /// The set of what `f` returns for each element.
+    #[must_use]
+    pub fn map<U: Eq + Hash>(&self, mut f: impl FnMut(&T) -> U) -> NonEmptySet<U> {
+        match self {
+            Self::One(one) => NonEmptySet::One(f(one)),
+            Self::Many(many) => NonEmptySet::Many(Box::new(many.iter().map(f).collect())),
         }
     }
 }
@@ -373,6 +424,28 @@ mod tests {
         let mut strings: ForgetfulMap<String, usize> = ForgetfulMap::new(TWO);
         assert_eq!(*strings.get_or_insert_with_cloned("alpha", || 1), 1);
         assert_eq!(*strings.get_or_insert_with_cloned("alpha", || 2), 1);
+    }
+
+    #[rstest]
+    #[case::one(&[1], &[1])]
+    #[case::one_twice(&[1, 1], &[1])]
+    #[case::many(&[1, 2, 1, 3, 2], &[1, 2, 3])]
+    fn non_empty_set_holds_each_element_once(#[case] inserted: &[u32], #[case] expected: &[u32]) {
+        let mut set = NonEmptySet::One(inserted[0]);
+        for &value in &inserted[1..] {
+            set.insert(value);
+        }
+
+        let sorted = |set: &NonEmptySet<u32>| {
+            let mut elements: Vec<_> = set.iter().copied().collect();
+            elements.sort_unstable();
+            elements
+        };
+        assert_eq!(sorted(&set), expected);
+        assert!(expected.iter().all(|value| set.contains(value)));
+        assert!(!set.contains(&4));
+        let tens: Vec<_> = expected.iter().map(|value| value * 10).collect();
+        assert_eq!(sorted(&set.map(|value| value * 10)), tens);
     }
 
     const SLOW: Duration = Duration::from_secs(1);
