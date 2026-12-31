@@ -48,7 +48,7 @@ impl Tmux {
             .and_then(exe)
             // In a container that was given `$TMUX`, the ID can belong to any process.
             .filter(|program| {
-                program.is_absolute() && program.file_name() == Some(OsStr::new("tmux"))
+                program.is_absolute() && program.file_stem() == Some(OsStr::new("tmux"))
             })
             .and_then(|program| Some(resolve_in_path(&program)?.into_owned()))
             .or_else(|| Some(resolve_in_path(Path::new("tmux"))?.into_owned()))?;

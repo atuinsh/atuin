@@ -1,12 +1,18 @@
 #![allow(unsafe_code, reason = "win32 API calls all require unsafe.")]
 
+use std::ffi::OsString;
 use std::ops::ControlFlow;
+use std::os::windows::ffi::OsStringExt as _;
 use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{HANDLE, WAIT_TIMEOUT};
 use windows_sys::Win32::System::Console::{CTRL_BREAK_EVENT, GenerateConsoleCtrlEvent};
-use windows_sys::Win32::System::Threading::{OpenProcess, TerminateProcess, WaitForSingleObject};
+use windows_sys::Win32::System::Threading::{
+    OpenProcess, PROCESS_NAME_WIN32, QueryFullProcessImageNameW, TerminateProcess,
+    WaitForSingleObject,
+};
 
 use super::{fallible_do, get_last_error};
 
@@ -54,6 +60,28 @@ impl Handle {
     pub fn is_alive(&self) -> bool {
         let status = unsafe { WaitForSingleObject(self.raw(), 0) };
         status == WAIT_TIMEOUT
+    }
+
+    /// The path of the executable that the process is running. Requires
+    /// [`PROCESS_QUERY_LIMITED_INFORMATION`] access.
+    ///
+    /// [`PROCESS_QUERY_LIMITED_INFORMATION`]: windows_sys::Win32::System::Threading::PROCESS_QUERY_LIMITED_INFORMATION
+    pub fn exe(&self) -> Result<PathBuf, std::io::Error> {
+        /// The length of the longest path that Windows supports, in UTF-16 code units.
+        const MAX_PATH_UNITS: u32 = 32_768;
+
+        let mut path = vec![0; MAX_PATH_UNITS as usize];
+        let mut length = MAX_PATH_UNITS;
+        // SAFETY: `path` has room for `length` code units.
+        fallible_do(|| unsafe {
+            QueryFullProcessImageNameW(
+                self.raw(),
+                PROCESS_NAME_WIN32,
+                path.as_mut_ptr(),
+                &raw mut length,
+            )
+        })?;
+        Ok(OsString::from_wide(&path[..length as usize]).into())
     }
 
     /// Try to terminate the process.
