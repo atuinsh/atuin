@@ -574,7 +574,8 @@ async fn a_start_starts_the_backoff_over(#[from(paused_home)] home: Home) {
 
     // The first delay of the backoff is 1 s, with up to 10% of jitter, and the delay after six
     // failures would be 32 s.
-    assert!(failed.elapsed() <= Duration::from_millis(1100), "{:?}", failed.elapsed());
+    let retried = spawner.spawn_times()[6] - failed;
+    assert!(retried <= Duration::from_millis(1100), "{retried:?}");
 }
 
 /// The state after a start shows `Starting` until the helper that the start runs ends or
@@ -1804,7 +1805,8 @@ async fn disable_and_reenable_after_backoff_resets_phase_and_delays(
     let _ = failure(&capture).await;
     let failed_at = Instant::now();
     until(|| spawner.spawns() == 7).await;
-    assert!(failed_at.elapsed() <= Duration::from_millis(1100), "{:?}", failed_at.elapsed());
+    let retried = spawner.spawn_times()[6] - failed_at;
+    assert!(retried <= Duration::from_millis(1100), "{retried:?}");
 
     // Second round: disable while `Failed` -> re-enable with `SlowConnect` proves the stale
     // `Failed` phase was reset to `Starting` while the new helper connects.
@@ -1974,7 +1976,8 @@ async fn changing_helper_path_during_failure_resets_backoff_and_phase(
         let _ = failure(&capture).await;
         let failed_at = Instant::now();
         until(|| spawner.spawns() == failures + 2).await;
-        assert!(failed_at.elapsed() <= Duration::from_millis(1100), "{:?}", failed_at.elapsed());
+        let retried = spawner.spawn_times()[failures + 1] - failed_at;
+        assert!(retried <= Duration::from_millis(1100), "{retried:?}");
         let _ = failure(&capture).await;
     }
 
@@ -2040,7 +2043,8 @@ async fn changing_helper_path_during_reconfigure_resets_backoff_and_phase(
     let _ = failure(&capture).await;
     let failed_at = Instant::now();
     until(|| spawner.spawns() == spawns_before + 2).await;
-    assert!(failed_at.elapsed() <= Duration::from_millis(1100), "{:?}", failed_at.elapsed());
+    let retried = spawner.spawn_times()[spawns_before + 1] - failed_at;
+    assert!(retried <= Duration::from_millis(1100), "{retried:?}");
     capture.shutdown().await;
 }
 
