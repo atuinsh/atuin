@@ -38,7 +38,7 @@ importers:
         version: https://codeload.github.com/atuinsh/modkit/tar.gz/c95d287c2ae541c9c48ab54a6ef871881560ab74#path:/modkit-opencode(@atuin/modkit-target@https://codeload.github.com/atuinsh/modkit/tar.gz/c95d287c2ae541c9c48ab54a6ef871881560ab74#path:/modkit-target(@atuin/modkit@https://codeload.github.com/atuinsh/modkit/tar.gz/c95d287c2ae541c9c48ab54a6ef871881560ab74#path:/modkit(typescript@7.0.2))(typescript@7.0.2))(@opencode/plugin@2.4.1(@opentelemetry/semantic-conventions@1.45.0)(@opentui/core@0.8.4(typescript@7.0.2)(web-tree-sitter@0.25.10))(@opentui/solid@0.8.4(solid-js@1.9.20)(typescript@7.0.2)(web-tree-sitter@0.25.10))(redis@6.4.0(@opentelemetry/api@1.9.0))(solid-js@1.9.20)(vite@8.3.8(@types/node@26.6.7)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.15)(yaml@2.9.0)))(@opentui/core@0.8.4(typescript@7.0.2)(web-tree-sitter@0.25.10))(@opentui/solid@0.8.4(solid-js@1.9.20)(typescript@7.0.2)(web-tree-sitter@0.25.10))(solid-js@1.9.20)(typescript@7.0.2)
       '@atuin/modkit-pi':
         specifier: github:atuinsh/modkit#c95d287c2ae541c9c48ab54a6ef871881560ab74&path:/modkit-pi
-        version: https://codeload.github.com/atuinsh/modkit/tar.gz/c95d287c2ae541c9c48ab54a6ef871881560ab74#path:/modkit-pi(@atuin/modkit-target@https://codeload.github.com/atuinsh/modkit/tar.gz/c95d287c2ae541c9c48ab54a6ef871881560ab74#path:/modkit-target(@atuin/modkit@https://codeload.github.com/atuinsh/modkit/tar.gz/c95d287c2ae541c9c48ab54a6ef871881560ab74#path:/modkit(typescript@7.0.2))(typescript@7.0.2))(@earendil-works/pi-coding-agent@1.6.0(@aws-sdk/credential-provider-node@3.972.99)(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.23.0))(@earendil-works/pi-tui@1.6.0)(typescript@7.0.2)
+        version: https://codeload.github.com/atuinsh/modkit/tar.gz/c95d287c2ae541c9c48ab54a6ef871881560ab74#path:/modkit-pi(@atuin/modkit-target@https://codeload.github.com/atuinsh/modkit/tar.gz/c95d287c2ae541c9c48ab54a6ef871881560ab74#path:/modkit-target(@atuin/modkit@https://codeload.github.com/atuinsh/modkit/tar.gz/c95d287c2ae541c9c48ab54a6ef871881560ab74#path:/modkit(typescript@7.0.2))(typescript@7.0.2))(@earendil-works/pi-coding-agent@1.6.0(@aws-sdk/credential-provider-node@3.972.99)(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.23.4))(@earendil-works/pi-tui@1.6.0)(typescript@7.0.2)
       node:
         specifier: runtime:26.12.1
         version: runtime:26.12.1
@@ -89,6 +89,7 @@ packages:
 
   '@atuin/modkit-opencode@https://codeload.github.com/atuinsh/modkit/tar.gz/c95d287c2ae541c9c48ab54a6ef871881560ab74#path:/modkit-opencode':
     resolution: {gitHosted: true, integrity: sha512-xa+8dqou2Fb21v2EyBc/zEjrAkTUl4ozyv2SpJ4SWe6VBK55RFEkY0/FqkDuTtLvwEHLGPOIMpWV8EJuTQiwfw==, path: /modkit-opencode, tarball: https://codeload.github.com/atuinsh/modkit/tar.gz/c95d287c2ae541c9c48ab54a6ef871881560ab74}
+    version: 0.0.0
     peerDependencies:
       '@atuin/modkit-target': workspace:^
       '@opencode/plugin': ^2.2.6
@@ -112,6 +113,7 @@ packages:
 
   '@atuin/modkit-target@https://codeload.github.com/atuinsh/modkit/tar.gz/c95d287c2ae541c9c48ab54a6ef871881560ab74#path:/modkit-target':
     resolution: {gitHosted: true, integrity: sha512-xa+8dqou2Fb21v2EyBc/zEjrAkTUl4ozyv2SpJ4SWe6VBK55RFEkY0/FqkDuTtLvwEHLGPOIMpWV8EJuTQiwfw==, path: /modkit-target, tarball: https://codeload.github.com/atuinsh/modkit/tar.gz/c95d287c2ae541c9c48ab54a6ef871881560ab74}
+    version: 0.0.0
     peerDependencies:
       '@atuin/modkit': workspace:^
 
@@ -1761,6 +1763,7 @@ packages:
   glob@13.0.5:
     resolution: {integrity: sha512-BzXxZg24Ibra1pbQ/zE7Kys4Ua1ks7Bn6pKLkVPZ9FZe4JQS6/Q7ef3LG1H+k7lUf5l4T3PLSyYyYJVYUvfgTw==}
     engines: {node: 20 || >=22}
+    deprecated: Old versions of glob are not supported, and contain widely publicized security vulnerabilities, which have been fixed in the current version. Please update. Support for old versions may be purchased (at exorbitant rates) by contacting i@izs.me
 
   glob@9.3.5:
     resolution: {integrity: sha512-e1LleDykUz2Iu+MTYdkSsuWX8lvAjAcs0Xef0lNIu0S2wOAzuTxCJtcd9S3cijlwYF18EsU3rzb8jPVobxDh9Q==}
@@ -1925,7 +1928,6 @@ packages:
 
   jsonparse@1.3.1:
     resolution: {integrity: sha512-POQXvpdL69+CluYsillJ7SUhKvytYjW9vG/GKpnf+xP8UWgYEM/RaMzHHofbALDiKbbP1W8UEYmgGl39WkPZsg==}
-    engines: {'0': node >= 0.2.0}
 
   just-diff-apply@5.5.0:
     resolution: {integrity: sha512-OYTthRfSh55WOItVqwpefPtNt2VdKsq5AnAK6apdtR6yCH8pr0CmSr710J0Mf+WdQy7K/OzMy7K2MgAfdQURDw==}
@@ -2772,8 +2774,8 @@ packages:
     resolution: {integrity: sha512-OTIk8iR8/aCRWBqvxrzxR0hgxWpnYBblY1S5hDWBQfk/VFmJwzmJgQFN3WsoUKHISv2eAwe+PpbUzyL1CKTLXg==}
     engines: {node: ^20.17.0 || >=22.9.0}
 
-  ws@8.23.0:
-    resolution: {integrity: sha512-wCkmX8QMOrKjgO8HW2WyDbTSGeqkocxgDzS9iR79rEAexty6/2qzilx3Ag8Tqf9ykop3irLKle0MtVn5qjVnoQ==}
+  ws@8.23.4:
+    resolution: {integrity: sha512-fCvBW950sCPQdxt9hnxMvBNfEuoVX+yoX47AfFV1lrNkH2UVa51ek9M44MbNYqJ8yL6akB3JNdzSYGjeDv3DMw==}
     engines: {node: '>=10.0.0'}
     peerDependencies:
       bufferutil: ^4.0.1
@@ -2861,11 +2863,11 @@ snapshots:
     transitivePeerDependencies:
       - typescript
 
-  '@atuin/modkit-pi@https://codeload.github.com/atuinsh/modkit/tar.gz/c95d287c2ae541c9c48ab54a6ef871881560ab74#path:/modkit-pi(@atuin/modkit-target@https://codeload.github.com/atuinsh/modkit/tar.gz/c95d287c2ae541c9c48ab54a6ef871881560ab74#path:/modkit-target(@atuin/modkit@https://codeload.github.com/atuinsh/modkit/tar.gz/c95d287c2ae541c9c48ab54a6ef871881560ab74#path:/modkit(typescript@7.0.2))(typescript@7.0.2))(@earendil-works/pi-coding-agent@1.6.0(@aws-sdk/credential-provider-node@3.972.99)(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.23.0))(@earendil-works/pi-tui@1.6.0)(typescript@7.0.2)':
+  '@atuin/modkit-pi@https://codeload.github.com/atuinsh/modkit/tar.gz/c95d287c2ae541c9c48ab54a6ef871881560ab74#path:/modkit-pi(@atuin/modkit-target@https://codeload.github.com/atuinsh/modkit/tar.gz/c95d287c2ae541c9c48ab54a6ef871881560ab74#path:/modkit-target(@atuin/modkit@https://codeload.github.com/atuinsh/modkit/tar.gz/c95d287c2ae541c9c48ab54a6ef871881560ab74#path:/modkit(typescript@7.0.2))(typescript@7.0.2))(@earendil-works/pi-coding-agent@1.6.0(@aws-sdk/credential-provider-node@3.972.99)(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.23.4))(@earendil-works/pi-tui@1.6.0)(typescript@7.0.2)':
     dependencies:
       '@atuin/modkit-target': https://codeload.github.com/atuinsh/modkit/tar.gz/c95d287c2ae541c9c48ab54a6ef871881560ab74#path:/modkit-target(@atuin/modkit@https://codeload.github.com/atuinsh/modkit/tar.gz/c95d287c2ae541c9c48ab54a6ef871881560ab74#path:/modkit(typescript@7.0.2))(typescript@7.0.2)
       '@atuin/modkit-target-node': https://codeload.github.com/atuinsh/modkit/tar.gz/c95d287c2ae541c9c48ab54a6ef871881560ab74#path:/modkit-target-node(@atuin/modkit-target@https://codeload.github.com/atuinsh/modkit/tar.gz/c95d287c2ae541c9c48ab54a6ef871881560ab74#path:/modkit-target(@atuin/modkit@https://codeload.github.com/atuinsh/modkit/tar.gz/c95d287c2ae541c9c48ab54a6ef871881560ab74#path:/modkit(typescript@7.0.2))(typescript@7.0.2))(typescript@7.0.2)
-      '@earendil-works/pi-coding-agent': 1.6.0(@aws-sdk/credential-provider-node@3.972.99)(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.23.0)
+      '@earendil-works/pi-coding-agent': 1.6.0(@aws-sdk/credential-provider-node@3.972.99)(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.23.4)
       '@earendil-works/pi-tui': 1.6.0
       valibot: 1.5.0(typescript@7.0.2)
     transitivePeerDependencies:
@@ -2941,7 +2943,7 @@ snapshots:
       '@aws-sdk/types': 3.975.1
       '@smithy/core': 3.41.1
       '@smithy/fetch-http-handler': 5.8.1
-      '@smithy/node-http-handler': 4.14.2
+      '@smithy/node-http-handler': 4.12.1
       '@smithy/types': 4.20.0
       tslib: 2.9.1
 
@@ -3350,9 +3352,9 @@ snapshots:
       '@babel/helper-string-parser': 7.29.15
       '@babel/helper-validator-identifier': 7.29.7
 
-  '@earendil-works/pi-agent-core@1.6.0(@aws-sdk/credential-provider-node@3.972.99)(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(undici@8.12.4)(ws@8.23.0)':
+  '@earendil-works/pi-agent-core@1.6.0(@aws-sdk/credential-provider-node@3.972.99)(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(undici@8.12.4)(ws@8.23.4)':
     dependencies:
-      '@earendil-works/pi-ai': 1.6.0(@aws-sdk/credential-provider-node@3.972.99)(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(undici@8.12.4)(ws@8.23.0)
+      '@earendil-works/pi-ai': 1.6.0(@aws-sdk/credential-provider-node@3.972.99)(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(undici@8.12.4)(ws@8.23.4)
       '@earendil-works/pi-schema': 1.6.0
     transitivePeerDependencies:
       - '@aws-sdk/credential-provider-node'
@@ -3368,7 +3370,7 @@ snapshots:
       - ws
       - zod
 
-  '@earendil-works/pi-ai@1.6.0(@aws-sdk/credential-provider-node@3.972.99)(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(undici@8.12.4)(ws@8.23.0)':
+  '@earendil-works/pi-ai@1.6.0(@aws-sdk/credential-provider-node@3.972.99)(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(undici@8.12.4)(ws@8.23.4)':
     dependencies:
       '@anthropic-ai/sdk': 0.129.0
       '@aws-sdk/client-bedrock-runtime': 3.1127.0
@@ -3378,7 +3380,7 @@ snapshots:
       '@smithy/node-http-handler': 4.12.1
       http-proxy-agent: 9.1.0
       https-proxy-agent: 9.1.0
-      openai: 7.59.0(@aws-sdk/credential-provider-node@3.972.99)(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(undici@8.12.4)(ws@8.23.0)
+      openai: 7.59.0(@aws-sdk/credential-provider-node@3.972.99)(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(undici@8.12.4)(ws@8.23.4)
       partial-json: 0.1.7
     transitivePeerDependencies:
       - '@aws-sdk/credential-provider-node'
@@ -3398,10 +3400,10 @@ snapshots:
     dependencies:
       quickjs-wasi: 3.6.2
 
-  '@earendil-works/pi-coding-agent@1.6.0(@aws-sdk/credential-provider-node@3.972.99)(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.23.0)':
+  '@earendil-works/pi-coding-agent@1.6.0(@aws-sdk/credential-provider-node@3.972.99)(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.23.4)':
     dependencies:
-      '@earendil-works/pi-agent-core': 1.6.0(@aws-sdk/credential-provider-node@3.972.99)(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(undici@8.12.4)(ws@8.23.0)
-      '@earendil-works/pi-ai': 1.6.0(@aws-sdk/credential-provider-node@3.972.99)(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(undici@8.12.4)(ws@8.23.0)
+      '@earendil-works/pi-agent-core': 1.6.0(@aws-sdk/credential-provider-node@3.972.99)(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(undici@8.12.4)(ws@8.23.4)
+      '@earendil-works/pi-ai': 1.6.0(@aws-sdk/credential-provider-node@3.972.99)(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(undici@8.12.4)(ws@8.23.4)
       '@earendil-works/pi-codemode': 1.6.0
       '@earendil-works/pi-mcp': 1.6.0
       '@earendil-works/pi-tui': 1.6.0
@@ -3466,7 +3468,7 @@ snapshots:
     dependencies:
       '@types/ws': 8.18.2
       effect: 4.1.0
-      ws: 8.23.0
+      ws: 8.23.4
     transitivePeerDependencies:
       - bufferutil
       - utf-8-validate
@@ -3582,7 +3584,7 @@ snapshots:
       google-auth-library: 10.9.1
       p-retry: 4.6.2
       protobufjs: 7.6.6
-      ws: 8.23.0
+      ws: 8.23.4
     transitivePeerDependencies:
       - bufferutil
       - supports-color
@@ -4627,7 +4629,7 @@ snapshots:
   gcp-metadata@8.1.2:
     dependencies:
       gaxios: 7.3.1
-      google-logging-utils: 1.2.0
+      google-logging-utils: 1.1.3
       json-bigint: 1.0.0
     transitivePeerDependencies:
       - supports-color
@@ -4946,7 +4948,7 @@ snapshots:
   minimatch@11.0.3:
     dependencies:
       '@isaacs/nonrecursive-glob-match': 1.1.0
-      brace-expansion: 5.1.0
+      brace-expansion: 5.0.12
 
   minimatch@8.0.7:
     dependencies:
@@ -5081,13 +5083,13 @@ snapshots:
       powershell-utils: 0.2.1
       wsl-utils: 1.0.1
 
-  openai@7.59.0(@aws-sdk/credential-provider-node@3.972.99)(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(undici@8.12.4)(ws@8.23.0):
+  openai@7.59.0(@aws-sdk/credential-provider-node@3.972.99)(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(undici@8.12.4)(ws@8.23.4):
     optionalDependencies:
       '@aws-sdk/credential-provider-node': 3.972.99
       '@smithy/signature-v4': 5.7.5
       google-auth-library: 10.9.1
       undici: 8.12.4
-      ws: 8.23.0
+      ws: 8.23.4
 
   p-limit@2.3.0:
     dependencies:
@@ -5530,7 +5532,7 @@ snapshots:
     dependencies:
       signal-exit: 4.1.0
 
-  ws@8.23.0: {}
+  ws@8.23.4: {}
 
   wsl-utils@1.0.1:
     dependencies:
