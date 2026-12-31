@@ -277,12 +277,20 @@ impl FromStr for OwnedDbUrl {
     type Err = DbUrlParseError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        if s.starts_with("postgres://") || s.starts_with("postgresql://") {
+        // URL schemes are case-insensitive (RFC 3986 3.1). Lowercase only the scheme so the
+        // rest of a sqlite connection string stays byte-for-byte what sqlx expects.
+        let Some(colon) = s.find(':') else {
+            return Err(DbUrlParseError::UnknownScheme);
+        };
+        let mut scheme_lower = s.to_owned();
+        scheme_lower[..colon].make_ascii_lowercase();
+
+        if scheme_lower.starts_with("postgres://") || scheme_lower.starts_with("postgresql://") {
             Ok(Self::Postgres(PostgresDbUrl(Url::parse(s)?)))
-        } else if s.starts_with("mysql://") {
+        } else if scheme_lower.starts_with("mysql://") {
             Ok(Self::Mysql(MysqlDbUrl(Url::parse(s)?)))
-        } else if s.starts_with("sqlite:") {
-            Ok(Self::Sqlite(SqliteDbUrl(s.to_owned())))
+        } else if scheme_lower.starts_with("sqlite:") {
+            Ok(Self::Sqlite(SqliteDbUrl(scheme_lower)))
         } else {
             Err(DbUrlParseError::UnknownScheme)
         }
@@ -346,6 +354,32 @@ mod tests {
     #[case::bare("not-a-database-url")]
     fn db_url_rejects_unknown_scheme(#[case] uri: &str) {
         assert!(matches!(uri.parse::<OwnedDbUrl>(), Err(DbUrlParseError::UnknownScheme)));
+    }
+
+    #[rstest]
+    #[case::postgres(
+        "POSTGRES://user:hunter2@host/atuin",
+        "postgres://user:hunter2@host/atuin",
+        r#""postgres://user:****@host/atuin""#
+    )]
+    #[case::mysql(
+        "MYSQL://root:hunter2@127.0.0.1/atuin",
+        "mysql://root:hunter2@127.0.0.1/atuin",
+        r#""mysql://root:****@127.0.0.1/atuin""#
+    )]
+    #[case::sqlite(
+        "SQLITE:///tmp/atuin.db?mode=rwc",
+        "sqlite:///tmp/atuin.db?mode=rwc",
+        r#""sqlite:///tmp/atuin.db?mode=rwc""#
+    )]
+    fn db_url_accepts_uppercase_scheme(
+        #[case] uri: &str,
+        #[case] expected: &str,
+        #[case] expected_debug: &str,
+    ) {
+        let url: OwnedDbUrl = uri.parse().unwrap();
+        assert_eq!(url.as_str(), expected);
+        assert_eq!(format!("{url:?}"), expected_debug);
     }
 
     #[rstest]
