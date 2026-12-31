@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use atuin_client::settings::{Settings, Tmux};
+use atuin_client::settings::Settings;
 use atuin_common::env::var_os;
 use atuin_common::userio;
 use clap::{Parser, ValueEnum};
@@ -223,14 +223,13 @@ impl Shell {
 }
 
 #[allow(clippy::struct_excessive_bools)]
-struct StaticInitOptions<'a> {
+struct StaticInitOptions {
     pub enable_up_arrow: bool,
     pub enable_ctrl_r: bool,
     /// Bind ctrl-t to `atuin threads resume`, which replaces the shell's own binding on that key.
     /// The widgets are defined either way.
     #[cfg_attr(not(feature = "ai"), allow(dead_code))]
     pub enable_ai_resume: bool,
-    pub tmux: &'a Tmux,
 }
 
 impl Cmd {
@@ -259,13 +258,12 @@ impl Cmd {
         }
     }
 
-    fn to_options<'a>(&self, settings: &'a Settings) -> StaticInitOptions<'a> {
+    fn to_options(&self, settings: &Settings) -> StaticInitOptions {
         let keys = self.keys.bound(settings, self.shell);
         StaticInitOptions {
             enable_up_arrow: keys.up_arrow,
             enable_ctrl_r: keys.ctrl_r,
             enable_ai_resume: keys.ai_resume,
-            tmux: &settings.tmux,
         }
     }
 

@@ -1,4 +1,4 @@
-use atuin_common::units::{ByteSize, Percent};
+use atuin_common::units::{ByteSize, Percent, PercentOr};
 use derive_more::From;
 use regex::RegexSet;
 use schemars::JsonSchema;
@@ -77,7 +77,7 @@ impl Default for CaptureLimits {
         Self {
             max_output_size: ByteSize::mb(1),
             sync: false,
-            max_disk_usage: DiskUsageLimit::Percent(Percent::new(10.0)),
+            max_disk_usage: DiskUsageLimit::Limited(PercentOr::Percent(Percent::new(10.0))),
             command_filter: CommandFilter::default(),
         }
     }

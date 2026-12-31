@@ -13,11 +13,13 @@ use atuin_client::record::sqlite_store::SqliteStore;
 use atuin_client::settings::{FilterMode, KeymapMode, RequestedSearchMode, Settings};
 use atuin_client::theme::Theme;
 use atuin_client::tui::cursor;
+use atuin_client::tui::reply::{Opener, RerunError};
 use atuin_common::encryption::paseto_v4;
 use atuin_common::filter::OrFilter;
 use atuin_common::string::EscapeNonPrintablePosixExt as _;
+use atuin_common::termemu::floating_pane::FloatingPane;
 use atuin_common::userio::log::Held;
-use atuin_common::{userio, utils};
+use atuin_common::{env, userio, utils};
 use clap::Parser;
 use eyre::{Context as _, Result};
 use futures_util::TryStreamExt as _;
@@ -170,6 +172,48 @@ impl Cmd {
         self.interactive
     }
 
+    /// Run this search in a floating pane if the settings ask for one and the terminal can open one.
+    ///
+    /// Returns whether the search ran. If it returns `false`, the caller has to run it here.
+    pub fn run_in_floating_pane(&self, settings: &Settings) -> Result<bool> {
+        if !self.interactive || !settings.popup.enabled || Opener::from_env().is_some() {
+            return Ok(false);
+        }
+        if env::var_os("ATUIN_TMUX_POPUP").is_some_and(|value| value == "false") {
+            return Ok(false);
+        }
+        let Some(pane) = <dyn FloatingPane>::detect() else {
+            return Ok(false);
+        };
+        match Opener::rerun(&*pane, (settings.popup.width, settings.popup.height)) {
+            // Closing the pane cancels the search, which selects nothing.
+            Ok(item) => self.print_selection(&item.unwrap_or_default()).map(|()| true),
+            Err(error @ (RerunError::NotStarted(_) | RerunError::Io(_))) => {
+                tracing::warn!(?pane, %error, "could not search in a floating pane");
+                Ok(false)
+            }
+            Err(error @ RerunError::Failed(_)) => Err(error.into()),
+        }
+    }
+
+    /// Hand the item selected in interactive search to the shell widget, or print it for the user.
+    fn print_selection(&self, item: &str) -> Result<()> {
+        if let Some(result_file) = &self.result_file {
+            let mut file = File::create(result_file)?;
+            write!(file, "{item}")?;
+        } else if !stdout().is_terminal() {
+            // stdout is not a terminal - likely command substitution like VAR=$(atuin search -i)
+            // Write to stdout so it gets captured. This requires some care on Windows, as the current
+            // console code page or `[Console]::OutputEncoding` on PowerShell may be different from UTF-8.
+            println!("{item}");
+        } else if stderr().is_terminal() {
+            eprintln!("{}", item.escape_non_printable());
+        } else {
+            eprintln!("{item}");
+        }
+        Ok(())
+    }
+
     // clippy: please write this instead
     // clippy: now it has too many lines
     // me: I'll do it later OKAY
@@ -221,21 +265,16 @@ impl Cmd {
         let history_store = HistoryStore::new(store.clone(), host_id, encryption_key);
 
         if self.interactive {
+            let opener = Opener::from_env();
+            if let Some(opener) = &opener {
+                opener.started()?;
+            }
             let item =
-                interactive::history(&query, &settings, db, &history_store, theme, held).await?;
-
-            if let Some(result_file) = self.result_file {
-                let mut file = File::create(result_file)?;
-                write!(file, "{item}")?;
-            } else if !stdout().is_terminal() {
-                // stdout is not a terminal - likely command substitution like VAR=$(atuin search -i)
-                // Write to stdout so it gets captured. This requires some care on Windows, as the current
-                // console code page or `[Console]::OutputEncoding` on PowerShell may be different from UTF-8.
-                println!("{item}");
-            } else if stderr().is_terminal() {
-                eprintln!("{}", item.escape_non_printable());
-            } else {
-                eprintln!("{item}");
+                interactive::history(&query, &settings, db, &history_store, theme, held).await;
+            match (opener, item) {
+                (Some(opener), Ok(item)) => opener.answer(item)?,
+                (Some(opener), Err(error)) => opener.fail(format!("{error:#}"))?,
+                (None, item) => self.print_selection(&item?)?,
             }
         } else {
             // An empty `--author` / `--shell` list means no filtering on that field.

@@ -41,6 +41,12 @@ impl Percent {
     pub const fn value(self) -> f64 {
         self.0
     }
+
+    /// Round up to a whole percentage.
+    #[must_use]
+    pub fn ceil(self) -> Self {
+        Self(self.0.ceil())
+    }
 }
 
 /// A percentage of a percentage: `50% * 50%` is `25%`.

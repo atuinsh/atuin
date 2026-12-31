@@ -3,6 +3,7 @@
 use std::error::Error;
 use std::ffi::OsStr;
 use std::io;
+use std::num::NonZeroU16;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
@@ -11,10 +12,12 @@ use async_trait::async_trait;
 use tokio::io::AsyncWriteExt as _;
 use tokio::process::Command;
 
+use super::floating_pane::{FloatingPane, PaneCommand, PaneSize, RunError};
 use crate::env;
 use crate::executable::resolve_in_path;
 use crate::os::clipboard::Provider as ClipboardProvider;
-use crate::os::process::exe;
+use crate::os::process::{CommandError, CommandExt as _, exe};
+use crate::units::PercentOr;
 
 /// The tmux server that this process is running in.
 #[derive(Debug, Clone)]
@@ -35,6 +38,28 @@ pub enum TmuxError {
     },
 }
 
+/// When a popup closes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseBehavior {
+    /// Close the popup when its command exits.
+    OnExit,
+    /// Close the popup when its command exits successfully. If the command fails, its output stays
+    /// on the screen until the user closes the popup.
+    OnSuccess,
+    /// Leave the popup open until the user closes it.
+    ByUser,
+}
+
+impl CloseBehavior {
+    const fn flags(self) -> &'static [&'static str] {
+        match self {
+            Self::OnExit => &["-E"],
+            Self::OnSuccess => &["-E", "-E"],
+            Self::ByUser => &[],
+        }
+    }
+}
+
 impl Tmux {
     /// Returns [`None`] outside tmux, or if the `tmux` program can't be found.
     #[must_use]
@@ -43,8 +68,7 @@ impl Tmux {
         // Prefer the server's program to the one in `$PATH`, which can be another version.
         let program = server
             .to_str()
-            // The value is the socket's path, the server's process ID and the session's ID.
-            .and_then(|server| server.rsplit(',').nth(1)?.parse().ok())
+            .and_then(Self::server_pid)
             .and_then(exe)
             // In a container that was given `$TMUX`, the ID can belong to any process.
             .filter(|program| {
@@ -54,6 +78,72 @@ impl Tmux {
             .or_else(|| Some(resolve_in_path(Path::new("tmux"))?.into_owned()))?;
 
         Some(Self { program })
+    }
+
+    /// The tmux server that this process is running in, if it's the process `pid`.
+    #[must_use]
+    pub fn served_by(pid: u32) -> Option<Self> {
+        let server = env::var_nonempty("TMUX")?;
+        if Self::server_pid(&server.to_string_lossy())? != pid {
+            return None;
+        }
+        Self::find_active()
+    }
+
+    /// The process ID of the server in `$TMUX`, which holds the path of the server's socket, the
+    /// process ID, and the ID of the session.
+    fn server_pid(tmux: &str) -> Option<u32> {
+        tmux.rsplit(',').nth(1)?.parse().ok()
+    }
+
+    /// Whether this process is running in a pane, rather than in a popup.
+    #[must_use]
+    pub fn is_in_pane(&self) -> bool {
+        // tmux sets this in panes, and not in popups.
+        env::var_nonempty("TMUX_PANE").is_some()
+    }
+
+    /// Whether a popup can open over this process.
+    #[must_use]
+    pub fn can_display_popup(&self) -> bool {
+        // From inside a popup, `display-popup` succeeds without running its command.
+        self.is_in_pane()
+    }
+
+    /// Run `command`, a program and its arguments, in a popup of the given width and height, in
+    /// cells or as a share of the window. Wait for the popup to close.
+    ///
+    /// Requires tmux 3.2 or later. The server starts the command, so the command doesn't inherit
+    /// this process's environment. A command that fails is an error.
+    pub fn display_popup(
+        &self,
+        close: CloseBehavior,
+        (width, height): (PercentOr<NonZeroU16>, PercentOr<NonZeroU16>),
+        cwd: Option<&str>,
+        command: impl IntoIterator<Item = String>,
+    ) -> Result<(), CommandError> {
+        let mut tmux = std::process::Command::new(&self.program);
+        tmux.arg("display-popup").args(close.flags());
+        tmux.args(["-w", &width.ceil_percent().to_string()]);
+        tmux.args(["-h", &height.ceil_percent().to_string()]);
+        if let Some(cwd) = cwd {
+            tmux.args(["-d", &Self::escape_word(Self::escape_format(cwd))]);
+        }
+        tmux.arg("--").args(command.into_iter().map(Self::escape_word)).checked_output()?;
+        Ok(())
+    }
+
+    /// Escape text for an option that tmux expands as a format, such as `#{session_name}`.
+    fn escape_format(text: &str) -> String {
+        text.replace('#', "##")
+    }
+
+    /// Escape an argument that ends in `;`, where tmux would start another tmux command.
+    fn escape_word(mut word: String) -> String {
+        if word.ends_with(';') {
+            word.insert(word.len() - 1, '\\');
+        }
+        word
     }
 
     pub async fn load_buffer(&self, text: &str, timeout: Duration) -> Result<(), TmuxError> {
@@ -114,6 +204,25 @@ impl ClipboardProvider for Tmux {
         const TIMEOUT: Duration = Duration::from_secs(2);
 
         Ok(self.load_buffer(text, TIMEOUT).await?)
+    }
+}
+
+impl FloatingPane for Tmux {
+    fn run_floating(
+        &self,
+        command: &std::process::Command,
+        size: PaneSize,
+    ) -> Result<(), RunError> {
+        let mut command = PaneCommand::try_from(command)?;
+        let cwd = command.cwd.take();
+        self.display_popup(
+            // Leaves the message of a command that crashed on the screen.
+            CloseBehavior::OnSuccess,
+            size,
+            cwd.as_deref(),
+            command.into_env_argv(),
+        )?;
+        Ok(())
     }
 }
 
@@ -225,5 +334,44 @@ mod tests {
         })
         .await
         .unwrap_or_else(|_| panic!("process {pid} is still running"));
+    }
+
+    #[rstest]
+    fn the_path_of_the_socket_can_contain_a_comma() {
+        assert_eq!(Tmux::server_pid("/tmp/a,b/default,123,0"), Some(123));
+    }
+
+    #[rstest]
+    fn a_popup_opens_with_every_option() {
+        let fake = FakeProgram::new("tmux", "");
+        let tmux = Tmux {
+            program: fake.path(),
+        };
+        let size = ("12.5%".parse().unwrap(), "24".parse().unwrap());
+        let command = ["echo", "-E", "a b;"].map(ToOwned::to_owned);
+        tmux.display_popup(CloseBehavior::OnSuccess, size, Some("/a #{b}"), command).unwrap();
+        assert_eq!(fake.args(), [
+            "display-popup",
+            "-E",
+            "-E",
+            "-w",
+            "13%",
+            "-h",
+            "24",
+            "-d",
+            "/a ##{b}",
+            "--",
+            "echo",
+            "-E",
+            r"a b\;",
+        ]);
+    }
+
+    #[rstest]
+    #[case::escaped_separator(r"find . -exec ls {} \;", r"find . -exec ls {} \\;")]
+    #[case::two_separators("a;;", r"a;\;")]
+    #[case::separator_inside("a; b", "a; b")]
+    fn a_word_never_ends_the_tmux_command(#[case] word: &str, #[case] expected: &str) {
+        assert_eq!(Tmux::escape_word(word.to_owned()), expected);
     }
 }

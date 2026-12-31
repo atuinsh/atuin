@@ -575,7 +575,7 @@ impl AgentPlist {
 
     /// The `ATUIN_` variables that aren't settings: those a shell sets to describe itself and the
     /// command it runs, and secrets, which would be written to the plist.
-    const NOT_INHERITED: [&str; 24] = [
+    const NOT_INHERITED: [&str; 25] = [
         "ATUIN_SESSION",
         "ATUIN_HISTORY_ID",
         "ATUIN_SHLVL",
@@ -589,6 +589,7 @@ impl AgentPlist {
         "ATUIN_TMUX_POPUP",
         "ATUIN_TMUX_POPUP_WIDTH",
         "ATUIN_TMUX_POPUP_HEIGHT",
+        "ATUIN_FLOATING_PANE",
         "ATUIN_PTY_PROXY_ACTIVE",
         "ATUIN_PTY_PROXY_SOCKET",
         "ATUIN_PTY_PROXY_FAILED",

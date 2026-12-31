@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use atuin_common::time::{AsUnitsDuration, DisableableUnitsDurationSchema, NonZeroDuration};
-use atuin_common::units::Percent;
+use atuin_common::units::{Percent, PercentOr};
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::{self, SeqAccess, Visitor};
 use serde::ser::SerializeSeq as _;
@@ -198,7 +198,7 @@ impl Default for DesktopCapture {
             private_windows: PrivateWindows::Exclude,
             helper_path: None,
             hook_minutes: 10,
-            max_disk_usage: DiskUsageLimit::Percent(Percent::new(10.0)),
+            max_disk_usage: DiskUsageLimit::Limited(PercentOr::Percent(Percent::new(10.0))),
             poll_interval: NonZeroDuration::new(Duration::from_secs(30)),
             read_budget: NonZeroDuration::new(Duration::from_millis(1500))
                 .expect("1500ms is non-zero"),

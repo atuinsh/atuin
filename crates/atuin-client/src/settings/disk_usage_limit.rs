@@ -5,7 +5,7 @@ use std::path::Path;
 use std::str::FromStr;
 
 use atuin_common::os::disk::Disk;
-use atuin_common::units::{ByteSize, Percent, PercentParseError};
+use atuin_common::units::{ByteSize, PercentOr, PercentOrParseError, PercentParseError};
 use serde::de::{Deserialize, Deserializer, Error, Visitor};
 use serde_with::SerializeDisplay;
 
@@ -25,12 +25,9 @@ pub enum DiskUsageLimit {
     #[display("unlimited")]
     #[from(skip)]
     Unlimited,
-    /// An absolute size, e.g. `10GB`.
+    /// An absolute size, e.g. `10GB`, or a share of the disk the data lives on, e.g. `10%`.
     #[display("{_0}")]
-    Bytes(ByteSize),
-    /// A share of the disk the data lives on, e.g. `10%`.
-    #[display("{_0}")]
-    Percent(Percent),
+    Limited(PercentOr<ByteSize>),
 }
 
 impl schemars::JsonSchema for DiskUsageLimit {
@@ -59,21 +56,23 @@ impl DiskUsageLimit {
 
     /// Number of bytes this allows on a disk of `disk_size`, or `None` when there is no limit.
     ///
-    /// An absolute [`Self::Bytes`] is returned as-is, even if it is larger than `disk_size`.
+    /// An absolute size is returned as-is, even if it is larger than `disk_size`.
     #[must_use]
     pub fn resolve(self, disk_size: ByteSize) -> Option<ByteSize> {
         match self {
             Self::Unlimited => None,
-            Self::Bytes(bytes) => Some(bytes),
-            Self::Percent(percent) => Some(ByteSize::b(disk_size.as_u64() * percent)),
+            Self::Limited(PercentOr::Value(bytes)) => Some(bytes),
+            Self::Limited(PercentOr::Percent(percent)) => {
+                Some(ByteSize::b(disk_size.as_u64() * percent))
+            }
         }
     }
 
     pub fn resolve_for_path(self, path: &Path) -> std::io::Result<Option<ByteSize>> {
         match self {
             Self::Unlimited => Ok(None),
-            Self::Bytes(bytes) => Ok(Some(bytes)),
-            Self::Percent(_) => Ok(self.resolve(Disk::of_path(path)?.total)),
+            Self::Limited(PercentOr::Value(bytes)) => Ok(Some(bytes)),
+            Self::Limited(PercentOr::Percent(_)) => Ok(self.resolve(Disk::of_path(path)?.total)),
         }
     }
 }
@@ -81,9 +80,18 @@ impl DiskUsageLimit {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum DiskUsageLimitParseError {
     #[error("invalid percentage: {0}")]
-    Percent(#[from] PercentParseError),
+    Percent(#[source] PercentParseError),
     #[error("expected `unlimited`, a percentage like `10%`, or a size like `10GB`: {0}")]
     Bytes(String),
+}
+
+impl From<PercentOrParseError<String>> for DiskUsageLimitParseError {
+    fn from(error: PercentOrParseError<String>) -> Self {
+        match error {
+            PercentOrParseError::Percent(error) => Self::Percent(error),
+            PercentOrParseError::Value(error) => Self::Bytes(error),
+        }
+    }
 }
 
 impl FromStr for DiskUsageLimit {
@@ -94,10 +102,7 @@ impl FromStr for DiskUsageLimit {
         if s.eq_ignore_ascii_case("unlimited") {
             return Ok(Self::Unlimited);
         }
-        if s.ends_with('%') {
-            return Ok(Self::Percent(s.parse()?));
-        }
-        s.parse::<ByteSize>().map(Self::Bytes).map_err(DiskUsageLimitParseError::Bytes)
+        Ok(Self::Limited(s.parse()?))
     }
 }
 
@@ -116,7 +121,7 @@ impl<'de> Deserialize<'de> for DiskUsageLimit {
             }
 
             fn visit_u64<E: Error>(self, bytes: u64) -> Result<DiskUsageLimit, E> {
-                Ok(DiskUsageLimit::Bytes(ByteSize::b(bytes)))
+                Ok(DiskUsageLimit::Limited(PercentOr::Value(ByteSize::b(bytes))))
             }
 
             fn visit_i64<E: Error>(self, bytes: i64) -> Result<DiskUsageLimit, E> {
@@ -136,32 +141,30 @@ impl<'de> Deserialize<'de> for DiskUsageLimit {
 
 #[cfg(test)]
 mod tests {
+    use atuin_common::units::Percent;
     use proptest::prelude::*;
     use rstest::rstest;
 
     use super::*;
 
-    fn percent(value: f64) -> Percent {
-        Percent::new(value)
+    fn percent(value: f64) -> DiskUsageLimit {
+        DiskUsageLimit::Limited(PercentOr::Percent(Percent::new(value)))
     }
 
     fn bytes(value: u64) -> DiskUsageLimit {
-        DiskUsageLimit::Bytes(ByteSize::b(value))
+        DiskUsageLimit::Limited(PercentOr::Value(ByteSize::b(value)))
     }
 
-    /// `Bytes` is excluded: `bytesize`'s one-decimal display is lossy, so a size does not survive a
-    /// display round trip. `Unlimited` and `Percent` still do.
+    /// Absolute sizes are excluded: `bytesize`'s one-decimal display is lossy, so a size does not
+    /// survive a display round trip. `unlimited` and percentages still do.
     fn any_lossless_limit() -> impl Strategy<Value = DiskUsageLimit> {
-        prop_oneof![
-            Just(DiskUsageLimit::Unlimited),
-            (0.0..=f64::MAX).prop_map(|value| DiskUsageLimit::Percent(percent(value))),
-        ]
+        prop_oneof![Just(DiskUsageLimit::Unlimited), (0.0..=f64::MAX).prop_map(percent),]
     }
 
     #[rstest]
     #[case::unlimited_is_case_insensitive("Unlimited", DiskUsageLimit::Unlimited)]
     #[case::unlimited_with_whitespace(" unlimited\n", DiskUsageLimit::Unlimited)]
-    #[case::percent_with_whitespace(" 10 % ", DiskUsageLimit::Percent(percent(10.0)))]
+    #[case::percent_with_whitespace(" 10 % ", percent(10.0))]
     #[case::size("10GB", bytes(10_000_000_000))]
     #[case::binary_size("10GiB", bytes(10 << 30))]
     #[case::bare_bytes("4096", bytes(4096))]
@@ -169,7 +172,7 @@ mod tests {
         assert_eq!(input.parse::<DiskUsageLimit>().unwrap(), expected);
     }
 
-    #[test]
+    #[rstest]
     fn rejects_a_negative_percent() {
         assert_eq!(
             "-5%".parse::<DiskUsageLimit>(),
@@ -188,7 +191,7 @@ mod tests {
     #[rstest]
     #[case::unlimited_has_no_bound(DiskUsageLimit::Unlimited, 1 << 40, None)]
     #[case::bytes_are_not_clamped_to_the_disk(bytes(10 << 30), 1 << 30, Some(10 << 30))]
-    #[case::percent_is_a_share_of_the_disk(DiskUsageLimit::Percent(percent(10.0)), 1000, Some(100))]
+    #[case::percent_is_a_share_of_the_disk(percent(10.0), 1000, Some(100))]
     fn resolves_against_a_disk_size(
         #[case] limit: DiskUsageLimit,
         #[case] disk_size: u64,
@@ -213,7 +216,7 @@ mod tests {
         assert!(serde_json::from_str::<DiskUsageLimit>(json).is_err());
     }
 
-    #[test]
+    #[rstest]
     fn an_absolute_limit_never_touches_the_filesystem() {
         let missing = std::path::Path::new("/atuin/does/not/exist");
         assert_eq!(bytes(1024).resolve_for_path(missing).unwrap(), Some(ByteSize::b(1024)));

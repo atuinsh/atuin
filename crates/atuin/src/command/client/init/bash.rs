@@ -1,21 +1,11 @@
 use std::io::{self, Write};
 
-use atuin_client::settings::Tmux;
 use atuin_common::env;
 
 use super::StaticInitOptions;
 use crate::shell::BASH;
 
-fn write_tmux_config<W: Write>(writer: &mut W, tmux: &Tmux) -> io::Result<()> {
-    if tmux.enabled {
-        writeln!(writer, "export ATUIN_TMUX_POPUP_WIDTH='{}'", tmux.width)?;
-        writeln!(writer, "export ATUIN_TMUX_POPUP_HEIGHT='{}'", tmux.height)
-    } else {
-        writeln!(writer, "export ATUIN_TMUX_POPUP=false")
-    }
-}
-
-fn write_static_init<W: Write>(writer: &mut W, options: &StaticInitOptions<'_>) -> io::Result<()> {
+fn write_static_init<W: Write>(writer: &mut W, options: &StaticInitOptions) -> io::Result<()> {
     let (bind_ctrl_r, bind_up_arrow, bind_ai_resume) = if env::var("ATUIN_NOBIND").is_ok() {
         (false, false, false)
     } else {
@@ -37,7 +27,6 @@ fn write_static_init<W: Write>(writer: &mut W, options: &StaticInitOptions<'_>) 
         writeln!(writer, "}}")?;
     }
 
-    write_tmux_config(writer, options.tmux)?;
     writeln!(writer, "__atuin_bind_ctrl_r={bind_ctrl_r}")?;
     writeln!(writer, "__atuin_bind_up_arrow={bind_up_arrow}")?;
     writeln!(writer, "__atuin_bind_ai_resume={bind_ai_resume}")?;
@@ -46,7 +35,7 @@ fn write_static_init<W: Write>(writer: &mut W, options: &StaticInitOptions<'_>) 
     writeln!(writer, "}}") // end include guard
 }
 
-pub fn init_static(options: &StaticInitOptions<'_>) {
+pub fn init_static(options: &StaticInitOptions) {
     if let Err(e) = write_static_init(&mut io::stdout().lock(), options) {
         // This function used to use `println!`, which panics on write failure with this same
         // message. Using a locked `Stdout` object is faster, but `write!` returns an error rather

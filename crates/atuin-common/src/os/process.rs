@@ -1,5 +1,7 @@
+use std::io;
 use std::num::NonZeroU32;
 use std::path::PathBuf;
+use std::process::{Command, Output};
 use std::time::Duration;
 
 #[cfg(windows)]
@@ -13,6 +15,92 @@ use crate::os::unix;
 #[cfg(windows)]
 use crate::os::windows;
 use crate::path::AbsPathBuf;
+
+/// Extension trait for [`Command`].
+pub trait CommandExt {
+    /// Make the child process not inherit any file descriptors or handles except the standard
+    /// streams, like Python's `close_fds`.
+    ///
+    /// On Windows, the child process can't use redirected standard streams either.
+    fn close_fds(&mut self) -> &mut Self;
+
+    /// A command that runs this process's executable, even if an upgrade has replaced or deleted the
+    /// file on Linux.
+    fn current_exe() -> io::Result<Self>
+    where
+        Self: Sized;
+
+    /// Run the command like [`Command::output`], and return an error if the command fails.
+    fn checked_output(&mut self) -> Result<Output, CommandError>;
+}
+
+impl CommandExt for Command {
+    fn close_fds(&mut self) -> &mut Self {
+        #[cfg(unix)]
+        {
+            unix::process::close_fds(self)
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt as _;
+
+            self.inherit_handles(false)
+        }
+    }
+
+    fn current_exe() -> io::Result<Self> {
+        let exe = current_exe()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt as _;
+
+            const SELF_EXE: &str = "/proc/self/exe";
+
+            if std::fs::exists(SELF_EXE).unwrap_or(false) {
+                let mut command = Self::new(SELF_EXE);
+                // The process tree shows the child as `atuin`.
+                command.arg0(exe);
+                return Ok(command);
+            }
+        }
+        Ok(Self::new(exe))
+    }
+
+    fn checked_output(&mut self) -> Result<Output, CommandError> {
+        let output = self.output();
+        let program = || self.get_program().to_string_lossy().into_owned();
+        let output = output.map_err(|source| CommandError::Spawn {
+            program: program(),
+            source,
+        })?;
+        if output.status.success() {
+            return Ok(output);
+        }
+        Err(CommandError::Failed {
+            program: program(),
+            output,
+        })
+    }
+}
+
+/// Errors returned by [`CommandExt::checked_output`].
+#[derive(Debug, thiserror::Error)]
+pub enum CommandError {
+    #[error("could not run `{program}`: {source}")]
+    Spawn {
+        program: String,
+        source: io::Error,
+    },
+    #[error(
+        "`{program}` failed ({}): {}",
+        .output.status,
+        String::from_utf8_lossy(&.output.stderr).trim(),
+    )]
+    Failed {
+        program: String,
+        output: Output,
+    },
+}
 
 /// How often to check whether a process has exited while waiting out the graceful-shutdown period.
 pub(crate) const EXIT_BACKOFF: Backoff = Backoff::Exponential {
@@ -86,6 +174,49 @@ pub fn parent_exe() -> Option<PathBuf> {
     }
 }
 
+/// The IDs of a process and its ancestors, nearest first.
+#[derive(Debug, Clone)]
+pub struct Ancestors {
+    next: Option<u32>,
+    remaining: usize,
+}
+
+impl Ancestors {
+    /// Ends the iteration if process IDs were reused in a way that makes a loop.
+    const MAX: usize = 64;
+
+    /// The ancestors of the process `pid`, starting with `pid` itself.
+    #[must_use]
+    pub const fn of(pid: u32) -> Self {
+        Self {
+            next: Some(pid),
+            remaining: Self::MAX,
+        }
+    }
+
+    fn parent(pid: u32) -> Option<u32> {
+        let pid = sysinfo::Pid::from_u32(pid);
+        let mut system = sysinfo::System::new().ok()?;
+        system.refresh_processes_specifics(
+            sysinfo::ProcessesToUpdate::Some(&[pid]),
+            true,
+            sysinfo::ProcessRefreshKind::nothing(),
+        );
+        system.process(pid)?.parent().map(sysinfo::Pid::as_u32)
+    }
+}
+
+impl Iterator for Ancestors {
+    type Item = u32;
+
+    fn next(&mut self) -> Option<u32> {
+        self.remaining = self.remaining.checked_sub(1)?;
+        let pid = self.next?;
+        self.next = Self::parent(pid);
+        Some(pid)
+    }
+}
+
 /// Gracefully (and then forcefully) terminate the process.
 ///
 /// TODO(taylordotfish): On Unix, if the process doesn't exist, this function returns [`Ok`], but on
@@ -129,6 +260,29 @@ mod tests {
             AbsPathBuf::canonicalize(exe).unwrap(),
             AbsPathBuf::canonicalize(current_exe().unwrap()).unwrap()
         );
+    }
+
+    #[cfg(unix)]
+    #[rstest]
+    fn ancestors_start_at_the_process_and_go_up() {
+        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+        let ancestors: Vec<_> = Ancestors::of(child.id()).collect();
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(ancestors[..2], [child.id(), std::process::id()]);
+        assert!(ancestors.len() < Ancestors::MAX, "{ancestors:?}");
+    }
+
+    #[cfg(unix)]
+    #[rstest]
+    #[case::failed("sh", "`sh` failed (exit status: 3): no luck")]
+    #[case::missing(
+        "/no/such/program",
+        "could not run `/no/such/program`: No such file or directory (os error 2)"
+    )]
+    fn checked_output_says_why_a_command_failed(#[case] program: &str, #[case] expected: &str) {
+        let error = Command::new(program).args(["-c", "echo no luck >&2; exit 3"]).checked_output();
+        assert_eq!(error.unwrap_err().to_string(), expected);
     }
 
     #[cfg(unix)]
