@@ -6,24 +6,31 @@ use super::Backend;
 use crate::os::clipboard::persistent::{Client, ClientError};
 use crate::os::unix::process::CommandExt as _;
 
-#[derive(Default)]
 pub struct Persistent {
+    cli_args: &'static [&'static str],
     client: Option<Client>,
 }
 
 impl Persistent {
+    pub fn new(cli_args: &'static [&'static str]) -> Self {
+        Self {
+            cli_args,
+            client: None,
+        }
+    }
+
     fn get_or_start(&mut self) -> Result<&mut Client, ClientError> {
         let client = match self.client.take_if(Client::is_running) {
             Some(client) => client,
-            None => Client::start(Self::command().map_err(ClientError::Start)?)?,
+            None => Client::start(self.command().map_err(ClientError::Start)?)?,
         };
 
         Ok(self.client.insert(client))
     }
 
-    fn command() -> io::Result<Command> {
+    fn command(&self) -> io::Result<Command> {
         let mut command = Command::current_exe()?;
-        command.args(["__internal", "persist-clipboard"]);
+        command.args(self.cli_args);
         Ok(command)
     }
 }

@@ -11,7 +11,6 @@ use atuin_client::settings::{
     CursorStyle, ExitMode, FilterMode, KeymapMode, PreviewStrategy, RequestedSearchMode,
     SearchMode, Settings, UiColumn,
 };
-use atuin_common::os::clipboard::Clipboard;
 use atuin_common::panic::OnPanicAbort;
 use atuin_common::shell::Shell;
 use atuin_common::string::EscapeNonPrintablePosixExt as _;
@@ -49,6 +48,7 @@ use super::inspector::browser::{Browser, View as InspectorView};
 use super::whats_new::{self, WhatsNew};
 use crate::VERSION;
 use crate::command::client::halloween::HalloweenExt as _;
+use crate::command::client::internal;
 use crate::command::client::search::engines;
 use crate::command::client::search::history_list::HistoryHighlighter;
 use crate::command::client::search::keybindings::{Action, EvalContext, KeymapSet, SingleKey};
@@ -2440,7 +2440,7 @@ pub async fn history(
                 None
             };
             if let Some(cmd) = cmd
-                && let Err(e) = Clipboard::from_env().copy(&cmd)
+                && let Err(e) = internal::Cmd::clipboard().copy(&cmd)
             {
                 tracing::warn!(?e, "failed to copy to clipboard");
             }

@@ -52,6 +52,7 @@ use std::sync::Arc;
 use atuin_client::ai_session::{Analysis, AtuinSessionId, HarnessKind, HarnessSession, SourceId};
 use atuin_client::settings::{AiSessionFilterMode, Settings};
 use atuin_client::theme::ThemeManager;
+use atuin_common::os::clipboard::Clipboard;
 use atuin_common::quote;
 use atuin_common::string::EscapeNonPrintablePosixExt as _;
 use atuin_common::time::DateTimeExt as _;
@@ -417,7 +418,11 @@ async fn has_anything_to_resume_with(settings: &Settings, probe: &dyn RebuildPro
     }
 }
 
-pub async fn run(cmd: Cmd, mut settings: Settings) -> Result<()> {
+pub async fn run(
+    cmd: Cmd,
+    mut settings: Settings,
+    open_clipboard: fn() -> Clipboard,
+) -> Result<()> {
     startup("started");
     if let Some(mode) = cmd.filter_mode {
         settings.threads.filter_mode = Some(mode);
@@ -520,6 +525,7 @@ pub async fn run(cmd: Cmd, mut settings: Settings) -> Result<()> {
         inline_height: cmd.inline_height,
         preselect,
         matches,
+        clipboard: open_clipboard(),
     }
     .run()
     .await?;

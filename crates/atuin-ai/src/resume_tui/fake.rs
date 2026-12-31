@@ -33,6 +33,7 @@ use super::source::{
     Relation, SessionFilter, SessionPreview, SessionRow, SessionSource, Snippet, Transcript,
     TranscriptBuilder,
 };
+use super::state::CopyToClipboard;
 
 pub const THIS_HOST_ID: &str = "01900000000070008000000000000001";
 pub const REPO: &str = "/home/ellie/src/atuin";
@@ -52,6 +53,10 @@ pub fn context() -> ResumeContext {
         branch: Some("ai-resume".to_owned()),
         host_id: THIS_HOST_ID.to_owned(),
     }
+}
+
+pub fn copy_to_clipboard() -> CopyToClipboard {
+    Box::new(|_| Ok(()))
 }
 
 /// A bare row with sensible defaults, for tests.

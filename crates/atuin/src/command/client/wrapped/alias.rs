@@ -18,6 +18,7 @@ use parking_lot::Mutex;
 
 use super::facts::typo::Typo;
 use super::player::script::Action;
+use crate::command::client::internal;
 
 /// The comment that goes before each line that Atuin Wrapped adds to an rc file.
 const MARKER: &str = "# Added by Atuin Wrapped";
@@ -289,7 +290,7 @@ pub enum Effects {
 
 impl Effects {
     pub fn real() -> Self {
-        Self::Real(Arc::new(Mutex::new(Clipboard::from_env())))
+        Self::Real(Arc::new(Mutex::new(internal::Cmd::clipboard())))
     }
 }
 

@@ -19,6 +19,7 @@ use atuin_client::settings::Settings;
 use atuin_common::harnesstools::session::model::reasoning_label;
 use atuin_common::harnesstools::session::pushed::PushedMessage;
 use atuin_common::harnesstools::session::{Content, ParentKind, Role, StopReason, Usage};
+use atuin_common::os::clipboard::Clipboard;
 use atuin_common::path::AbsPathBuf;
 use atuin_common::string::highlighted::HighlightedString;
 use atuin_common::time::{DurationExt as _, TimestampExt as _};
@@ -258,9 +259,9 @@ impl Style {
     }
 }
 
-pub async fn run(cmd: Cmd, settings: Settings) -> Result<()> {
+pub async fn run(cmd: Cmd, settings: Settings, open_clipboard: fn() -> Clipboard) -> Result<()> {
     let style = match cmd {
-        Cmd::Resume(cmd) => return super::resume::run(cmd, settings).await,
+        Cmd::Resume(cmd) => return super::resume::run(cmd, settings, open_clipboard).await,
         Cmd::Enable => {
             return Err(eyre!(
                 "`atuin threads enable` is now part of `atuin setup`: run `atuin setup --only \

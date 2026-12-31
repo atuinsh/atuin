@@ -29,9 +29,8 @@ fn settings() -> Settings {
 async fn loaded(settings: &Settings, query: &str, tab: usize) -> State {
     let source = FakeSource::new();
     let resumer = FakeResumer::default();
-    let mut state = State::new(settings, fake::context(), "");
+    let mut state = State::new(settings, fake::context(), "", fake::copy_to_clipboard());
     state.now = Box::new(fake::now);
-    state.copy_to_clipboard = Box::new(|_| Ok(()));
     state.input = Cursor::from(query.to_owned());
     state.input.end();
     while let Some((generation, filter)) = state.next_search() {
@@ -465,7 +464,7 @@ async fn opens_on_every_session() {
     let source = FakeSource::new();
     let mut s = settings();
     s.threads.filter_mode = None;
-    let mut state = State::new(&s, ctx, "");
+    let mut state = State::new(&s, ctx, "", fake::copy_to_clipboard());
     state.now = Box::new(fake::now);
     while let Some((generation, filter)) = state.next_search() {
         state.apply_results(generation, source.search(&filter).await.unwrap());
@@ -2530,7 +2529,7 @@ fn a_worktree_is_its_own_workspace_and_branch() {
     ctx.cwd = deep;
     ctx.git_root = root;
     ctx.branch = branch;
-    let mut state = State::new(&s, ctx, "");
+    let mut state = State::new(&s, ctx, "", fake::copy_to_clipboard());
     state.mode = FilterMode::Branch;
     let filter = state.filter();
     assert_eq!(filter.db.workspace.as_deref(), Some(worktree.as_path()));

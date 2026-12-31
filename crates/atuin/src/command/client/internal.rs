@@ -5,6 +5,10 @@ use std::sync::Arc;
 use atuin_client::settings::Settings;
 use atuin_common::logs::LogConfig;
 use atuin_common::os;
+use atuin_common::os::clipboard::Clipboard;
+
+pub const NAME: &str = "__internal";
+const PERSIST_CLIPBOARD: &str = "persist-clipboard";
 
 #[derive(clap::Subcommand, Debug)]
 pub enum Cmd {
@@ -37,10 +41,15 @@ pub enum Cmd {
     /// clipboard.
     ///
     /// [`Clipboard::copy`](atuin_common::os::clipboard::Clipboard::copy) runs this command on Linux.
+    #[command(name = PERSIST_CLIPBOARD)]
     PersistClipboard,
 }
 
 impl Cmd {
+    pub fn clipboard() -> Clipboard {
+        Clipboard::from_env(&[NAME, PERSIST_CLIPBOARD])
+    }
+
     /// Run this command.
     ///
     /// If the command was able to be handled synchronously, this method returns `Ok(None)`.
