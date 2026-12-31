@@ -2880,7 +2880,7 @@ mod tests {
         use std::time::Duration;
 
         use atuin_common::time::NonZeroDuration;
-        use atuin_common::units::{ByteSize, Percent};
+        use atuin_common::units::{ByteSize, Percent, PercentOr};
         use rstest::rstest;
 
         use super::super::DiskUsageLimit;
@@ -2895,7 +2895,7 @@ mod tests {
             assert_eq!(settings.desktop_capture.helper_path, None);
             assert_eq!(
                 settings.desktop_capture.max_disk_usage,
-                DiskUsageLimit::Percent(Percent::new(10.0))
+                DiskUsageLimit::Limited(PercentOr::Percent(Percent::new(10.0)))
             );
             assert_eq!(
                 settings.desktop_capture.poll_interval,
@@ -2931,7 +2931,7 @@ mod tests {
             assert_eq!(settings.desktop_capture.hook_minutes, 3);
             assert_eq!(
                 settings.desktop_capture.max_disk_usage,
-                DiskUsageLimit::Bytes(ByteSize::gb(2))
+                DiskUsageLimit::Limited(PercentOr::Value(ByteSize::gb(2)))
             );
             assert_eq!(settings.desktop_capture.selection(), super::super::AppSelection::All);
         }
