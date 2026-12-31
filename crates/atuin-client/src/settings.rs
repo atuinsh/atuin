@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::io::prelude::*;
+use std::num::NonZeroU16;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::Duration;
@@ -10,6 +11,7 @@ use atuin_common::secrets::BuiltinSecrets;
 // `AsDuration` is deprecated.
 #[allow(deprecated)]
 use atuin_common::time::{AsDuration, DurationSchema, Seconds};
+use atuin_common::units::{Percent, PercentOr};
 use atuin_common::userio;
 use atuin_domain::record::HostId;
 use clap::ValueEnum;
@@ -733,19 +735,19 @@ pub struct Search {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
-pub struct Tmux {
-    /// Open search in a tmux popup while inside tmux. `ATUIN_TMUX_POPUP=false` turns it off for
-    /// one shell.
-    ///
-    /// iTerm2's tmux integration, `tmux -CC`, can't show the popup, and Atuin can't tell when it
-    /// is in use. Leave this off there.
+#[serde(default)]
+pub struct Popup {
+    /// Open interactive search in a popup when the terminal can show one.
+    /// `ATUIN_TMUX_POPUP=false` turns it off for one shell.
     pub enabled: bool,
 
     /// The width of the popup: a share of the terminal such as `80%`, or a number of columns.
-    pub width: String,
+    #[schemars(with = "String")]
+    pub width: PercentOr<NonZeroU16>,
 
     /// The height of the popup: a share of the terminal such as `60%`, or a number of rows.
-    pub height: String,
+    #[schemars(with = "String")]
+    pub height: PercentOr<NonZeroU16>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
@@ -800,12 +802,12 @@ impl Default for Search {
     }
 }
 
-impl Default for Tmux {
+impl Default for Popup {
     fn default() -> Self {
         Self {
             enabled: false,
-            width: "80%".to_string(),
-            height: "60%".to_string(),
+            width: PercentOr::Percent(Percent::new(80.0)),
+            height: PercentOr::Percent(Percent::new(60.0)),
         }
     }
 }
@@ -1282,13 +1284,12 @@ pub struct Settings {
     /// The key-value store behind `atuin kv`.
     pub kv: kv::Settings,
 
-    /// Opening interactive search in a tmux popup.
+    /// Opening interactive search in a popup.
     ///
-    /// The popup needs tmux 3.2 or later, in zsh, bash or fish. Anywhere else, search opens as it
-    /// does outside tmux. `atuin init` reads these settings, so restart your shell after changing
-    /// them.
+    /// The popup needs tmux 3.2 or later, Zellij 0.44.1 or later, or Rex. Anywhere else, search
+    /// opens in the terminal itself.
     #[serde(default)]
-    pub tmux: Tmux,
+    pub popup: Popup,
 
     /// Atuin's log files.
     pub logs: Logs,
@@ -1874,9 +1875,6 @@ impl Settings {
                 "session-preload",
             ])?
             .set_default("theme.name", "default")?
-            .set_default("tmux.enabled", false)?
-            .set_default("tmux.width", "80%")?
-            .set_default("tmux.height", "60%")?
             .set_default(
                 "prefers_reduced_motion",
                 atuin_common::env::var_os("NO_MOTION").is_some(),
@@ -2019,7 +2017,7 @@ impl Settings {
     /// The renamed keys that [`Self::with_legacy_keys`] reads under their old names.
     ///
     /// When several old names of one key are set, the later one in this list wins.
-    const LEGACY_KEYS: [Renamed; 4] = [
+    const LEGACY_KEYS: [Renamed; 5] = [
         Renamed {
             old: "ai.capture_sessions",
             new: "threads.enabled",
@@ -2035,6 +2033,10 @@ impl Settings {
         Renamed {
             old: "ai.sessions",
             new: "threads",
+        },
+        Renamed {
+            old: "tmux",
+            new: "popup",
         },
     ];
 
@@ -2086,7 +2088,10 @@ impl Settings {
         let defaults = Config::builder()
             .set_default("threads.enabled", false)?
             .set_default("threads.messaging", false)?
-            .set_default("threads.capture_tools", true)?;
+            .set_default("threads.capture_tools", true)?
+            .set_default("popup.enabled", false)?
+            .set_default("popup.width", "80%")?
+            .set_default("popup.height", "60%")?;
         legacy
             .into_iter()
             .try_fold(defaults.add_source(config), |builder, (key, value)| {
@@ -2994,6 +2999,30 @@ mod tests {
     }
 
     #[rstest]
+    #[case::defaults("", (false, "80%", "60%"))]
+    #[case::one_key("[popup]\nenabled = true\n", (true, "80%", "60%"))]
+    #[case::old_name("[tmux]\nenabled = true\nwidth = \"50%\"\n", (true, "50%", "60%"))]
+    #[case::new_name_wins_per_key(
+        "[tmux]\nenabled = true\nwidth = \"50%\"\n\n[popup]\nwidth = \"100\"\n",
+        (true, "100", "60%")
+    )]
+    #[case::bare_number("[popup]\nwidth = 100\n", (false, "100", "60%"))]
+    fn tmux_settings_are_read_as_popup(#[case] toml: &str, #[case] expected: (bool, &str, &str)) {
+        let popup = parse_settings(toml).popup;
+        let size = (popup.width.to_string(), popup.height.to_string());
+        assert_eq!((popup.enabled, &*size.0, &*size.1), expected);
+    }
+
+    #[rstest]
+    #[case::word("wide")]
+    #[case::zero_cells("0")]
+    #[case::too_many_cells("65536")]
+    #[case::percent_without_a_number("%")]
+    fn a_popup_size_has_to_be_a_length(#[case] width: &str) {
+        assert!(Settings::validate_str(&format!("[popup]\nwidth = \"{width}\"\n")).is_err());
+    }
+
+    #[rstest]
     fn zero_log_retention_is_accepted() {
         // `retention = 0` = keep for zero seconds (prune everything); it must load, not error.
         Settings::validate_str("[logs]\nretention = 0\n").expect("retention 0 must load");
@@ -3240,6 +3269,7 @@ columns = [{{ type = \"command\", not_a_column_field = true }}]
         "[ai]\ncapture_sessions = true\ncapture_tools = false\n\n[ai.sessions]\nmouse = false\n"
     )]
     #[case::threads_capture("[threads]\ncapture = true\n")]
+    #[case::legacy_tmux("[tmux]\nenabled = true\n")]
     #[case::retired_ai_keys(
         "[ai]\nenabled = false\nmodel = \"m\"\nyolo = true\n\n[ai.opening]\nsend_cwd = true\n"
     )]

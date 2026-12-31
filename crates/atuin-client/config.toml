@@ -438,19 +438,17 @@ enter_accept = true
 ## Set this to false to disable both the tool and the prompts in tool results.
 # feedback = true
 
-[tmux]
-## Enable using atuin with tmux popup (requires tmux >= 3.2)
-## When enabled and running inside tmux, Atuin will use a popup window for interactive search.
-## Set to false to disable the popup.
-## This can also be controlled with the ATUIN_TMUX_POPUP environment variable.
-## Note: The tmux popup is currently supported in zsh, bash, and fish shells. This currently doesn't work with iTerm native tmux integration.
+[popup]
+## Open interactive search in a popup when the terminal can show one.
+## Requires tmux >= 3.2, Zellij >= 0.44.1, or Rex. Anywhere else, search opens in the terminal itself.
+## Setting the ATUIN_TMUX_POPUP environment variable to false turns the popup off for one shell.
 # enabled = false
 
-## Width of the tmux popup window
+## Width of the popup
 ## Can be a percentage, or integer (e.g. "100" means 100 characters wide)
 # width = "80%"
 
-## Height of the tmux popup window
+## Height of the popup
 ## Can be a percentage, or integer (e.g. "100" means 100 lines tall)
 # height = "60%"
 

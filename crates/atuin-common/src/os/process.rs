@@ -174,6 +174,49 @@ pub fn parent_exe() -> Option<PathBuf> {
     }
 }
 
+/// The IDs of a process and its ancestors, nearest first.
+#[derive(Debug, Clone)]
+pub struct Ancestors {
+    next: Option<u32>,
+    remaining: usize,
+}
+
+impl Ancestors {
+    /// Ends the iteration if process IDs were reused in a way that makes a loop.
+    const MAX: usize = 64;
+
+    /// The ancestors of the process `pid`, starting with `pid` itself.
+    #[must_use]
+    pub const fn of(pid: u32) -> Self {
+        Self {
+            next: Some(pid),
+            remaining: Self::MAX,
+        }
+    }
+
+    fn parent(pid: u32) -> Option<u32> {
+        let pid = sysinfo::Pid::from_u32(pid);
+        let mut system = sysinfo::System::new().ok()?;
+        system.refresh_processes_specifics(
+            sysinfo::ProcessesToUpdate::Some(&[pid]),
+            true,
+            sysinfo::ProcessRefreshKind::nothing(),
+        );
+        system.process(pid)?.parent().map(sysinfo::Pid::as_u32)
+    }
+}
+
+impl Iterator for Ancestors {
+    type Item = u32;
+
+    fn next(&mut self) -> Option<u32> {
+        self.remaining = self.remaining.checked_sub(1)?;
+        let pid = self.next?;
+        self.next = Self::parent(pid);
+        Some(pid)
+    }
+}
+
 /// Gracefully (and then forcefully) terminate the process.
 ///
 /// TODO(taylordotfish): On Unix, if the process doesn't exist, this function returns [`Ok`], but on
@@ -217,6 +260,17 @@ mod tests {
             AbsPathBuf::canonicalize(exe).unwrap(),
             AbsPathBuf::canonicalize(current_exe().unwrap()).unwrap()
         );
+    }
+
+    #[cfg(unix)]
+    #[rstest]
+    fn ancestors_start_at_the_process_and_go_up() {
+        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+        let ancestors: Vec<_> = Ancestors::of(child.id()).collect();
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(ancestors[..2], [child.id(), std::process::id()]);
+        assert!(ancestors.len() < Ancestors::MAX, "{ancestors:?}");
     }
 
     #[cfg(unix)]

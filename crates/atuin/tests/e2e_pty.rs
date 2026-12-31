@@ -16,13 +16,14 @@ mod tmux;
 mod x11;
 
 use std::collections::BTreeMap;
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 
 use atuin_common::path::AbsPathBuf;
 use common::{FreshEnv, SESSION, marker, output, wait_until};
 use pty::PtyShell;
 use rstest::rstest;
-use shell::{PROMPT, Shell};
+use shell::{PROMPT, Setup, Shell};
 use tmux::Tmux;
 
 fn run_echo_marker(pty: &PtyShell, marker: &str) {
@@ -553,4 +554,87 @@ fn assert_search_copies_with_osc52(setup: &Path, vars: BTreeMap<String, String>)
     pty.send(b"\x19");
 
     assert_eq!(pty.wait_for_osc52_copy(), format!("echo {marker}"));
+}
+
+/// Start the shell at `setup` in a pane of a fake tmux, whose `display-popup` notes its arguments
+/// in `$HOME/popup`, one per line, and then runs the shell code `popup`.
+fn start_in_tmux(
+    setup: &Path,
+    settings: &str,
+    vars: &[(&str, &str)],
+    popup: &str,
+) -> Option<Shell> {
+    let setup = Setup::find(setup)?;
+    let env = FreshEnv::new();
+    env.write_config(settings);
+    let tmux = env.home().join("bin/tmux");
+    let script = format!("#!/bin/sh\nprintf '%s\\n' \"$@\" >\"$HOME/popup\"\n{popup}\n");
+    std::fs::write(&tmux, script).unwrap();
+    std::fs::set_permissions(&tmux, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // Search looks for the server among its ancestors, and this process starts the shell.
+    let server = format!("/tmp/atuin-e2e-tmux,{},0", std::process::id());
+    let vars = [("TMUX", &*server), ("TMUX_PANE", "%0")]
+        .iter()
+        .chain(vars)
+        .map(|&(name, value)| (name.to_owned(), value.to_owned()))
+        .collect();
+    Some(Shell::spawn(setup, env, vars))
+}
+
+/// Runs the popup's command on the terminal itself, in an environment that has only what the
+/// command brings along, as a tmux server's might.
+const SHOW_POPUP: &str = r#"while [ "$1" != -- ]; do shift; done; shift
+exec env -i HOME="$HOME" TERM="$TERM" "$@" </dev/tty >/dev/tty 2>/dev/tty"#;
+
+const POPUP_SETTINGS: &str =
+    "enter_accept = false\n[popup]\nenabled = true\nwidth = \"42%\"\nheight = \"24\"\n";
+
+#[rstest]
+fn a_popup_returns_the_selection_to_the_prompt(#[files("tests/shells/*.toml")] setup: PathBuf) {
+    let Some(shell) = start_in_tmux(&setup, POPUP_SETTINGS, &[], SHOW_POPUP) else {
+        return;
+    };
+    let pty = &shell.pty;
+
+    let marker = marker();
+    run_echo_marker(pty, &marker);
+    search_for_marker(pty, &marker, b"\x12");
+    let args = std::fs::read_to_string(shell.env.home().join("popup")).unwrap();
+    assert!(args.contains("\n-w\n42%\n-h\n24\n"), "popup not sized from the settings:\n{args}");
+
+    pty.send_enter();
+    pty.wait_for_screen("selected command inserted at prompt", |s| {
+        !s.contains(": exit")
+            && s.lines().any(|l| l.contains(PROMPT) && l.contains(&format!("echo {marker}")))
+    });
+}
+
+/// tmux succeeds without showing a popup to iTerm2's integration, and fails before version 3.2.
+#[rstest]
+fn search_opens_in_the_terminal_when_the_popup_does_not(
+    #[files("tests/shells/*.toml")] setup: PathBuf,
+    #[values("exit 0", "echo 'unknown command: display-popup' >&2; exit 1")] popup: &str,
+) {
+    let Some(shell) = start_in_tmux(&setup, POPUP_SETTINGS, &[], popup) else {
+        return;
+    };
+    shell.pty.send_ctrl_r();
+    shell.pty.wait_for(": exit");
+    assert!(shell.env.home().join("popup").exists(), "search never tried a popup");
+}
+
+#[rstest]
+#[case::disabled("[popup]\nenabled = false\n", &[])]
+#[case::opted_out("[popup]\nenabled = true\n", &[("ATUIN_TMUX_POPUP", "false")])]
+fn search_opens_no_popup_unless_asked(
+    #[files("tests/shells/*.toml")] setup: PathBuf,
+    #[case] settings: &str,
+    #[case] vars: &[(&str, &str)],
+) {
+    let Some(shell) = start_in_tmux(&setup, settings, vars, SHOW_POPUP) else {
+        return;
+    };
+    shell.pty.send_ctrl_r();
+    shell.pty.wait_for(": exit");
+    assert!(!shell.env.home().join("popup").exists(), "search opened in a popup");
 }

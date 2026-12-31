@@ -44,8 +44,7 @@ const BIND_UP_ARROW: &str = r"$env.config = (
     )
 )";
 
-pub fn init_static(options: &StaticInitOptions<'_>) {
-    // TODO: tmux popup for Nu
+pub fn init_static(options: &StaticInitOptions) {
     println!("{}", crate::shell::NU);
 
     if atuin_common::env::var("ATUIN_NOBIND").is_err() {

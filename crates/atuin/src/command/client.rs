@@ -435,6 +435,13 @@ impl Cmd {
             _ => {}
         }
 
+        // The search in the pane opens the databases, so this process doesn't.
+        if let Self::Search(search) = &self
+            && search.run_in_floating_pane(&settings)?
+        {
+            return Ok(());
+        }
+
         let db_path = &settings.db_path;
         let record_store_path = &settings.record_store_path;
 

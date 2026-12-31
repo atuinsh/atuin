@@ -1,19 +1,8 @@
-use atuin_client::settings::Tmux;
-
 use super::StaticInitOptions;
-
-fn print_tmux_config(tmux: &Tmux) {
-    if tmux.enabled {
-        println!("set -gx ATUIN_TMUX_POPUP_WIDTH '{}'", tmux.width);
-        println!("set -gx ATUIN_TMUX_POPUP_HEIGHT '{}'", tmux.height);
-    } else {
-        println!("set -gx ATUIN_TMUX_POPUP false");
-    }
-}
 
 fn print_bindings(
     indent: &str,
-    options: &StaticInitOptions<'_>,
+    options: &StaticInitOptions,
     bind_ctrl_r: &str,
     bind_up_arrow: &str,
     bind_ctrl_r_ins: &str,
@@ -30,17 +19,16 @@ fn print_bindings(
 }
 
 /// ctrl-t opens `atuin threads resume`, in the default and insert modes.
-fn print_ai_resume_bindings(indent: &str, options: &StaticInitOptions<'_>, key: &str) {
+fn print_ai_resume_bindings(indent: &str, options: &StaticInitOptions, key: &str) {
     if cfg!(feature = "ai") && options.enable_ai_resume {
         println!("{indent}bind {key} _atuin_ai_resume");
         println!("{indent}bind -M insert {key} _atuin_ai_resume");
     }
 }
 
-pub fn init_static(options: &StaticInitOptions<'_>) {
+pub fn init_static(options: &StaticInitOptions) {
     let indent = " ".repeat(4);
 
-    print_tmux_config(options.tmux);
     println!("{}", crate::shell::FISH);
 
     if atuin_common::env::var("ATUIN_NOBIND").is_err() {

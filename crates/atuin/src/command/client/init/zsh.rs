@@ -1,18 +1,6 @@
-use atuin_client::settings::Tmux;
-
 use super::StaticInitOptions;
 
-fn print_tmux_config(tmux: &Tmux) {
-    if tmux.enabled {
-        println!("export ATUIN_TMUX_POPUP_WIDTH='{}'", tmux.width);
-        println!("export ATUIN_TMUX_POPUP_HEIGHT='{}'", tmux.height);
-    } else {
-        println!("export ATUIN_TMUX_POPUP=false");
-    }
-}
-
-pub fn init_static(options: &StaticInitOptions<'_>) {
-    print_tmux_config(options.tmux);
+pub fn init_static(options: &StaticInitOptions) {
     println!("{}", crate::shell::ZSH);
 
     if atuin_common::env::var("ATUIN_NOBIND").is_err() {
