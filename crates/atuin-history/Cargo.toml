@@ -29,5 +29,9 @@ rstest = { workspace = true }
 name = "smart_sort"
 harness = false
 
+[[bench]]
+name = "stats"
+harness = false
+
 [lints]
 workspace = true

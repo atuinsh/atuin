@@ -38,11 +38,18 @@ tokio = { workspace = true }
 tokio-tungstenite = { workspace = true }
 
 [dev-dependencies]
+atuin-common = { workspace = true, features = ["test-utils"] }
+criterion = { workspace = true }
 parking_lot = { workspace = true }
 proptest = { workspace = true }
 regex = { workspace = true }
 rstest = { workspace = true }
 tempfile = { workspace = true }
+uuid = { workspace = true }
+
+[[bench]]
+name = "output"
+harness = false
 
 [lints]
 workspace = true

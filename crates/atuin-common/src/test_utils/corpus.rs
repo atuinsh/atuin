@@ -1,4 +1,4 @@
-//! Deterministic synthetic shell history.
+//! Deterministic synthetic shell history, and the output of commands.
 //!
 //! The commands are shaped after a real history of 168k lines. A few common commands repeat often,
 //! most of the rest are templates with varying arguments, and a small tail is very long or
@@ -155,6 +155,104 @@ impl Iterator for Corpus {
     }
 }
 
+/// Endless lines of output, as programs write them to a terminal.
+///
+/// The lines have no line ending. About half of them are colored, and none of them holds a
+/// credential.
+pub struct OutputLines(Corpus);
+
+impl OutputLines {
+    #[must_use]
+    pub const fn new(seed: NonZeroU64) -> Self {
+        Self(Corpus::new(seed))
+    }
+
+    /// The first lines that hold at least `bytes` bytes together, each with `line_ending`.
+    #[must_use]
+    pub fn text(self, bytes: usize, line_ending: &str) -> String {
+        let mut text = String::with_capacity(bytes + 256);
+        for line in self {
+            if text.len() >= bytes {
+                break;
+            }
+            text.push_str(&line);
+            text.push_str(line_ending);
+        }
+        text
+    }
+
+    fn line(&mut self) -> String {
+        let corpus = &mut self.0;
+        match corpus.below(10) {
+            0 | 1 => format!(
+                "\x1b[1m\x1b[32m   Compiling\x1b[0m {}-{} v0.{}.{} (/home/user/src/project/{})",
+                corpus.pick(WORDS),
+                corpus.pick(WORDS),
+                corpus.below(30),
+                corpus.below(20),
+                corpus.pick(WORDS),
+            ),
+            2 | 3 => format!(
+                "test {}::tests::{}_{}_{} ... \x1b[32mok\x1b[m",
+                corpus.pick(WORDS),
+                corpus.pick(WORDS),
+                corpus.pick(WORDS),
+                corpus.arg(),
+            ),
+            4 => format!(
+                "\x1b[35m{}/{}\x1b[m\x1b[36m:\x1b[m\x1b[32m{}\x1b[m\x1b[36m:\x1b[m    let {} = \
+                 \x1b[1;31m{}\x1b[m.{}();",
+                corpus.pick(DIRS),
+                corpus.pick(FILES),
+                corpus.arg(),
+                corpus.pick(WORDS),
+                corpus.pick(WORDS),
+                corpus.pick(WORDS),
+            ),
+            5 => format!(
+                "-rw-r--r--  1 {} staff {:>8} Dec {:>2} 10:{:02} {}",
+                corpus.pick(USERS),
+                corpus.arg(),
+                1 + corpus.below(28),
+                corpus.below(60),
+                corpus.pick(FILES),
+            ),
+            6 | 7 => format!(
+                "2026-01-01T00:{:02}:{:02}Z  INFO {}::{}: handled request path=/api/{}/{} \
+                 status=200 elapsed={}us",
+                corpus.below(60),
+                corpus.below(60),
+                corpus.pick(WORDS),
+                corpus.pick(WORDS),
+                corpus.pick(WORDS),
+                corpus.arg(),
+                corpus.arg(),
+            ),
+            8 => format!(
+                "{{\"id\": {}, \"host\": \"{}\", \"service\": \"{}\", \"image\": \"{}\"}}",
+                corpus.arg(),
+                corpus.pick(HOSTS),
+                corpus.pick(WORDS),
+                corpus.pick(IMAGES),
+            ),
+            _ => match corpus.below(4) {
+                0 => String::new(),
+                1 => format!("✓ {} terminé — 完了 {}", corpus.pick(WORDS), corpus.arg()),
+                2 => format!("\t{}\t{}\t{}", corpus.arg(), corpus.arg(), corpus.pick(WORDS)),
+                _ => format!("    {}", corpus.command()),
+            },
+        }
+    }
+}
+
+impl Iterator for OutputLines {
+    type Item = String;
+
+    fn next(&mut self) -> Option<String> {
+        Some(self.line())
+    }
+}
+
 const COMMON: &[&str] = &[
     "ls",
     "git status",
@@ -238,3 +336,18 @@ const HOSTS: &[&str] =
 const USERS: &[&str] = &["root", "deploy", "ellie", "admin"];
 
 const IMAGES: &[&str] = &["ubuntu:24.04", "postgres:16", "redis:7", "alpine", "rust:1.97"];
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+
+    use super::*;
+    use crate::secrets::Redactor;
+
+    #[rstest]
+    fn output_holds_no_credentials(#[values(1, 42, 1_000)] seed: u64) {
+        let seed = NonZeroU64::new(seed).expect("the seed isn't zero");
+        let text = OutputLines::new(seed).text(256 * 1024, "\n");
+        assert_eq!(Redactor::default().redact(&text), text);
+    }
+}

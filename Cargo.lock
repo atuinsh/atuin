@@ -517,6 +517,7 @@ dependencies = [
  "bytes",
  "bytesize",
  "clap",
+ "codspeed-criterion-compat",
  "colored",
  "config",
  "crossterm",
@@ -760,7 +761,9 @@ dependencies = [
  "atuin-client",
  "atuin-common",
  "atuin-domain",
+ "codspeed-criterion-compat",
  "derive_more",
+ "easy-cast",
  "eyre",
  "i18n-embed",
  "rmp",
@@ -772,6 +775,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "typed-builder",
+ "uuid",
 ]
 
 [[package]]
@@ -816,6 +820,7 @@ dependencies = [
  "atuin-vte",
  "base64 0.23.1",
  "clap",
+ "codspeed-criterion-compat",
  "crossterm",
  "easy-cast",
  "futures-util",
@@ -837,6 +842,7 @@ dependencies = [
  "thiserror 2.0.27",
  "tokio",
  "tokio-tungstenite",
+ "uuid",
 ]
 
 [[package]]

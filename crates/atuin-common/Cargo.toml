@@ -145,12 +145,23 @@ objc2-service-management = { workspace = true, optional = true }
 windows-sys = { workspace = true, optional = true }
 
 [dev-dependencies]
+criterion = { workspace = true }
 pretty_assertions = { workspace = true }
 proptest = { workspace = true }
 rmp-serde = { workspace = true }
 rstest = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
+
+[[bench]]
+name = "secrets"
+harness = false
+required-features = ["test-utils"]
+
+[[bench]]
+name = "transcripts"
+harness = false
+required-features = ["ai"]
 
 [lints]
 workspace = true
