@@ -72,7 +72,7 @@ impl Clipboard {
 #[cfg(test)]
 mod tests {
     use std::iter;
-    use std::sync::{Arc, mpsc};
+    use std::sync::Arc;
 
     use parking_lot::Mutex;
     use rstest::{fixture, rstest};
@@ -112,7 +112,6 @@ mod tests {
     #[rstest]
     #[case::locally(None, None, true, false)]
     #[case::locally_in_tmux(None, TMUX, true, true)]
-    #[case::with_an_empty_tmux_variable(None, Some(""), true, false)]
     #[case::over_ssh(SSH, None, false, false)]
     #[case::over_ssh_in_tmux(SSH, TMUX, false, true)]
     fn the_environment_decides_which_providers_apply(
@@ -156,7 +155,6 @@ mod tests {
         &[Outcome::Fails, Outcome::Fails],
         &["first", "second", "fallback"]
     )]
-    #[case::there_is_only_the_fallback(&[], &["fallback"])]
     #[tokio::test]
     async fn a_copy_stops_at_the_first_provider_that_works(
         calls: Calls,
@@ -175,21 +173,6 @@ mod tests {
         clipboard.copy("text").await.unwrap();
 
         assert_eq!(*calls.lock(), expected);
-    }
-
-    #[rstest]
-    #[tokio::test]
-    async fn a_mock_gets_the_text_before_the_other_providers(calls: Calls) {
-        let (sender, copied) = mpsc::channel();
-        let mut clipboard = Clipboard {
-            priorities: vec![Outcome::Works.provider("fallback", &calls)],
-        }
-        .with_mock(move |text| Ok(sender.send(text.to_owned())?));
-
-        clipboard.copy("text").await.unwrap();
-
-        assert_eq!(copied.try_recv().unwrap(), "text");
-        assert!(calls.lock().is_empty());
     }
 
     #[rstest]

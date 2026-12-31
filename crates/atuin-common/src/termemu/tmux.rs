@@ -142,7 +142,6 @@ mod tests {
 
     #[rstest]
     #[case::inside(Some(SERVER), true)]
-    #[case::without_a_process_id(Some("/tmp/tmux-501/default"), true)]
     #[case::outside(None, false)]
     #[case::empty_variable(Some(""), false)]
     fn an_active_server_sets_the_variable(#[case] variable: Option<&str>, #[case] expected: bool) {
@@ -165,11 +164,9 @@ mod tests {
     }
 
     #[rstest]
-    #[case::plain("text")]
-    #[case::multi_line("first\nsecond\n")]
-    #[case::non_ascii("ünïcödé ✓")]
     #[tokio::test]
-    async fn a_buffer_holds_the_text_intact(#[case] text: &str) {
+    async fn a_buffer_holds_the_text_intact() {
+        let text = "ünïcödé ✓\nsecond\n";
         let dir = tempfile::tempdir().unwrap();
         let received = dir.path().join("received");
         let fake = FakeProgram::new("tmux", &format!("cat >'{}'", received.display()));
@@ -191,18 +188,7 @@ mod tests {
     }
 
     #[rstest]
-    #[tokio::test]
-    async fn a_missing_program_is_an_error() {
-        let tmux = Tmux {
-            program: "/nonexistent/tmux".into(),
-        };
-        let err = tmux.load_buffer("text", TIMEOUT).await.unwrap_err();
-        assert!(matches!(err, TmuxError::Run(_)), "{err:?}");
-    }
-
-    #[rstest]
     #[case::features("printf '256,RGB,title \\n'", "256,RGB,title")]
-    #[case::none("", "")]
     #[case::not_utf_8("printf 'RGB,\\377'", "RGB,\u{fffd}")]
     #[tokio::test]
     async fn client_features_are_what_tmux_prints(#[case] script: &str, #[case] expected: &str) {

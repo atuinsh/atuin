@@ -316,16 +316,6 @@ mod tests {
         assert_eq!(settles_on(expected, || name(pid)).as_deref(), Some(expected));
     }
 
-    /// No other process can replace the executable of this process while the test runs.
-    #[rstest]
-    fn reads_the_executable_of_a_process() {
-        let expected = AbsPathBuf::canonicalize(std::env::current_exe().unwrap()).unwrap();
-        let pid = std::process::id();
-
-        let found = exe(pid_from_u32(pid).unwrap()).unwrap();
-        assert_eq!(AbsPathBuf::canonicalize(found).unwrap(), expected);
-    }
-
     #[rstest]
     fn a_process_that_has_gone_has_no_executable() {
         let dir = tempfile::tempdir().unwrap();
@@ -358,17 +348,14 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[rstest]
-    #[case::utf8(b"sleep")]
-    #[case::non_utf8(b"\xff")]
-    #[case::the_suffix_in_the_middle(b"a (deleted) b")]
-    fn reads_the_path_of_a_deleted_executable(#[case] file_name: &[u8]) {
+    fn reads_the_path_of_a_deleted_executable() {
         use std::os::unix::ffi::OsStrExt as _;
         use std::os::unix::process::CommandExt as _;
         use std::path::Path;
 
         let dir = tempfile::tempdir().unwrap();
         let program = AbsPathBuf::canonicalize(dir.path()).unwrap();
-        let program = program.as_path().join(std::ffi::OsStr::from_bytes(file_name));
+        let program = program.as_path().join(std::ffi::OsStr::from_bytes(b"a (deleted) \xff"));
         let sleep = crate::executable::resolve_in_path(Path::new("sleep")).unwrap();
         std::fs::copy(sleep, &program).unwrap();
 

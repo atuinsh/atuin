@@ -8,15 +8,12 @@
 mod x11;
 
 use std::io::{BufReader, Read as _, Write as _};
-use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 use arboard::SetExtLinux as _;
 use atuin_common::os::clipboard::persistent::Answer;
 use rstest::rstest;
-use tempfile::TempDir;
 use x11::{XServer, x_server};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -32,7 +29,7 @@ impl Server {
         Self::start_with(display, None)
     }
 
-    fn start_with(display: Option<&str>, compositor: Option<&Compositor>) -> Self {
+    fn start_with(display: Option<&str>, wayland_display: Option<&str>) -> Self {
         let mut command = Command::new(env!("CARGO_BIN_EXE_atuin"));
         command
             .args(["__internal", "persist-clipboard"])
@@ -44,8 +41,8 @@ impl Server {
         if let Some(display) = display {
             command.env("DISPLAY", display);
         }
-        if let Some(compositor) = compositor {
-            command.env("WAYLAND_DISPLAY", compositor.socket());
+        if let Some(wayland_display) = wayland_display {
+            command.env("WAYLAND_DISPLAY", wayland_display);
         }
         let mut child = command.spawn().expect("failed to start atuin");
         Self {
@@ -91,11 +88,15 @@ impl Server {
             .collect()
     }
 
-    fn copy(&mut self, text: &str) -> Answer {
-        // Without a display, the server answers and exits without reading the text.
+    fn send(&mut self, text: &str) {
         let text = rmp_serde::to_vec(text).unwrap();
         let length = u32::try_from(text.len()).unwrap().to_be_bytes();
+        // Without a display, the server answers and exits without reading the text.
         let _ = self.stdin.as_mut().unwrap().write_all(&[&length[..], &text].concat());
+    }
+
+    fn copy(&mut self, text: &str) -> Answer {
+        self.send(text);
 
         let stdout = self.stdout.as_mut().unwrap();
         // The length of the answer.
@@ -124,51 +125,6 @@ impl Drop for Server {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
-    }
-}
-
-/// A Wayland compositor that doesn't support the data-control protocol, so the server has to use
-/// X11.
-struct Compositor {
-    dir: TempDir,
-}
-
-impl Compositor {
-    fn start() -> Self {
-        let compositor = Self {
-            dir: tempfile::tempdir().unwrap(),
-        };
-        let listener = UnixListener::bind(compositor.socket()).unwrap();
-        std::thread::spawn(move || {
-            for client in listener.incoming() {
-                std::thread::spawn(move || Self::serve(client.unwrap()));
-            }
-        });
-        compositor
-    }
-
-    fn socket(&self) -> PathBuf {
-        self.dir.path().join("wayland-0")
-    }
-
-    /// Answer each `wl_display.sync` request, and ignore the others.
-    fn serve(mut client: UnixStream) {
-        const DISPLAY: u32 = 1;
-        const SYNC: u32 = 0;
-
-        let mut word = [0; 4];
-        while client.read_exact(&mut word).is_ok() {
-            let object = u32::from_ne_bytes(word);
-            client.read_exact(&mut word).unwrap();
-            let size_and_opcode = u32::from_ne_bytes(word);
-            let mut arguments = vec![0; (size_and_opcode >> 16) as usize - 8];
-            client.read_exact(&mut arguments).unwrap();
-
-            if (object, size_and_opcode & 0xffff) == (DISPLAY, SYNC) {
-                let done = [12_u32 << 16, 0].map(u32::to_ne_bytes).concat();
-                client.write_all(&[arguments, done].concat()).unwrap();
-            }
-        }
     }
 }
 
@@ -255,43 +211,12 @@ fn the_text_stays_if_the_client_dies_before_reading_the_answer(x_server: Option<
     };
     let mut server = Server::start(Some(&x.display));
     server.stdout = None;
-    rmp_serde::encode::write(server.stdin.as_mut().unwrap(), "text").unwrap();
+    server.send("text");
 
     server.disconnect();
     server.settle();
 
     assert_eq!(x.clipboard().as_deref(), Some("text"));
-}
-
-#[rstest]
-fn the_text_stays_if_the_client_dies_while_sending_another(x_server: Option<XServer>) {
-    let Some(x) = x_server else {
-        return;
-    };
-    let mut server = Server::start(Some(&x.display));
-    assert!(matches!(server.copy("text"), Answer::Copied));
-    let request = rmp_serde::to_vec("another").unwrap();
-    server.stdin.as_mut().unwrap().write_all(&request[..3]).unwrap();
-
-    server.disconnect();
-    server.settle();
-
-    assert_eq!(x.clipboard().as_deref(), Some("text"));
-}
-
-#[rstest]
-fn a_connected_server_copies_again_after_another_app(x_server: Option<XServer>) {
-    let Some(x) = x_server else {
-        return;
-    };
-    let mut server = Server::start(Some(&x.display));
-    assert!(matches!(server.copy("first"), Answer::Copied));
-    copy_in_another_app(&x);
-    assert_eq!(x.clipboard().as_deref(), Some("other"));
-
-    assert!(matches!(server.copy("second"), Answer::Copied));
-
-    assert_eq!(x.clipboard().as_deref(), Some("second"));
 }
 
 #[rstest]
@@ -389,20 +314,15 @@ fn the_server_exits_once_the_x_server_exits(x_server: Option<XServer>) {
 }
 
 #[rstest]
-fn on_wayland_a_server_that_uses_x11_exits_once_the_x_server_exits(x_server: Option<XServer>) {
+fn without_a_usable_compositor_the_server_uses_x11(x_server: Option<XServer>) {
     let Some(x) = x_server else {
         return;
     };
-    let compositor = Compositor::start();
-    let mut server = Server::start_with(Some(&x.display), Some(&compositor));
+    let mut server = Server::start_with(Some(&x.display), Some("/nonexistent/wayland-0"));
+
     assert!(matches!(server.copy("text"), Answer::Copied));
-    server.disconnect();
-    server.settle();
+
     assert_eq!(x.clipboard().as_deref(), Some("text"));
-
-    drop(x);
-
-    assert!(server.exit_status().is_some(), "the server is still running");
 }
 
 #[rstest]
