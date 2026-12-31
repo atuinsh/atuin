@@ -409,7 +409,7 @@ impl AiSessionDatabase {
         .fetch_all(conn)?;
         let mut titles = BTreeMap::new();
         for json in changes {
-            let change: TitleChange = serde_json::from_str(&json)?;
+            let change: TitleChange = Self::read_metadata(&json)?;
             match change.text {
                 Some(title) => titles.insert(change.source, title),
                 None => titles.remove(&change.source),

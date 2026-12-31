@@ -17,6 +17,7 @@ use atuin_domain::record::{HostId, RecordId};
 use futures::{Stream, TryStreamExt};
 use itertools::Itertools as _;
 use jiff::Timestamp;
+use serde::de::DeserializeOwned;
 use sqlx::migrate::MigrateError;
 use tracing::warn;
 use uuid::Uuid;
@@ -273,6 +274,8 @@ pub enum DbError {
     Decompress(std::io::Error),
     #[error("stored thread content is not valid utf-8")]
     InvalidContentEncoding,
+    #[error("failed to decode the stored metadata of a thread message: {0}")]
+    InvalidMetadata(serde_json::Error),
     #[error("failed to load smolqlite into sqlite: {0}")]
     Smolqlite(#[from] smolqlite::RegisterError),
     #[error("failed to change the threads database file at {}: {source}", path.display())]
@@ -2304,14 +2307,19 @@ impl AiSessionDatabase {
         }
     }
 
+    /// Decode a column beside the content of a message, such as its role.
+    fn read_metadata<T: DeserializeOwned>(json: &str) -> Result<T, DbError> {
+        serde_json::from_str(json).map_err(DbError::InvalidMetadata)
+    }
+
     fn message_from_row(row: MessageRow) -> Result<Message, DbError> {
         let harness = Self::harness_from_repr(row.harness)?;
         let parent = Self::optional_session(row.parent_harness, row.parent_session_id)?;
         let parent_kind =
             parent.as_ref().and(row.parent_kind).and_then(Self::parent_kind_from_repr);
         let content = Self::read_content(row.content, row.content_z)?;
-        let role: Role = serde_json::from_str(&row.role)?;
-        let stop_reason = row.stop_reason.map(|s| serde_json::from_str(&s)).transpose()?;
+        let role: Role = Self::read_metadata(&row.role)?;
+        let stop_reason = row.stop_reason.as_deref().map(Self::read_metadata).transpose()?;
         let id = uuid::Uuid::from_slice(&row.id).map_err(|_| DbError::InvalidRecordId)?;
 
         Ok(Message::builder()
