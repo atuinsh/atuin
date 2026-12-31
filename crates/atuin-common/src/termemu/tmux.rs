@@ -13,7 +13,7 @@ use tokio::process::Command;
 
 use crate::env;
 use crate::executable::resolve_in_path;
-use crate::os::clipboard::Provider as ClipboardProvider;
+use crate::os::clipboard::{Osc52, Provider as ClipboardProvider};
 use crate::os::process::exe;
 
 /// The tmux server that this process is running in.
@@ -113,7 +113,14 @@ impl ClipboardProvider for Tmux {
     async fn copy(&mut self, text: &str) -> Result<(), Box<dyn Error + Send + Sync>> {
         const TIMEOUT: Duration = Duration::from_secs(2);
 
-        Ok(self.load_buffer(text, TIMEOUT).await?)
+        self.load_buffer(text, TIMEOUT).await?;
+        // tmux succeeds even if the text doesn't reach the clipboard. iTerm2's tmux integration only
+        // passes on what programs print, and mosh ignores the code that `load-buffer -w` sends.
+        if let Err(err) = Osc52.copy(text).await {
+            tracing::debug!(?err, "couldn't send OSC 52 to tmux");
+        }
+
+        Ok(())
     }
 }
 

@@ -8,10 +8,9 @@ use std::error::Error;
 use self::provider::Arboard;
 #[cfg(any(test, feature = "test-utils"))]
 use self::provider::Generic;
-use self::provider::Osc52;
 #[cfg(target_os = "linux")]
 use self::provider::Persistent;
-pub use self::provider::Provider;
+pub use self::provider::{Osc52, Provider};
 use crate::env;
 use crate::termemu::tmux::Tmux;
 

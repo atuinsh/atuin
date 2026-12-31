@@ -518,7 +518,14 @@ fn without_a_display_server_a_copy_in_search_reaches_the_terminal(
 }
 
 #[rstest]
-fn over_ssh_inside_tmux_a_copy_in_search_reaches_the_terminal() {
+// By default, tmux drops the code that `atuin` prints. tmux's own code doesn't name a selection.
+#[case::default("external", "")]
+// mosh ignores a code that doesn't name the clipboard, `c`.
+#[case::programs_may_copy("on", "c")]
+fn over_ssh_inside_tmux_a_copy_in_search_reaches_the_terminal(
+    #[case] set_clipboard: &str,
+    #[case] selection: &str,
+) {
     let env = FreshEnv::new();
     env.run(&["store", "status"]);
     let marker = marker();
@@ -527,7 +534,8 @@ fn over_ssh_inside_tmux_a_copy_in_search_reaches_the_terminal() {
         ("ATUIN_SESSION".to_owned(), SESSION.to_owned()),
         ("SSH_CONNECTION".to_owned(), "192.0.2.1 50000 192.0.2.2 22".to_owned()),
     ]);
-    let Some(tmux) = Tmux::start(&env, vars, &[env!("CARGO_BIN_EXE_atuin"), "search", "-i"]) else {
+    let search = [env!("CARGO_BIN_EXE_atuin"), "search", "-i"];
+    let Some(tmux) = Tmux::start(&env, vars, set_clipboard, &search) else {
         return;
     };
 
@@ -535,7 +543,7 @@ fn over_ssh_inside_tmux_a_copy_in_search_reaches_the_terminal() {
     // ctrl-y
     tmux.pty.send(b"\x19");
 
-    assert_eq!(tmux.pty.wait_for_osc52_copy(), format!("echo {marker}"));
+    assert_eq!(tmux.pty.wait_for_osc52_copy(selection), format!("echo {marker}"));
 }
 
 fn assert_search_copies_with_osc52(setup: &Path, vars: BTreeMap<String, String>) {
@@ -552,5 +560,5 @@ fn assert_search_copies_with_osc52(setup: &Path, vars: BTreeMap<String, String>)
     // ctrl-y
     pty.send(b"\x19");
 
-    assert_eq!(pty.wait_for_osc52_copy(), format!("echo {marker}"));
+    assert_eq!(pty.wait_for_osc52_copy("c"), format!("echo {marker}"));
 }

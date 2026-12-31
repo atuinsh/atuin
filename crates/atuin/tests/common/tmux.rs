@@ -14,6 +14,7 @@ impl Tmux {
     pub fn start(
         env: &FreshEnv,
         mut vars: BTreeMap<String, String>,
+        set_clipboard: &str,
         program: &[&str],
     ) -> Option<Self> {
         if Command::new("tmux").arg("-V").stdout(Stdio::null()).status().is_err() {
@@ -35,12 +36,15 @@ impl Tmux {
             .env("TMUX_TMPDIR", socket_dir)
             .stderr(Stdio::null());
 
-        let args: Vec<_> =
-            ["-f", "/dev/null", "new-session", "sh", "-c", "\"$@\"; exec sleep 60", "sh"]
-                .iter()
-                .chain(program)
-                .map(|&arg| arg.to_owned())
-                .collect();
+        let options = ["-f", "/dev/null", "start-server", ";", "set-option", "-s", "set-clipboard"];
+        let session = [";", "new-session", "sh", "-c", "\"$@\"; exec sleep 60", "sh"];
+        let args: Vec<_> = options
+            .iter()
+            .chain(&[set_clipboard])
+            .chain(&session)
+            .chain(program)
+            .map(|&arg| arg.to_owned())
+            .collect();
         Some(Self {
             pty: PtyShell::spawn(Path::new("tmux"), &args, env, &vars),
             kill_server,
