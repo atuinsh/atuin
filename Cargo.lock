@@ -307,6 +307,7 @@ dependencies = [
  "clap-couture",
  "clap_complete",
  "clap_complete_nushell",
+ "codspeed-criterion-compat",
  "colored",
  "const_format",
  "crossterm",

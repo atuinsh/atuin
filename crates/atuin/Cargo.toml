@@ -253,6 +253,7 @@ atuin-common = { workspace = true, features = ["test-utils"] }
 atuin-desktop-capture = { workspace = true, features = ["test-support"] }
 # An in-process sync server for the AI session e2e tests (tests/e2e_ai_sessions.rs).
 atuin-server = { workspace = true }
+criterion = { workspace = true }
 proptest = { workspace = true }
 rstest = { workspace = true }
 # opencode keeps its sessions in SQLite: the e2e tests write one as it does.
@@ -273,6 +274,11 @@ portable-pty = "0.9"
 [build-dependencies]
 # build.rs reads the feature names from this manifest for `atuin doctor`.
 toml_edit = { workspace = true }
+
+[[bench]]
+name = "search_startup"
+harness = false
+required-features = ["client"]
 
 [lints]
 workspace = true
