@@ -115,6 +115,7 @@ fn capabilities() -> CapServer {
         .expect("PageSizeCap is registered exactly once")
 }
 
+/// Every route of the server, with its middleware, answering from `database`.
 pub fn router(database: Arc<dyn DynDatabase>, settings: Settings) -> Router {
     // Advertise the self-referential capabilities capability, so every server that speaks the
     // protocol carries at least one concrete capability a client can observe.

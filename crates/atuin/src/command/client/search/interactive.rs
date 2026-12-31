@@ -11,6 +11,7 @@ use atuin_client::settings::{
     CursorStyle, ExitMode, FilterMode, KeymapMode, PreviewStrategy, RequestedSearchMode,
     SearchMode, Settings, UiColumn,
 };
+use atuin_common::os::clipboard::Clipboard;
 use atuin_common::panic::OnPanicAbort;
 use atuin_common::shell::Shell;
 use atuin_common::string::EscapeNonPrintablePosixExt as _;
@@ -2506,7 +2507,7 @@ pub async fn history(
                 None
             };
             if let Some(cmd) = cmd
-                && let Err(e) = atuin_common::clipboard::copy(&cmd)
+                && let Err(e) = Clipboard::from_env().copy(&cmd).await
             {
                 tracing::warn!(?e, "failed to copy to clipboard");
             }

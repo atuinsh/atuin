@@ -71,7 +71,7 @@ pub use sqlite::Sqlite;
 mod mysql;
 use atuin_common::db;
 pub use mysql::MySql;
-use sqlx::{Encode, Executor, FromRow, IntoArguments, Type};
+use sqlx::{Encode, Executor, FromRow, IntoArguments, QueryBuilder, Type};
 use tracing::instrument;
 use uuid::Uuid;
 
@@ -171,7 +171,8 @@ pub trait Dialect {
     const DELETE_HISTORY_BY_USER: &'static str;
     const DELETE_STORE_BY_USER: &'static str;
     const DELETE_USER_BY_ID: &'static str;
-    const ADD_RECORDS: &'static str;
+    /// The clause that makes an `INSERT` skip the rows that are already stored.
+    const SKIP_DUPLICATES: &'static str;
     const NEXT_RECORDS: &'static str;
     const STATUS: &'static str;
 }
@@ -197,9 +198,7 @@ impl Dialect for OrdinalBindingDialect {
     const DELETE_HISTORY_BY_USER: &'static str = "DELETE FROM history WHERE user_id = $1";
     const DELETE_STORE_BY_USER: &'static str = "DELETE FROM store WHERE user_id = $1";
     const DELETE_USER_BY_ID: &'static str = "DELETE FROM users WHERE id = $1";
-    const ADD_RECORDS: &'static str = "INSERT INTO store (id, client_id, host, idx, timestamp, \
-                                       version, tag, data, cek, user_id)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) ON CONFLICT DO NOTHING";
+    const SKIP_DUPLICATES: &'static str = "ON CONFLICT DO NOTHING";
     const NEXT_RECORDS: &'static str = "SELECT client_id, host, idx, timestamp, version, tag, \
                                         data, cek FROM store
         WHERE user_id = $1 AND tag = $2 AND host = $3 AND idx >= $4 ORDER BY idx ASC LIMIT $5";
@@ -227,14 +226,59 @@ impl Dialect for PositionalBindingDialect {
     const DELETE_HISTORY_BY_USER: &'static str = "DELETE FROM history WHERE user_id = ?";
     const DELETE_STORE_BY_USER: &'static str = "DELETE FROM store WHERE user_id = ?";
     const DELETE_USER_BY_ID: &'static str = "DELETE FROM users WHERE id = ?";
-    const ADD_RECORDS: &'static str = "INSERT INTO store (id, client_id, host, idx, timestamp, \
-                                       version, tag, data, cek, user_id)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON DUPLICATE KEY UPDATE id = id";
+    const SKIP_DUPLICATES: &'static str = "ON DUPLICATE KEY UPDATE id = id";
     const NEXT_RECORDS: &'static str = "SELECT client_id, host, idx, timestamp, version, tag, \
                                         data, cek FROM store
         WHERE user_id = ? AND tag = ? AND host = ? AND idx >= ? ORDER BY idx ASC LIMIT ?";
     const STATUS: &'static str =
         "SELECT host, tag, MAX(idx) AS idx FROM store WHERE user_id = ? GROUP BY host, tag";
+}
+
+/// Splits an upload into batches that each fit in one `INSERT` on every backend.
+struct RecordBatches<'a> {
+    remaining: &'a [Record<EncryptedData>],
+}
+
+impl<'a> RecordBatches<'a> {
+    /// The page size that clients sync with. At 10 bound values per row, a full batch stays far
+    /// below SQLite's limit of 32,766 values, which is the lowest of the backends.
+    const MAX_ROWS: usize = 100;
+
+    /// MySQL receives all of a statement's values in one packet and rejects packets that are larger
+    /// than `max_allowed_packet`. The lowest default of any version is 1 MiB. Half of that leaves
+    /// room for the ids and the metadata of a full batch.
+    const MAX_BYTES: usize = 512 * 1024;
+
+    const fn new(records: &'a [Record<EncryptedData>]) -> Self {
+        Self { remaining: records }
+    }
+}
+
+impl<'a> Iterator for RecordBatches<'a> {
+    type Item = &'a [Record<EncryptedData>];
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.remaining.is_empty() {
+            return None;
+        }
+
+        let mut bytes = 0;
+        let rows = self
+            .remaining
+            .iter()
+            .take(Self::MAX_ROWS)
+            .take_while(|record| {
+                bytes += record.data.raw.len() + record.data.cek.len();
+                bytes <= Self::MAX_BYTES
+            })
+            .count()
+            // A record that is over the byte limit gets a batch of its own.
+            .max(1);
+
+        let (batch, remaining) = self.remaining.split_at(rows);
+        self.remaining = remaining;
+        Some(batch)
+    }
 }
 
 /// A database backend, used at runtime behind `Arc<dyn Database>`.
@@ -407,25 +451,32 @@ where
 
     #[instrument(skip_all)]
     async fn add_records(&self, user: &User, records: &[Record<EncryptedData>]) -> DbResult<()> {
+        if records.is_empty() {
+            return Ok(());
+        }
+
         let mut tx = self.pool().begin().await?;
 
-        for i in records {
-            let id = atuin_common::utils::uuid_v7();
-
-            db::query(Self::Dialect::ADD_RECORDS)
-                .bind(id)
-                .bind(i.id)
-                .bind(i.host.id)
-                .bind(i64::conv(i.idx))
-                // throwing away some data, but i64 is still big in terms of time
-                .bind(i64::conv(i.timestamp))
-                .bind(i.version.as_str())
-                .bind(i.tag.as_str())
-                .bind(i.data.raw.as_str())
-                .bind(i.data.cek.as_str())
-                .bind(user.id)
-                .execute(&mut *tx)
-                .await?;
+        for batch in RecordBatches::new(records) {
+            let mut query = QueryBuilder::<Self::Db>::new(
+                "INSERT INTO store (id, client_id, host, idx, timestamp, version, tag, data, cek, \
+                 user_id) ",
+            );
+            query.push_values(batch, |mut row, record| {
+                row.push_bind(atuin_common::utils::uuid_v7())
+                    .push_bind(record.id)
+                    .push_bind(record.host.id)
+                    .push_bind(i64::conv(record.idx))
+                    // throwing away some data, but i64 is still big in terms of time
+                    .push_bind(i64::conv(record.timestamp))
+                    .push_bind(record.version.as_str())
+                    .push_bind(record.tag.as_str())
+                    .push_bind(record.data.raw.as_str())
+                    .push_bind(record.data.cek.as_str())
+                    .push_bind(user.id);
+            });
+            query.push(" ").push(Self::Dialect::SKIP_DUPLICATES);
+            query.build().execute(&mut *tx).await?;
         }
 
         tx.commit().await?;
@@ -545,6 +596,7 @@ where
 mod tests {
     use std::mem::discriminant;
 
+    use atuin_domain::record::{Host, HostId, RecordTag};
     use percent_encoding::percent_decode_str;
     use proptest::prelude::*;
     use rstest::rstest;
@@ -623,6 +675,41 @@ mod tests {
         let file = password_file(contents);
         let err = settings(db_uri, &file).connect_url().unwrap_err();
         assert_eq!(discriminant(&err), discriminant(&expected), "{err}");
+    }
+
+    #[rstest]
+    #[case::empty(&[], &[])]
+    #[case::full_page(&[1; 100], &[100])]
+    #[case::one_over_a_page(&[1; 101], &[100, 1])]
+    #[case::exactly_the_byte_limit(&[RecordBatches::MAX_BYTES / 2; 4], &[2, 2])]
+    #[case::one_byte_over_the_limit(&[RecordBatches::MAX_BYTES, 1], &[1, 1])]
+    #[case::oversized_record_is_alone(&[1, RecordBatches::MAX_BYTES + 1, 1, 1], &[1, 1, 2])]
+    fn batches_are_bounded_by_rows_and_bytes(
+        #[case] record_sizes: &[usize],
+        #[case] expected_rows: &[usize],
+    ) {
+        let host = Host::new(HostId(atuin_common::utils::uuid_v7()));
+        let records: Vec<_> = (0..)
+            .zip(record_sizes)
+            .map(|(idx, &size)| {
+                Record::builder()
+                    .idx(idx)
+                    .host(host.clone())
+                    .version("v0".into())
+                    .tag(RecordTag::History)
+                    .data(EncryptedData {
+                        raw: "x".repeat(size),
+                        cek: String::new(),
+                    })
+                    .build()
+            })
+            .collect();
+
+        let batches: Vec<_> = RecordBatches::new(&records).collect();
+
+        let rows: Vec<_> = batches.iter().map(|batch| batch.len()).collect();
+        assert_eq!(rows, expected_rows);
+        assert_eq!(batches.concat(), records);
     }
 
     #[rstest]

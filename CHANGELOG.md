@@ -2,6 +2,49 @@
 
 All notable changes to this project will be documented in this file.
 
+## 18.30.1
+
+### Bug Fixes
+
+- *(clipboard)* Also send OSC 52 when copying in tmux ([#5129](https://github.com/atuinsh/atuin/issues/5129))
+- *(inspector)* Keep exit counts visible on short bars ([#4201](https://github.com/atuinsh/atuin/issues/4201))
+- *(nushell)* Redraw multi-line prompts in place after search ([#2979](https://github.com/atuinsh/atuin/issues/2979))
+- *(search)* Keep running commands out of --exclude-exit 0 ([#4054](https://github.com/atuinsh/atuin/issues/4054))
+- *(threads)* Replace a smolqlite database whose message metadata is damaged ([#5112](https://github.com/atuinsh/atuin/issues/5112))
+
+
+### Documentation
+
+- Document history list --timezone and -f ([#4508](https://github.com/atuinsh/atuin/issues/4508))
+
+
+### Performance
+
+- *(linux)* Use jemalloc in the musl binaries ([#5120](https://github.com/atuinsh/atuin/issues/5120))
+- *(release)* Build ratatui at opt-level 3 ([#5121](https://github.com/atuinsh/atuin/issues/5121))
+- *(server)* Batch record inserts ([#4933](https://github.com/atuinsh/atuin/issues/4933))
+
+
+### Refactor
+
+- *(clipboard)* Split into backends, and copy through tmux ([#5118](https://github.com/atuinsh/atuin/issues/5118))
+- *(deps)* Bump ws from 8.23.0 to 8.23.4 in /integrations/ai-harness in the npm_and_yarn group across 1 directory ([#5116](https://github.com/atuinsh/atuin/issues/5116))
+
+
+### Testing
+
+- Fix two flaky daemon tests and explain pty-proxy timeouts ([#5127](https://github.com/atuinsh/atuin/issues/5127))
+
+
+### Bench
+
+- *(client)* Keep the databases the same size between iterations ([#5117](https://github.com/atuinsh/atuin/issues/5117))
+- *(search)* Time to the first frame and to the first result ([#5126](https://github.com/atuinsh/atuin/issues/5126))
+- *(server)* Requests that a sync sends ([#5111](https://github.com/atuinsh/atuin/issues/5111))
+- *(sync)* Build history from a sync with thread messages ([#5128](https://github.com/atuinsh/atuin/issues/5128))
+- The paths that people hit most ([#5113](https://github.com/atuinsh/atuin/issues/5113))
+
+
 ## 18.30.0
 
 ### Upgrade Notes

@@ -8,11 +8,12 @@ mod test_child;
 
 use std::pin::pin;
 use std::time::{Duration, Instant};
-use std::{io, thread};
+use std::{io, mem, thread};
 
 use atuin_common::env;
 use crossterm::event::Event;
 use eyre::{Result, ensure, eyre};
+use futures_util::future::BoxFuture;
 use ratatui::Terminal;
 use ratatui::backend::{Backend, CrosstermBackend};
 use ratatui::buffer::Buffer;
@@ -58,11 +59,11 @@ pub struct Feature {
 ///
 /// Nothing after `play` may use crossterm's event API, because the thread that reads the
 /// terminal's events keeps waiting for one more event after `play` returns.
-pub async fn play<F>(
+pub async fn play<'a, F>(
     intro: impl FnOnce(LogoForm) -> Scene,
     facts: impl Future<Output = Result<F>>,
     build: impl FnOnce(&F) -> Feature,
-    mut perform: impl FnMut(&Action) -> Prose,
+    mut perform: impl FnMut(Action) -> BoxFuture<'a, Prose>,
 ) -> Result<()> {
     // The receivers start before the terminal changes, so that a signal during the image query
     // waits for the loop and doesn't end the process with the terminal as the film left it.
@@ -70,7 +71,7 @@ pub async fn play<F>(
     let mut guard = TerminalGuard::new(io::stdout());
     let mut terminal = ratatui::try_init()?;
     guard.hold();
-    let tmux = tokio::task::spawn_blocking(Tmux::detect).await?;
+    let tmux = Tmux::detect().await;
     let depth = ColorDepth::detect(env::var("COLORTERM").ok().as_deref(), &tmux);
     // The terminal answers this query on stdin, so the query runs before the thread that reads
     // the terminal's events starts. Raw mode keeps the answer off the screen. A terminal that
@@ -115,7 +116,7 @@ pub async fn play<F>(
                     }
                     Outcome::Continue => {}
                 }
-                film.act(&mut perform);
+                film.act(&mut perform).await;
             }
             signal = signals.recv() => match signal.outcome() {
                 Outcome::Quit => return Ok(()),
@@ -189,6 +190,8 @@ struct Film {
     played: Duration,
     /// The card that ends the film, once the facts have arrived.
     card: Option<Box<dyn FinalCard>>,
+    /// Whether the viewer asked for a copy that [`Self::act`] hasn't made yet.
+    copying: bool,
     /// The notice that shows in place of the final card's prompt, if one is showing.
     notice: Option<Notice>,
 }
@@ -202,6 +205,7 @@ impl Film {
             area,
             played: Duration::ZERO,
             card: None,
+            copying: false,
             notice: None,
         }
     }
@@ -256,7 +260,7 @@ impl Film {
             return Outcome::Continue;
         }
         if input == Input::Copy {
-            self.copy();
+            self.copying = true;
             return Outcome::Continue;
         }
         self.notice = None;
@@ -265,11 +269,11 @@ impl Film {
 
     /// Copies the final card if the film is showing it, and shows a notice that says how the copy
     /// went.
-    fn copy(&mut self) {
+    async fn copy(&mut self) {
         let Some(card) = self.card.as_ref().filter(|_| self.player.view().final_card) else {
             return;
         };
-        let copied = card.copy();
+        let copied = card.copy().await;
         if let Err(err) = &copied {
             tracing::debug!(%err, "copying the final screen failed");
         }
@@ -286,11 +290,16 @@ impl Film {
         }
     }
 
-    /// Runs the action of the option that the viewer picked with `perform`, if the action hasn't
-    /// run yet, and shows the line that `perform` returns.
-    fn act(&mut self, perform: &mut impl FnMut(&Action) -> Prose) {
+    /// Makes the copy that the viewer asked for, and runs the action of the option that the viewer
+    /// picked with `perform`, if the action hasn't run yet, and shows the line that `perform`
+    /// returns.
+    async fn act<'a>(&mut self, perform: &mut impl FnMut(Action) -> BoxFuture<'a, Prose>) {
+        if mem::take(&mut self.copying) {
+            self.copy().await;
+        }
         if let Some(action) = self.player.take_action() {
-            self.player.action_done(perform(&action));
+            let report = perform(action).await;
+            self.player.action_done(report);
         }
     }
 
@@ -445,11 +454,14 @@ const fn fits(area: Rect) -> bool {
 #[cfg(test)]
 mod tests {
     use std::ffi::OsString;
+    use std::future;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
 
+    use async_trait::async_trait;
     use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+    use futures_util::FutureExt as _;
     use jiff::civil::date;
     use jiff::tz::TimeZone;
     use ratatui::Terminal;
@@ -751,7 +763,7 @@ mod tests {
         // and then plays on.
         let mut press = |film: &mut Film, terminal: &mut Terminal<TestBackend>, code: KeyCode| {
             assert_eq!(film.event(&key(code)), Outcome::Continue);
-            film.act(&mut perform);
+            act(film, &mut perform);
             film.frame(Duration::from_secs(60), terminal).unwrap();
         };
 
@@ -990,6 +1002,13 @@ mod tests {
         assert!(shown.iter().any(|row| row == "Screen 2"), "{shown:?}");
     }
 
+    /// Runs what the last event asked for, with a `perform` that finishes at once.
+    fn act(film: &mut Film, perform: &mut impl FnMut(&Action) -> Prose) {
+        film.act(&mut |action| future::ready(perform(&action)).boxed())
+            .now_or_never()
+            .expect("nothing to wait for");
+    }
+
     /// Presses `code` as the frame loop does: the film reacts to the key, runs any action with
     /// `perform`, and then plays on for `gap`.
     fn press_for(
@@ -1001,7 +1020,7 @@ mod tests {
     ) -> Outcome {
         let outcome = film.event(&key(code));
         if outcome == Outcome::Continue {
-            film.act(perform);
+            act(film, perform);
             film.frame(gap, terminal).unwrap();
         }
         outcome
@@ -2147,12 +2166,13 @@ mod tests {
         Fail,
     }
 
+    #[async_trait]
     impl FinalCard for FakeCard {
         fn draw(&self, _logo: Option<&mut Logo>, palette: &Palette, area: Rect, buf: &mut Buffer) {
             draw_note(CARD_WORDS, area, palette, buf);
         }
 
-        fn copy(&self) -> eyre::Result<()> {
+        async fn copy(&self) -> eyre::Result<()> {
             self.made.fetch_add(1, Ordering::Relaxed);
             match self.copies {
                 Copies::Succeed => Ok(()),
@@ -2189,6 +2209,12 @@ mod tests {
         }
         film.frame(Duration::ZERO, terminal).unwrap();
         assert!(film.player.view().final_card);
+    }
+
+    /// Presses `c`, and makes the copy that it asks for.
+    fn press_c(film: &mut Film) {
+        assert_eq!(film.event(&key(KeyCode::Char('c'))), Outcome::Continue);
+        act(film, &mut |action: &Action| panic!("the film ran {action:?}"));
     }
 
     /// The prompt's text on the bottom row of `terminal`.
@@ -2240,7 +2266,7 @@ mod tests {
         let mut terminal = terminal(area);
         to_the_card(&mut film, &mut terminal);
 
-        assert_eq!(film.event(&key(KeyCode::Char('c'))), Outcome::Continue);
+        press_c(&mut film);
         assert_eq!(made.load(Ordering::Relaxed), 1);
         film.frame(Duration::ZERO, &mut terminal).unwrap();
         assert_eq!(bottom_row(&terminal), notice);
@@ -2255,7 +2281,7 @@ mod tests {
         assert_eq!(bottom_row(&terminal), PROMPT_FINAL);
 
         // Copying again shows the notice again.
-        film.event(&key(KeyCode::Char('c')));
+        press_c(&mut film);
         film.frame(Duration::ZERO, &mut terminal).unwrap();
         assert_eq!(made.load(Ordering::Relaxed), 2);
         assert_eq!(bottom_row(&terminal), notice);
@@ -2268,7 +2294,7 @@ mod tests {
         let mut film = card_film(Copies::Succeed, &made, palette, area);
         let mut terminal = terminal(area);
         to_the_card(&mut film, &mut terminal);
-        film.event(&key(KeyCode::Char('c')));
+        press_c(&mut film);
 
         film.event(&key(KeyCode::Backspace));
         film.frame(Duration::ZERO, &mut terminal).unwrap();
@@ -2292,7 +2318,7 @@ mod tests {
         let mut terminal = terminal(area);
         film.frame(LONG_WAIT, &mut terminal).unwrap();
 
-        assert_eq!(film.event(&key(KeyCode::Char('c'))), Outcome::Continue);
+        press_c(&mut film);
         film.frame(Duration::ZERO, &mut terminal).unwrap();
         assert_eq!(made.load(Ordering::Relaxed), 0);
         assert_eq!(bottom_row(&terminal), PROMPT_START);

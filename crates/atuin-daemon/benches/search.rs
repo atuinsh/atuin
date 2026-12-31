@@ -1,4 +1,4 @@
-//! Benchmarks of the daemon's fuzzy search over synthetic shell history.
+//! Benchmarks of the daemon's fuzzy search over synthetic shell history, and of building its index.
 
 #![allow(
     clippy::disallowed_methods,
@@ -29,6 +29,9 @@ const HISTORY_LINES: &[usize] = if cfg!(codspeed) {
     &[10_000, 40_000, 100_000, 1_000_000]
 };
 
+/// How many lines of history to build an index from.
+const BUILD_LINES: usize = 10_000;
+
 /// Queries as people type them: nothing yet, short prefixes, several words, and no match.
 const QUERIES: &[&str] =
     &["", "g", "git", "git p", "cargo build", "docker compose up", "zzznomatchzzz"];
@@ -53,11 +56,11 @@ const SEED: NonZeroU64 = NonZeroU64::new(42).unwrap();
 /// The time of the newest command. It is fixed because frecency depends on the time.
 const NOW: Timestamp = Timestamp::constant(1_767_225_600, 0);
 
-fn index(lines: usize) -> SearchIndex {
+fn history(lines: usize) -> impl Iterator<Item = History> {
     const INTERVAL_SECS: i64 = 37;
     const YEAR_SECS: i64 = 365 * 24 * 60 * 60;
 
-    let history = Corpus::new(SEED).take(lines).enumerate().map(|(i, command)| {
+    Corpus::new(SEED).take(lines).enumerate().map(|(i, command)| {
         let age = SignedDuration::from_secs(i64::conv(i) * INTERVAL_SECS % YEAR_SECS);
         History::from(
             History::import()
@@ -69,10 +72,12 @@ fn index(lines: usize) -> SearchIndex {
                 .author("bench-user")
                 .build(),
         )
-    });
+    })
+}
 
+fn index(lines: usize) -> SearchIndex {
     let mut index = SearchIndex::default();
-    index.add_history_at(history, NOW);
+    index.add_history_at(history(lines), NOW);
     index
 }
 
@@ -109,5 +114,17 @@ fn search(c: &mut Criterion) {
     }
 }
 
-criterion_group!(benches, search);
+/// The daemon indexes the whole history when it starts, and each command when it ends.
+fn build(c: &mut Criterion) {
+    c.bench_function(&format!("daemon_index_build/{BUILD_LINES}_lines"), |b| {
+        let history: Vec<_> = history(BUILD_LINES).collect();
+        b.iter_with_large_drop(|| {
+            let mut index = SearchIndex::default();
+            index.add_history_at(black_box(&history), NOW);
+            index
+        });
+    });
+}
+
+criterion_group!(benches, search, build);
 criterion_main!(benches);

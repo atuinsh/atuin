@@ -82,7 +82,7 @@ pub struct EmulatorOptions {
     pub debug_markers: bool,
 }
 
-struct Emulator {
+pub struct Emulator {
     /// The screen the socket hands out.
     screen: vt100::Parser,
     tracker: Option<CommandCaptureTracker>,
@@ -105,7 +105,7 @@ impl Emulator {
     /// in the terminal -- otherwise our emulator would badly drift from the parent terminal.
     const SCROLLBACK_CAPACITY: usize = 50;
 
-    fn new(rows: NonZeroU16, cols: NonZeroU16, options: EmulatorOptions) -> Self {
+    pub fn new(rows: NonZeroU16, cols: NonZeroU16, options: EmulatorOptions) -> Self {
         Self {
             screen: vt100::Parser::new(rows, cols, Self::SCROLLBACK_CAPACITY),
             tracker: options.command_capture.map(|c| CommandCaptureTracker::new(rows, cols, c)),
@@ -113,7 +113,7 @@ impl Emulator {
         }
     }
 
-    fn handle_msg(&mut self, msg: Msg) {
+    pub fn handle_msg(&mut self, msg: Msg) {
         match msg {
             Msg::Data(output) => {
                 if let Some(tracker) = &mut self.tracker {
@@ -140,9 +140,14 @@ impl Emulator {
                 }
             }
             Msg::ScreenRequest(reply_tx) => {
-                let _ = reply_tx.send(encode_screen(&self.screen));
+                let _ = reply_tx.send(self.encoded_screen());
             }
         }
+    }
+
+    /// The screen, as the reply to a [`Msg::ScreenRequest`].
+    pub fn encoded_screen(&self) -> Vec<u8> {
+        encode_screen(&self.screen)
     }
 }
 

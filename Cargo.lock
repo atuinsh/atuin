@@ -280,7 +280,7 @@ checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 
 [[package]]
 name = "atuin"
-version = "18.30.0"
+version = "18.30.1"
 dependencies = [
  "ansi-to-tui",
  "async-stream",
@@ -307,6 +307,7 @@ dependencies = [
  "clap-couture",
  "clap_complete",
  "clap_complete_nushell",
+ "codspeed-criterion-compat",
  "colored",
  "const_format",
  "crossterm",
@@ -335,6 +336,7 @@ dependencies = [
  "ratatui",
  "ratatui-image",
  "regex",
+ "rmp-serde",
  "rpassword",
  "rstest",
  "runtime-format",
@@ -355,6 +357,7 @@ dependencies = [
  "tachyonfx",
  "tempfile",
  "thiserror 2.0.27",
+ "tikv-jemallocator",
  "tiny-bip39",
  "tokio",
  "tokio-stream",
@@ -380,7 +383,7 @@ dependencies = [
 
 [[package]]
 name = "atuin-ai"
-version = "18.30.0"
+version = "18.30.1"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -427,7 +430,7 @@ dependencies = [
 
 [[package]]
 name = "atuin-client"
-version = "18.30.0"
+version = "18.30.1"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -509,14 +512,16 @@ dependencies = [
 
 [[package]]
 name = "atuin-common"
-version = "18.30.0"
+version = "18.30.1"
 dependencies = [
  "arboard",
  "async-stream",
+ "async-trait",
  "base64 0.23.1",
  "bytes",
  "bytesize",
  "clap",
+ "codspeed-criterion-compat",
  "colored",
  "config",
  "crossterm",
@@ -586,6 +591,8 @@ dependencies = [
  "url",
  "uuid",
  "windows-sys 0.61.2",
+ "wl-clipboard-rs",
+ "x11rb",
  "xxhash-rust",
  "yaml-rust2",
  "zeroize",
@@ -594,7 +601,7 @@ dependencies = [
 
 [[package]]
 name = "atuin-daemon"
-version = "18.30.0"
+version = "18.30.1"
 dependencies = [
  "async-stream",
  "atuin-client",
@@ -663,7 +670,7 @@ dependencies = [
 
 [[package]]
 name = "atuin-desktop-capture"
-version = "18.30.0"
+version = "18.30.1"
 dependencies = [
  "atuin-common",
  "blake3",
@@ -689,7 +696,7 @@ dependencies = [
 
 [[package]]
 name = "atuin-domain"
-version = "18.30.0"
+version = "18.30.1"
 dependencies = [
  "async-trait",
  "atuin-common",
@@ -724,7 +731,7 @@ dependencies = [
 
 [[package]]
 name = "atuin-dotfiles"
-version = "18.30.0"
+version = "18.30.1"
 dependencies = [
  "atuin-client",
  "atuin-common",
@@ -740,7 +747,7 @@ dependencies = [
 
 [[package]]
 name = "atuin-history"
-version = "18.30.0"
+version = "18.30.1"
 dependencies = [
  "atuin-client",
  "atuin-common",
@@ -755,12 +762,14 @@ dependencies = [
 
 [[package]]
 name = "atuin-kv"
-version = "18.30.0"
+version = "18.30.1"
 dependencies = [
  "atuin-client",
  "atuin-common",
  "atuin-domain",
+ "codspeed-criterion-compat",
  "derive_more",
+ "easy-cast",
  "eyre",
  "i18n-embed",
  "rmp",
@@ -772,11 +781,12 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "typed-builder",
+ "uuid",
 ]
 
 [[package]]
 name = "atuin-octavo"
-version = "18.30.0"
+version = "18.30.1"
 dependencies = [
  "atuin-client",
  "atuin-common",
@@ -808,7 +818,7 @@ dependencies = [
 
 [[package]]
 name = "atuin-pty-proxy"
-version = "18.30.0"
+version = "18.30.1"
 dependencies = [
  "atuin-client",
  "atuin-common",
@@ -816,6 +826,7 @@ dependencies = [
  "atuin-vte",
  "base64 0.23.1",
  "clap",
+ "codspeed-criterion-compat",
  "crossterm",
  "easy-cast",
  "futures-util",
@@ -837,11 +848,12 @@ dependencies = [
  "thiserror 2.0.27",
  "tokio",
  "tokio-tungstenite",
+ "uuid",
 ]
 
 [[package]]
 name = "atuin-scripts"
-version = "18.30.0"
+version = "18.30.1"
 dependencies = [
  "atuin-client",
  "atuin-common",
@@ -869,7 +881,7 @@ dependencies = [
 
 [[package]]
 name = "atuin-server"
-version = "18.30.0"
+version = "18.30.1"
 dependencies = [
  "argon2",
  "async-trait",
@@ -878,6 +890,7 @@ dependencies = [
  "atuin-domain",
  "axum",
  "clap",
+ "codspeed-criterion-compat",
  "config",
  "derive_more",
  "easy-cast",
@@ -902,6 +915,7 @@ dependencies = [
  "sqlx",
  "tempfile",
  "thiserror 2.0.27",
+ "tikv-jemallocator",
  "tokio",
  "tower",
  "tower-http",
@@ -950,7 +964,7 @@ dependencies = [
 
 [[package]]
 name = "atuin-wrapped-film"
-version = "18.30.0"
+version = "18.30.1"
 dependencies = [
  "base64 0.23.1",
  "rustix 1.1.7",
@@ -963,7 +977,7 @@ dependencies = [
 
 [[package]]
 name = "atuin-wrapped-gfx"
-version = "18.30.0"
+version = "18.30.1"
 dependencies = [
  "atuin-wrapped-film",
  "base64 0.23.1",
@@ -7747,6 +7761,26 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ad99c4c6d32803332c548b1af0540b357b3f5fc0be8f6c6bfe8b2e6ae784070"
 dependencies = [
  "cfg-if",
+]
+
+[[package]]
+name = "tikv-jemalloc-sys"
+version = "0.8.0+5.4.0-1-g27ab18cd0c6e61b78bd38b900d106509f257fd72"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0252802f9e9ec5523cf1d5c0c961757c30782f53f96f5828c874690ec93f1a05"
+dependencies = [
+ "cc",
+ "libc",
+]
+
+[[package]]
+name = "tikv-jemallocator"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "380809168633d1a59f03cb1f0a11bffc0223cfb5ae827cb8f0e8379a62238bb0"
+dependencies = [
+ "libc",
+ "tikv-jemalloc-sys",
 ]
 
 [[package]]
