@@ -582,31 +582,44 @@ fn start_in_tmux(
 }
 
 /// Runs the popup's command on the terminal itself, in an environment that has only what the
-/// command brings along, as a tmux server's might.
+/// command brings along, as a tmux server's might. Notes the command's exit status in
+/// `$HOME/popup-status`.
 const SHOW_POPUP: &str = r#"while [ "$1" != -- ]; do shift; done; shift
-exec env -i HOME="$HOME" TERM="$TERM" "$@" </dev/tty >/dev/tty 2>/dev/tty"#;
+env -i HOME="$HOME" TERM="$TERM" "$@" </dev/tty >/dev/tty 2>/dev/tty
+echo "$?" >"$HOME/popup-status""#;
 
 const POPUP_SETTINGS: &str =
     "enter_accept = false\n[popup]\nenabled = true\nwidth = \"42%\"\nheight = \"24\"\n";
 
 #[rstest]
 fn a_popup_returns_the_selection_to_the_prompt(#[files("tests/shells/*.toml")] setup: PathBuf) {
-    let Some(shell) = start_in_tmux(&setup, POPUP_SETTINGS, &[], SHOW_POPUP) else {
+    let vars = [("ATUIN_FILTER_MODE", "session")];
+    let Some(shell) = start_in_tmux(&setup, POPUP_SETTINGS, &vars, SHOW_POPUP) else {
         return;
     };
     let pty = &shell.pty;
 
     let marker = marker();
     run_echo_marker(pty, &marker);
-    search_for_marker(pty, &marker, b"\x12");
+    pty.send_line("clear");
+    let query = &marker[marker.len() - 12..];
+    pty.send_str(query);
+    pty.wait_for(&format!("{PROMPT} {query}"));
+    pty.send_ctrl_r();
+    pty.wait_for_screen("a search for the typed text, with the shell's own settings", |s| {
+        s.contains(": exit") && s.contains("SESSION") && s.contains(&format!("echo {marker}"))
+    });
     let args = std::fs::read_to_string(shell.env.home().join("popup")).unwrap();
     assert!(args.contains("\n-w\n42%\n-h\n24\n"), "popup not sized from the settings:\n{args}");
+    assert!(!args.contains(query), "other users can read the typed text:\n{args}");
 
     pty.send_enter();
     pty.wait_for_screen("selected command inserted at prompt", |s| {
         !s.contains(": exit")
             && s.lines().any(|l| l.contains(PROMPT) && l.contains(&format!("echo {marker}")))
     });
+    let status = std::fs::read_to_string(shell.env.home().join("popup-status")).unwrap();
+    assert_eq!(status, "0\n", "the search in the popup failed");
 }
 
 /// tmux succeeds without showing a popup to iTerm2's integration, and fails before version 3.2.

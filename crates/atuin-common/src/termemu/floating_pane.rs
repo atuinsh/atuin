@@ -15,6 +15,8 @@ pub trait FloatingPane: Debug {
     /// Run `command` in a floating pane, and wait for the pane to close. Nothing reaches this process's
     /// stdout or stderr.
     ///
+    /// Every user of the computer may be able to read the command's variables.
+    ///
     /// `Ok` says only that the multiplexer reported no error, because a multiplexer can decline to
     /// open a pane and still succeed.
     fn run_floating(&self, command: &Command, size: PaneSize) -> Result<(), RunError>;

@@ -9,6 +9,8 @@ use clap::builder::styling::{AnsiColor, Effects};
 use clap_couture::{Couture, CoutureParser};
 use command::AtuinCmd;
 use eyre::Result;
+#[cfg(feature = "client")]
+use eyre::WrapErr as _;
 
 use crate::error::CliError;
 use crate::i18n::fl;
@@ -55,5 +57,8 @@ impl Atuin {
 
 fn main() -> Result<(), CliError> {
     ExitOnClosedStdout::install();
+    #[cfg(feature = "client")]
+    atuin_client::tui::reply::Opener::adopt_environment()
+        .wrap_err("could not take on the environment of the shell that opened this pane")?;
     Ok(Atuin::couture_parse().run()?)
 }
