@@ -14,11 +14,14 @@ use std::hint::black_box;
 use atuin_client::history::store::HistoryStore;
 use atuin_client::packfile::{PackManifestRecordView, try_pack};
 use atuin_common::encryption::paseto_v4;
+use atuin_common::test_utils::corpus::OutputLines;
 use atuin_domain::caps::PackfileCap;
-use atuin_domain::record::{Record, RecordId, RecordSeriesKey, RecordTag};
+use atuin_domain::record::{
+    DecryptedData, Record, RecordId, RecordSeriesKey, RecordTag, RecordVersion,
+};
 use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
 use easy_cast::Conv;
-use support::{HISTORY_LINES, RECORDS, encrypted, uuid};
+use support::{HISTORY_LINES, NEWEST, RECORDS, SEED, encrypted, uuid};
 
 /// The number of records in a packfile.
 const PACKED: usize = 1_000;
@@ -97,40 +100,93 @@ fn save_page(c: &mut Criterion) {
     });
 }
 
-/// Decrypt the commands of a downloaded page, and save them in the history database.
+/// The records that a sync downloaded.
+struct Download {
+    commands: usize,
+    /// The messages of AI agents, which a sync downloads too if threads are on.
+    messages: usize,
+}
+
+impl Download {
+    /// The sizes of messages in bytes: a prompt, a reply, and the output of a tool.
+    const MESSAGE_BYTES: [usize; 3] = [120, 600, 1_500];
+
+    /// Encrypted records, with the commands spread evenly among the messages.
+    fn records(&self) -> Vec<Record<paseto_v4::EncryptedData>> {
+        let key = support::key();
+        let text = OutputLines::new(SEED).text(64 * 1024, "\n").into_bytes();
+        let sizes = Self::MESSAGE_BYTES.into_iter().cycle();
+        let mut messages = (0..self.messages).zip(sizes).map(|(i, bytes)| {
+            let at = i * 37 % (text.len() - bytes);
+            Record::builder()
+                .id(RecordId(uuid(HISTORY_LINES + i)))
+                .timestamp(u64::conv(NEWEST.as_nanosecond()))
+                .host(support::host())
+                .version(RecordVersion::V1)
+                .tag(RecordTag::AiSession)
+                .idx(u64::conv(i))
+                .data(DecryptedData(text[at..at + bytes].to_vec()))
+                .build()
+                .encrypt(&key)
+        });
+
+        let mut records = Vec::with_capacity(self.commands + self.messages);
+        for command in encrypted(self.commands) {
+            records.push(command);
+            records.extend(messages.by_ref().take(self.messages / self.commands));
+        }
+        records
+    }
+}
+
+/// Decrypt the commands among the records that a sync downloaded, and save them in the history
+/// database.
 fn build_history(c: &mut Criterion) {
     let runtime = support::runtime();
     let entries = LazyCell::new(|| support::entries(HISTORY_LINES));
     let db = LazyCell::new(|| runtime.block_on(support::database(&entries)));
-    let store = LazyCell::new(|| {
-        // Only the page is read.
-        HistoryStore::new(
-            runtime.block_on(support::store(&encrypted(RECORDS))),
-            support::host().id,
-            support::key(),
-        )
-    });
-    let page: Vec<_> = (0..RECORDS).map(|i| RecordId(uuid(i))).collect();
-    let delete_page = || {
-        let ids = entries[..RECORDS].iter().map(|entry| entry.id);
-        let deleted = runtime.block_on(db.delete_rows(ids)).expect("the database is writable");
-        // The previous iteration saved them.
-        assert_eq!(deleted.len(), RECORDS);
-    };
 
-    c.bench_function(&format!("client_sync_build_history/{RECORDS}_records"), |b| {
-        let (db, store) = (&*db, &*store);
-        b.iter_batched(
-            delete_page,
-            |()| {
-                runtime
-                    .block_on(store.build_all(db, black_box(&page)))
-                    .expect("the database is writable");
-            },
-            // Another batch size would delete the page several times before it is saved again.
-            BatchSize::PerIteration,
-        );
-    });
+    let downloads = [
+        (format!("{RECORDS}_records"), Download {
+            commands: RECORDS,
+            messages: 0,
+        }),
+        ("200_commands_of_1000_records".to_owned(), Download {
+            commands: 200,
+            messages: 800,
+        }),
+    ];
+    for (name, download) in downloads {
+        let store = LazyCell::new(|| {
+            // Only the downloaded records are read.
+            let records = download.records();
+            assert_eq!(records.len(), download.commands + download.messages);
+            let ids: Vec<_> = records.iter().map(|record| record.id).collect();
+            let store = runtime.block_on(support::store(&records));
+            (HistoryStore::new(store, support::host().id, support::key()), ids)
+        });
+        let delete_commands = || {
+            let ids = entries[..download.commands].iter().map(|entry| entry.id);
+            let deleted = runtime.block_on(db.delete_rows(ids)).expect("the database is writable");
+            // The previous iteration saved them.
+            assert_eq!(deleted.len(), download.commands);
+        };
+
+        c.bench_function(&format!("client_sync_build_history/{name}"), |b| {
+            let (db, (store, ids)) = (&*db, &*store);
+            b.iter_batched(
+                delete_commands,
+                |()| {
+                    runtime
+                        .block_on(store.build_all(db, black_box(ids)))
+                        .expect("the database is writable");
+                },
+                // Another batch size would delete the commands several times before they are saved
+                // again.
+                BatchSize::PerIteration,
+            );
+        });
+    }
 }
 
 /// The Hub sends and receives most of a history as packfiles. A new machine unpacks all of them.
