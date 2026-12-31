@@ -8,6 +8,8 @@ mod common;
 mod pty;
 #[path = "common/shell.rs"]
 mod shell;
+#[path = "common/tmux.rs"]
+mod tmux;
 #[cfg(target_os = "linux")]
 #[allow(dead_code, reason = "shared with the other e2e test binaries")]
 #[path = "common/x11.rs"]
@@ -21,6 +23,7 @@ use common::{FreshEnv, SESSION, marker, output, wait_until};
 use pty::PtyShell;
 use rstest::rstest;
 use shell::{PROMPT, Shell};
+use tmux::Tmux;
 
 fn run_echo_marker(pty: &PtyShell, marker: &str) {
     pty.send_line(&format!("echo {marker}"));
@@ -36,6 +39,10 @@ fn search_for_marker(pty: &PtyShell, marker: &str, open_key: &[u8]) {
 /// first command.
 fn open_search_for(pty: &PtyShell, marker: &str, open_key: &[u8]) {
     pty.send(open_key);
+    find_in_search(pty, marker);
+}
+
+fn find_in_search(pty: &PtyShell, marker: &str) {
     pty.wait_for(": exit");
     // Search a suffix so the full command can only match a result.
     pty.send_str(&marker[marker.len() - 12..]);
@@ -508,6 +515,27 @@ fn without_a_display_server_a_copy_in_search_reaches_the_terminal(
     #[files("tests/shells/*.toml")] setup: PathBuf,
 ) {
     assert_search_copies_with_osc52(&setup, BTreeMap::new());
+}
+
+#[rstest]
+fn over_ssh_inside_tmux_a_copy_in_search_reaches_the_terminal() {
+    let env = FreshEnv::new();
+    env.run(&["store", "status"]);
+    let marker = marker();
+    env.record(&format!("echo {marker}"), SESSION, env.home());
+    let vars = BTreeMap::from([
+        ("ATUIN_SESSION".to_owned(), SESSION.to_owned()),
+        ("SSH_CONNECTION".to_owned(), "192.0.2.1 50000 192.0.2.2 22".to_owned()),
+    ]);
+    let Some(tmux) = Tmux::start(&env, vars, &[env!("CARGO_BIN_EXE_atuin"), "search", "-i"]) else {
+        return;
+    };
+
+    find_in_search(&tmux.pty, &marker);
+    // ctrl-y
+    tmux.pty.send(b"\x19");
+
+    assert_eq!(tmux.pty.wait_for_osc52_copy(), format!("echo {marker}"));
 }
 
 fn assert_search_copies_with_osc52(setup: &Path, vars: BTreeMap<String, String>) {

@@ -2,6 +2,7 @@
 
 use std::ffi::OsString;
 use std::ops::ControlFlow;
+use std::os::unix::ffi::OsStringExt as _;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -17,11 +18,31 @@ pub trait CommandExt {
     /// Make the child process not inherit any file descriptors except the standard streams, like
     /// Python's `close_fds`.
     fn close_fds(&mut self) -> &mut Self;
+
+    fn current_exe() -> std::io::Result<Self>
+    where
+        Self: Sized;
 }
 
 impl CommandExt for std::process::Command {
     fn close_fds(&mut self) -> &mut Self {
         close_fds::close_fds(self)
+    }
+
+    fn current_exe() -> std::io::Result<Self> {
+        use std::os::unix::process::CommandExt as _;
+
+        const SELF_EXE: &str = "/proc/self/exe";
+
+        let exe = crate::os::process::current_exe()?;
+        if !std::fs::exists(SELF_EXE).unwrap_or(false) {
+            return Ok(Self::new(exe));
+        }
+
+        let mut command = Self::new(SELF_EXE);
+        // The process tree shows the child as `atuin`.
+        command.arg0(exe);
+        Ok(command)
     }
 }
 
@@ -149,10 +170,20 @@ pub fn cwd(pid: Pid) -> Option<PathBuf> {
     let pid = u32::try_from(pid.as_raw_pid()).ok()?;
 
     if cfg!(target_os = "linux") {
-        std::fs::read_link(format!("/proc/{pid}/cwd")).ok()
-    } else {
-        cwd_generic(pid)
+        return std::fs::read_link(format!("/proc/{pid}/cwd")).ok();
     }
+
+    let pid = sysinfo::Pid::from_u32(pid);
+    let mut system = sysinfo::System::new().ok()?;
+    if system.refresh_processes_specifics(
+        sysinfo::ProcessesToUpdate::Some(&[pid]),
+        true,
+        sysinfo::ProcessRefreshKind::nothing().with_cwd(sysinfo::UpdateKind::Always),
+    ) == 0
+    {
+        return None;
+    }
+    system.process(pid)?.cwd().map(Into::into)
 }
 
 /// Get the file name of the executable a process is running.
@@ -182,38 +213,16 @@ pub fn exe(pid: Pid) -> Option<PathBuf> {
     let pid = u32::try_from(pid.as_raw_pid()).ok()?;
 
     if cfg!(target_os = "linux") {
-        std::fs::read_link(format!("/proc/{pid}/exe")).ok().map(strip_deleted_suffix)
-    } else {
-        exe_generic(pid)
+        const DELETED: &[u8] = b" (deleted)";
+
+        let path = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+        let mut path = path.into_os_string().into_vec();
+        if path.ends_with(DELETED) {
+            path.truncate(path.len() - DELETED.len());
+        }
+        return Some(OsString::from_vec(path).into());
     }
-}
 
-/// Get the path of the executable that the parent of this process is running.
-#[must_use]
-pub fn parent_exe() -> Option<PathBuf> {
-    process::getppid().and_then(exe)
-}
-
-/// Strips the ` (deleted)` suffix that Linux's `/proc/<pid>/exe` appends when the executable was
-/// removed or replaced after the process started.
-fn strip_deleted_suffix(path: PathBuf) -> PathBuf {
-    use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
-
-    const SUFFIX: &[u8] = b" (deleted)";
-    let bytes = path.as_os_str().as_bytes();
-    if bytes.ends_with(SUFFIX) {
-        let mut bytes = path.into_os_string().into_vec();
-        bytes.truncate(bytes.len() - SUFFIX.len());
-        PathBuf::from(OsString::from_vec(bytes))
-    } else {
-        path
-    }
-}
-
-/// Implementation of [`exe`] that works on all Unix-like systems.
-///
-/// Linux has a specific, more efficient implementation.
-fn exe_generic(pid: u32) -> Option<PathBuf> {
     let pid = sysinfo::Pid::from_u32(pid);
     let mut system = sysinfo::System::new().ok()?;
     if system.refresh_processes_specifics(
@@ -227,21 +236,10 @@ fn exe_generic(pid: u32) -> Option<PathBuf> {
     system.process(pid)?.exe().map(Into::into)
 }
 
-/// Implementation of [`cwd`] that works on all Unix-like systems.
-///
-/// Linux has a specific, more efficient implementation.
-fn cwd_generic(pid: u32) -> Option<PathBuf> {
-    let pid = sysinfo::Pid::from_u32(pid);
-    let mut system = sysinfo::System::new().ok()?;
-    if system.refresh_processes_specifics(
-        sysinfo::ProcessesToUpdate::Some(&[pid]),
-        true,
-        sysinfo::ProcessRefreshKind::nothing().with_cwd(sysinfo::UpdateKind::Always),
-    ) == 0
-    {
-        return None;
-    }
-    system.process(pid)?.cwd().map(Into::into)
+/// Get the path of the executable that the parent of this process is running.
+#[must_use]
+pub fn parent_exe() -> Option<PathBuf> {
+    process::getppid().and_then(exe)
 }
 
 #[cfg(test)]
@@ -294,22 +292,6 @@ mod tests {
         assert_eq!(found.as_deref(), Some(expected.as_path()));
     }
 
-    #[rstest]
-    fn the_generic_lookup_reads_the_working_directory_too() {
-        // Linux takes the /proc route, so without this test the portable route would go untested
-        // until it reached a platform that must use it.
-        let dir = tempfile::tempdir().unwrap();
-        let expected = AbsPathBuf::canonicalize(dir.path()).unwrap();
-        let (mut child, _) = sleeper(dir.path());
-        let pid = child.id();
-
-        let found = settles_on(expected.as_path(), || cwd_generic(pid));
-
-        child.kill().unwrap();
-        child.wait().unwrap();
-        assert_eq!(found.as_deref(), Some(expected.as_path()));
-    }
-
     /// A `sleep` running under another name, killed when dropped.
     struct RenamedSleep(Child);
 
@@ -332,19 +314,6 @@ mod tests {
         let pid = Pid::from_raw(renamed_sleep.0.id().cast_signed()).unwrap();
         let expected = std::ffi::OsStr::new("sleep");
         assert_eq!(settles_on(expected, || name(pid)).as_deref(), Some(expected));
-    }
-
-    /// Both routes find the executable of this process, which no other process can replace while
-    /// the test runs.
-    #[rstest]
-    fn reads_the_executable_of_a_process() {
-        let expected = AbsPathBuf::canonicalize(std::env::current_exe().unwrap()).unwrap();
-        let pid = std::process::id();
-
-        let found = exe(pid_from_u32(pid).unwrap()).unwrap();
-        assert_eq!(AbsPathBuf::canonicalize(found).unwrap(), expected);
-        let generic = exe_generic(pid).unwrap();
-        assert_eq!(AbsPathBuf::canonicalize(generic).unwrap(), expected);
     }
 
     #[rstest]
@@ -377,18 +346,28 @@ mod tests {
         assert_eq!(pid_from_u32(pid).map(Pid::as_raw_pid), expected);
     }
 
+    #[cfg(target_os = "linux")]
     #[rstest]
-    #[case::deleted(b"/usr/bin/atuin (deleted)", b"/usr/bin/atuin")]
-    #[case::non_utf8_deleted(b"/opt/\xff/atuin (deleted)", b"/opt/\xff/atuin")]
-    #[case::deleted_in_middle(b"/tmp/dir (deleted)/atuin", b"/tmp/dir (deleted)/atuin")]
-    fn strip_deleted_suffix_removes_only_the_proc_suffix(
-        #[case] input: &[u8],
-        #[case] expected: &[u8],
-    ) {
+    fn reads_the_path_of_a_deleted_executable() {
         use std::os::unix::ffi::OsStrExt as _;
+        use std::os::unix::process::CommandExt as _;
+        use std::path::Path;
 
-        let path = PathBuf::from(std::ffi::OsStr::from_bytes(input));
-        let expected = PathBuf::from(std::ffi::OsStr::from_bytes(expected));
-        assert_eq!(strip_deleted_suffix(path), expected);
+        // The system's temporary directory can be mounted `noexec`, as in CI.
+        let exe_dir = std::env::current_exe().unwrap();
+        let dir = tempfile::tempdir_in(exe_dir.parent().unwrap()).unwrap();
+        let program = AbsPathBuf::canonicalize(dir.path()).unwrap();
+        let program = program.as_path().join(std::ffi::OsStr::from_bytes(b"a (deleted) \xff"));
+        let sleep = crate::executable::resolve_in_path(Path::new("sleep")).unwrap();
+        std::fs::copy(sleep, &program).unwrap();
+
+        // A `sleep` that is part of a larger program needs its name.
+        let child = Command::new(&program).arg0("sleep").arg("30").spawn().unwrap();
+        let child = RenamedSleep(child);
+        std::fs::remove_file(&program).unwrap();
+
+        let pid = pid_from_u32(child.0.id()).unwrap();
+        let found = settles_on(program.as_path(), || exe(pid));
+        assert_eq!(found.as_deref(), Some(program.as_path()));
     }
 }

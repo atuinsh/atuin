@@ -21,6 +21,8 @@ use atuin_client::history::HistoryImported;
 use atuin_common::path::DisplayRichExt as _;
 use atuin_wrapped_film::{Terminals, wire};
 use eyre::Result;
+use futures_util::FutureExt as _;
+use futures_util::future::BoxFuture;
 use jiff::Timestamp;
 use jiff::tz::{Offset, TimeZone};
 use parking_lot::Mutex;
@@ -61,7 +63,7 @@ pub enum Outcome<'a> {
 }
 
 /// The card's copy: its id, after every action's, and the card, which copies itself.
-type CardCopy = (wire::ActionId, Box<dyn FinalCard>);
+type CardCopy = (wire::ActionId, Arc<dyn FinalCard>);
 
 /// What the side-car can ask for, by id: an action's id is its index.
 struct Performs {
@@ -84,7 +86,7 @@ pub async fn play<'a>(
     facts: LoadFacts<'a>,
     terminals: Terminals,
     build: &'a (dyn Fn(&Facts) -> Feature + Sync),
-    perform: &'a (dyn Fn(&Action) -> Prose + Sync),
+    perform: &'a (dyn Fn(Action) -> BoxFuture<'a, Prose> + Sync),
 ) -> Result<Outcome<'a>> {
     use atuin_common::env;
     use atuin_wrapped_film::driver::{self, DriverError, Launch};
@@ -118,14 +120,21 @@ pub async fn play<'a>(
     };
     let mut report = move |id: wire::ActionId| {
         let performs = performs.lock();
-        if let Some((copy, card)) = &performs.card
-            && *copy == id
-        {
-            return copied(&card.copy());
-        }
+        let card = performs.card.as_ref().filter(|(copy, _)| *copy == id);
+        let card = card.map(|(_, card)| Arc::clone(card));
         let action = usize::try_from(id.0).ok().and_then(|id| performs.actions.get(id)).cloned();
         drop(performs);
-        action.map_or_else(wire::Prose::default, |action| prose(&perform(&action)))
+
+        async move {
+            if let Some(card) = card {
+                return copied(&card.copy().await);
+            }
+            match action {
+                Some(action) => prose(&perform(action).await),
+                None => wire::Prose::default(),
+            }
+        }
+        .boxed()
     };
     let launch = Launch {
         binary,
@@ -167,7 +176,7 @@ pub async fn play<'a>(
     facts: LoadFacts<'a>,
     terminals: Terminals,
     _build: &'a (dyn Fn(&Facts) -> Feature + Sync),
-    _perform: &'a (dyn Fn(&Action) -> Prose + Sync),
+    _perform: &'a (dyn Fn(Action) -> BoxFuture<'a, Prose> + Sync),
 ) -> Result<Outcome<'a>> {
     declined(facts, terminals, "this build of Atuin can't play the gfx version")
 }
@@ -241,7 +250,7 @@ fn film_scenes(
         verdicts: verdicts(facts),
         card: Some(summary_card(facts, copy)),
     };
-    (wire, Some((copy, card)))
+    (wire, Some((copy, Arc::from(card))))
 }
 
 /// The summary card that `feature` ends the film with, as it draws, read back cell by cell, and

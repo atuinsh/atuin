@@ -179,7 +179,7 @@ mod tests {
     use std::path::PathBuf;
     use std::{fs, io};
 
-    use atuin_common::clipboard::CopyError;
+    use atuin_common::os::clipboard::CopyError;
     use jiff::civil::date;
     use jiff::tz::TimeZone;
     use ratatui::layout::Rect;
@@ -501,7 +501,9 @@ mod tests {
     }
 
     fn no_clipboard() -> ActionError {
-        ActionError::Copy(CopyError::Terminal(io::Error::other("no terminal")))
+        ActionError::Copy(CopyError::from(Box::<dyn std::error::Error + Send + Sync>::from(
+            "no terminal",
+        )))
     }
 
     #[rstest]
@@ -541,11 +543,7 @@ mod tests {
         "Copied the alias. Paste it into your shell's config to keep it.\nThis is a demo, so \
          nothing was copied."
     )]
-    #[case::not_copied(
-        copy(),
-        Err(no_clipboard()),
-        "Couldn't copy the alias: couldn't write to the terminal"
-    )]
+    #[case::not_copied(copy(), Err(no_clipboard()), "Couldn't copy the alias: no terminal")]
     fn report_cases(
         #[case] action: Action,
         #[case] outcome: Result<Performed, ActionError>,

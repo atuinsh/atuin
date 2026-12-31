@@ -16,8 +16,6 @@ version.workspace = true
 ai = ["fs-watcher", "jsonl", "dep:flate2", "dep:imara-diff", "dep:prost", "dep:sha2", "dep:toml_edit", "dep:xxhash-rust", "dep:yaml-rust2", "dep:zstd", "sqlite"]
 # Enables `atuin_common::cli_reference`.
 cli-reference = ["dep:clap"]
-# Enables `atuin_common::clipboard`.
-clipboard = ["os", "dep:arboard"]
 # Enables `atuin_common::config`.
 config = ["dep:config"]
 # Enables `atuin_common::db` (but not `db::sqlite`).
@@ -29,7 +27,7 @@ jsonl = ["io"]
 # Enables `atuin_common::io`.
 io = ["os"]
 # Enables `atuin_common::os`.
-os = ["dep:libc", "dep:objc2", "dep:objc2-foundation", "dep:objc2-service-management", "dep:windows-sys"]
+os = ["rmp-frame", "terminal", "dep:arboard", "dep:async-trait", "dep:libc", "dep:objc2", "dep:objc2-foundation", "dep:objc2-service-management", "dep:windows-sys", "dep:wl-clipboard-rs", "dep:x11rb"]
 # Enables protobuf derives and conversions throughout the crate.
 proto = ["dep:prost"]
 # Adds the prompt hook, which brings recent desktop activity into each prompt, to the plugins that
@@ -52,6 +50,7 @@ unicode = ["dep:unicode-width", "dep:unicode-segmentation"]
 
 [dependencies]
 async-stream = { workspace = true }
+async-trait = { workspace = true, optional = true }
 base64 = { workspace = true }
 bytes = { workspace = true }
 clap = { workspace = true, optional = true }
@@ -135,6 +134,10 @@ arboard = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 arboard = { workspace = true, optional = true, features = ["wayland-data-control"] }
+# `atuin_common::os::clipboard` finds out through it whether `arboard` uses Wayland or X11.
+wl-clipboard-rs = { workspace = true, optional = true }
+# `atuin_common::os::clipboard` waits on an X11 connection until another app takes the clipboard.
+x11rb = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = { workspace = true, optional = true }
