@@ -93,7 +93,10 @@ impl Server {
 
     fn copy(&mut self, text: &str) -> Answer {
         // Without a display, the server answers and exits without reading the text.
-        let _ = rmp_serde::encode::write(self.stdin.as_mut().unwrap(), text);
+        let text = rmp_serde::to_vec(text).unwrap();
+        let length = u32::try_from(text.len()).unwrap().to_be_bytes();
+        let _ = self.stdin.as_mut().unwrap().write_all(&[&length[..], &text].concat());
+
         let stdout = self.stdout.as_mut().unwrap();
         // The length of the answer.
         stdout.read_exact(&mut [0; 4]).unwrap();

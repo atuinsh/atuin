@@ -4,7 +4,7 @@ mod server;
 use serde::{Deserialize, Serialize};
 
 pub use self::client::{Client, ClientError};
-pub use self::server::{Server, ServerError};
+pub use self::server::Server;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub enum Answer {

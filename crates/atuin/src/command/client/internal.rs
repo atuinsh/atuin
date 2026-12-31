@@ -130,12 +130,14 @@ fn print_exe() -> std::io::Result<()> {
 fn persist_clipboard() -> eyre::Result<()> {
     use atuin_common::os::clipboard::persistent::{Answer, Server};
 
-    match Server::new() {
-        Ok(server) => server.run(),
-        // The client reads this as the answer to its first text.
-        Err(err) => Answer::Failed(err).send()?,
-    }
-    Ok(())
+    let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+    runtime.block_on(async {
+        match Server::new() {
+            Ok(server) => server.run().await,
+            // The client reads this as the answer to its first text.
+            Err(err) => Ok(Answer::Failed(err).send().await?),
+        }
+    })
 }
 
 /// Report that [`Cmd::PersistClipboard`] is used only on Linux.

@@ -1,11 +1,10 @@
 use std::io;
 use std::process::Stdio;
 
-use tokio::io::AsyncWriteExt as _;
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
 use super::Answer;
-use crate::rmp::frame::{FrameError, read_frame};
+use crate::rmp::frame::{FrameError, read_frame, write_frame};
 
 /// A client which allows you to talk to a [persistent server](super::Server).
 #[derive(Debug)]
@@ -19,10 +18,8 @@ pub struct Client {
 pub enum ClientError {
     #[error("couldn't start the clipboard server")]
     Start(#[source] io::Error),
-    #[error("couldn't read the clipboard server's answer")]
-    Read(#[from] FrameError),
-    #[error("couldn't encode the text")]
-    Encode(#[from] rmp_serde::encode::Error),
+    #[error("couldn't talk to the clipboard server")]
+    Frame(#[from] FrameError),
     #[error("the clipboard server exited before copying")]
     Exited,
     #[error(transparent)]
@@ -51,8 +48,11 @@ impl Client {
     }
 
     pub async fn copy(&mut self, text: &str) -> Result<(), ClientError> {
-        let text = rmp_serde::to_vec(text)?;
-        let _ = self.stdin.write_all(&text).await;
+        match write_frame(&mut self.stdin, &text).await {
+            // The answer says what went wrong.
+            Ok(()) | Err(FrameError::Io(_)) => {}
+            Err(err) => return Err(err.into()),
+        }
 
         match read_frame(&mut self.stdout).await?.ok_or(ClientError::Exited)? {
             Answer::Copied => Ok(()),
@@ -70,7 +70,6 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
-    use crate::rmp::frame::encode_frame;
 
     fn sh(script: &str) -> Client {
         let mut command = Command::new("sh");
@@ -79,9 +78,9 @@ mod tests {
     }
 
     /// A shell command that prints `answer` as the server would.
-    fn print(answer: &Answer) -> String {
+    async fn print(answer: &Answer) -> String {
         let mut frame = Vec::new();
-        encode_frame(answer, &mut frame).unwrap();
+        write_frame(&mut frame, answer).await.unwrap();
         let escaped: String = frame.iter().map(|byte| format!("\\{byte:03o}")).collect();
         format!("printf '{escaped}'")
     }
@@ -94,20 +93,26 @@ mod tests {
     async fn the_server_receives_the_text_intact(#[case] text: &str) {
         let dir = tempfile::tempdir().unwrap();
         let received = dir.path().join("received");
-        let length = rmp_serde::to_vec(text).unwrap().len();
-        let mut client =
-            sh(&format!("head -c {length} >'{}'; {}", received.display(), print(&Answer::Copied)));
+        let mut frame = Vec::new();
+        write_frame(&mut frame, &text).await.unwrap();
+        let length = frame.len();
+        let mut client = sh(&format!(
+            "head -c {length} >'{}'; {}",
+            received.display(),
+            print(&Answer::Copied).await
+        ));
 
         client.copy(text).await.unwrap();
 
         let received = std::fs::read(received).unwrap();
-        assert_eq!(rmp_serde::from_slice::<String>(&received).unwrap(), text);
+        let received: Option<String> = read_frame(&mut received.as_slice()).await.unwrap();
+        assert_eq!(received.as_deref(), Some(text));
     }
 
     #[rstest]
     #[tokio::test]
     async fn one_server_takes_several_texts() {
-        let copied = print(&Answer::Copied);
+        let copied = print(&Answer::Copied).await;
         let mut client = sh(&format!("{copied}; {copied}; cat >/dev/null"));
         client.copy("first").await.unwrap();
         client.copy("second").await.unwrap();
@@ -120,7 +125,7 @@ mod tests {
     #[tokio::test]
     async fn the_servers_error_arrives_intact(#[case] error: arboard::Error) {
         let expected = format!("{error:?}");
-        let err = sh(&print(&Answer::Failed(error))).copy("text").await.unwrap_err();
+        let err = sh(&print(&Answer::Failed(error)).await).copy("text").await.unwrap_err();
         assert!(
             matches!(&err, ClientError::Clipboard(err) if format!("{err:?}") == expected),
             "{err:?}"
@@ -131,7 +136,7 @@ mod tests {
     #[tokio::test]
     async fn an_unexpected_answer_is_an_error() {
         let err = sh("printf 'no display'").copy("text").await.unwrap_err();
-        assert!(matches!(err, ClientError::Read(_)), "{err:?}");
+        assert!(matches!(err, ClientError::Frame(_)), "{err:?}");
     }
 
     #[rstest]
@@ -155,7 +160,7 @@ mod tests {
     async fn the_server_runs_in_the_root_directory() {
         let dir = tempfile::tempdir().unwrap();
         let directory = dir.path().join("directory");
-        let copied = print(&Answer::Copied);
+        let copied = print(&Answer::Copied).await;
         sh(&format!("pwd >'{}'; {copied}", directory.display())).copy("text").await.unwrap();
         assert_eq!(std::fs::read_to_string(directory).unwrap(), "/\n");
     }

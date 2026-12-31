@@ -73,29 +73,19 @@ where
     F: Serialize,
 {
     let buffer = TrimOnDrop(buffer);
-    encode_frame(frame, buffer.0)?;
-    writer.write_all(buffer.0).await?;
-    drop(buffer);
-    writer.flush().await?;
-    Ok(())
-}
-
-/// Replaces the contents of `buffer` with one frame.
-///
-/// # Errors
-///
-/// Fails when the frame does not serialize, or when its body is longer than [`MAX_FRAME_BYTES`].
-pub fn encode_frame<F: Serialize>(frame: &F, buffer: &mut Vec<u8>) -> Result<(), FrameError> {
-    buffer.clear();
-    buffer.extend_from_slice(&[0; PREFIX_BYTES]);
-    rmp_serde::encode::write_named(buffer, frame)?;
-    let body = buffer.len() - PREFIX_BYTES;
+    buffer.0.clear();
+    buffer.0.extend_from_slice(&[0; PREFIX_BYTES]);
+    rmp_serde::encode::write_named(&mut *buffer.0, frame)?;
+    let body = buffer.0.len() - PREFIX_BYTES;
     let length = u32::try_from(body).ok().filter(|&length| length <= MAX_FRAME_BYTES).ok_or(
         FrameError::TooLarge {
             bytes: u32::try_from(body).unwrap_or(u32::MAX),
         },
     )?;
-    buffer[..PREFIX_BYTES].copy_from_slice(&length.to_be_bytes());
+    buffer.0[..PREFIX_BYTES].copy_from_slice(&length.to_be_bytes());
+    writer.write_all(buffer.0).await?;
+    drop(buffer);
+    writer.flush().await?;
     Ok(())
 }
 
