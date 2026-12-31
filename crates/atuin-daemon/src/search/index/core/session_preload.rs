@@ -187,6 +187,17 @@ impl LoadedSearch {
 }
 
 #[cfg(test)]
+impl LoadedSearch {
+    /// `pending`, as if its database query found `rerun`.
+    pub(super) fn with_rerun(pending: PendingSearch, rerun: Vec<String>) -> Self {
+        Self {
+            pending,
+            rerun: Some(rerun),
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use atuin_client::history::{AuthorKind, HistoryId};
     use jiff::Timestamp;

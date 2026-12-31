@@ -28,6 +28,8 @@ use crate::search::index::{FrecencyMultipliers, SearchIndexSettings};
 
 mod command;
 mod filter;
+#[cfg(test)]
+mod model;
 mod session_preload;
 
 use command::CommandData;
