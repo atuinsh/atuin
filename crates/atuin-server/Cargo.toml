@@ -74,7 +74,7 @@ tikv-jemallocator = { workspace = true }
 # binary crate stays free of server/postgres deps (see issue #2884).
 [dev-dependencies]
 # TODO(taylordotfish): in Rust 1.99 we can change this to `workspace = true`
-atuin-client = { path = "../atuin-client", version = "18.30.0", default-features = false, features = ["sync"] }
+atuin-client = { path = "../atuin-client", version = "18.30.1", default-features = false, features = ["sync"] }
 atuin-common = { workspace = true, features = ["test-utils"] }
 criterion = { workspace = true }
 futures-util = { workspace = true }
