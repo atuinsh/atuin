@@ -8,8 +8,8 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead as _, BufReader, Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 
-use atuin_common::clipboard::{self, CopyError};
 use atuin_common::executable::resolve_in_dirs;
+use atuin_common::os::clipboard::{Clipboard, CopyError};
 use atuin_common::path::PathBufExt as _;
 use atuin_common::shell::Shell;
 use atuin_common::{quote, secrets};
@@ -314,7 +314,7 @@ pub fn perform(action: &Action, effects: Effects) -> Result<Performed, ActionErr
                 Appended::AlreadyThere => Performed::AlreadyThere,
             }),
             Action::Copy(text) => {
-                clipboard::copy(text)?;
+                Clipboard::from_env().copy(text)?;
                 Ok(Performed::Done)
             }
         },

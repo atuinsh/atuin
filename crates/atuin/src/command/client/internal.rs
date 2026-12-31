@@ -36,10 +36,7 @@ pub enum Cmd {
     /// Put the text from stdin on the clipboard, and keep it there until another app takes the
     /// clipboard.
     ///
-    /// Prints the line `ok` once the text is on the clipboard, or else the line `err` and an error
-    /// message.
-    ///
-    /// [`copy`](atuin_common::clipboard::copy) runs this command on Linux.
+    /// [`Clipboard::copy`](atuin_common::os::clipboard::Clipboard::copy) runs this command on Linux.
     PersistClipboard,
 }
 
@@ -128,14 +125,21 @@ fn print_exe() -> std::io::Result<()> {
     stdout.flush()
 }
 
-/// Run the clipboard helper for [`Cmd::PersistClipboard`].
+/// Run the clipboard server for [`Cmd::PersistClipboard`].
 #[cfg(target_os = "linux")]
 fn persist_clipboard() -> eyre::Result<()> {
-    Ok(atuin_common::clipboard::serve_from_stdio()?)
+    use atuin_common::os::clipboard::persistent::{Answer, Server};
+
+    match Server::new() {
+        Ok(server) => server.run(),
+        // The client reads this as the answer to its first text.
+        Err(err) => Answer::Failed(err).send()?,
+    }
+    Ok(())
 }
 
 /// Report that [`Cmd::PersistClipboard`] is used only on Linux.
 #[cfg(not(target_os = "linux"))]
 fn persist_clipboard() -> eyre::Result<()> {
-    eyre::bail!("the clipboard helper is used only on Linux")
+    eyre::bail!("the clipboard server is used only on Linux")
 }

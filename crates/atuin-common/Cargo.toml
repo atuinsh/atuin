@@ -16,8 +16,8 @@ version.workspace = true
 ai = ["fs-watcher", "jsonl", "dep:flate2", "dep:imara-diff", "dep:prost", "dep:sha2", "dep:toml_edit", "dep:xxhash-rust", "dep:yaml-rust2", "dep:zstd", "sqlite"]
 # Enables `atuin_common::cli_reference`.
 cli-reference = ["dep:clap"]
-# Enables `atuin_common::clipboard`.
-clipboard = ["os", "dep:arboard"]
+# Enables `atuin_common::os::clipboard`.
+clipboard = ["os", "terminal", "dep:arboard", "dep:rmp-serde", "dep:x11rb"]
 # Enables `atuin_common::config`.
 config = ["dep:config"]
 # Enables `atuin_common::db` (but not `db::sqlite`).
@@ -135,6 +135,8 @@ arboard = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 arboard = { workspace = true, optional = true, features = ["wayland-data-control"] }
+# `atuin_common::os::clipboard` learns from an X11 connection that the X server has exited.
+x11rb = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = { workspace = true, optional = true }

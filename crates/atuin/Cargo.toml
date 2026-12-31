@@ -262,6 +262,10 @@ toml_edit = { workspace = true, features = ["serde"] }
 # A fake daemon for the prompt hook's tests.
 tonic = { workspace = true }
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# The e2e clipboard tests talk to the clipboard server.
+rmp-serde = { workspace = true }
+
 # for the PTY e2e tests (tests/e2e_pty.rs)
 [target.'cfg(unix)'.dev-dependencies]
 nix-pty = { package = "nix", version = "0.28", features = ["signal", "term"] }
