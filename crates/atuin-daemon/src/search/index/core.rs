@@ -28,6 +28,7 @@ use crate::search::index::{FrecencyMultipliers, SearchIndexSettings};
 
 mod command;
 mod filter;
+mod matches;
 #[cfg(test)]
 mod model;
 mod session_preload;
@@ -35,6 +36,7 @@ mod session_preload;
 use command::CommandData;
 use filter::CompiledFilter;
 pub use filter::IndexFilterMode;
+use matches::{BestMatches, Candidates};
 use session_preload::SessionPreload;
 pub use session_preload::{LoadedSearch, PendingSearch};
 
@@ -433,80 +435,33 @@ impl SearchIndex {
             pattern.needle = pattern.needle.normalize_diacritics().into_owned();
         }
 
-        // Filter pre-pass: collect the candidate commands for this filter mode. This is a sorted
-        // vector of command indices.
-        let candidates: Vec<u32> =
+        // Filter pre-pass: collect the candidate commands for this filter mode.
+        let candidates =
             tracing::span!(Level::TRACE, "index_search_filter").in_scope(|| match filter {
-                CompiledFilter::All => (0..u32::conv(self.data.len())).collect(),
-                CompiledFilter::Nothing => Vec::new(),
-                filter => (0..)
-                    .zip(&self.data)
-                    .filter(|&(index, data)| filter.matches(index, data, &self.interner))
-                    .map(|(index, _)| index)
-                    .collect(),
+                CompiledFilter::All => Candidates::All(self.data.len()),
+                CompiledFilter::Nothing => Candidates::Listed(Vec::new()),
+                filter => Candidates::Listed(
+                    (0..)
+                        .zip(&self.data)
+                        .filter(|&(index, data)| filter.matches(index, data, &self.interner))
+                        .map(|(index, _)| index)
+                        .collect(),
+                ),
             });
-
-        let candidate_frecency = |candidate_index: usize| {
-            let cmd_idx = usize::conv(candidates[candidate_index]);
-            self.frecency[cmd_idx]
-        };
 
         let config = frizbee::Config::default()
             .casing(frizbee::CaseMatching::Smart)
             .sort(frizbee::SortStrategy::IndexAsc);
-        let mut matcher = frizbee::Matcher::from_patterns(&patterns, &config);
-
-        // An empty query matches every candidate with fuzzy score 0, so skip
-        // the matcher and rank purely by frecency
-        let mut scored: Vec<Score> = if matcher.patterns().is_empty() {
-            (0..candidates.len())
-                .map(|i| Score {
-                    fuzzy_score: 0,
-                    frecency: candidate_frecency(i),
-                    index: u32::conv(i),
-                })
-                .collect()
-        } else {
-            // This is a vec of `&Arc<str>` instead of `&str` because `&Arc<str>` is the size of one
-            // pointer while `&str` is the size of two.
-            let normalized_commands: Vec<&Arc<str>> =
-                candidates.iter().map(|i| &self.haystack[usize::conv(*i)]).collect();
-            // Use several cores when the number of commands is sufficiently large. The matcher
-            // spawns new threads for every search, and beyond this cap that costs more than it saves.
-            const MAX_MATCH_THREADS: usize = 8;
-            let threads =
-                std::thread::available_parallelism().map_or(1, |n| n.get()).min(MAX_MATCH_THREADS);
-            let matches = tracing::span!(Level::TRACE, "index_search_match").in_scope(|| {
-                if threads > 1 && normalized_commands.len() >= 10_000 {
-                    matcher.match_list_parallel(&normalized_commands, threads)
-                } else {
-                    matcher.match_list(&normalized_commands)
-                }
-            });
-            matches
-                .iter()
-                .map(|m| Score {
-                    fuzzy_score: m.score,
-                    frecency: candidate_frecency(usize::conv(m.index)),
-                    index: m.index,
-                })
-                .collect()
+        let matcher = frizbee::Matcher::from_patterns(&patterns, &config);
+        let best = BestMatches {
+            index: self,
+            candidates: &candidates,
+            limit,
         };
-
-        tracing::span!(Level::TRACE, "index_search_results").in_scope(|| {
-            // only the top `limit` results are returned, so partition them
-            // out before sorting instead of sorting every match
-            let limit = usize::conv(limit);
-            if scored.len() > limit {
-                scored.select_nth_unstable(limit);
-                scored.truncate(limit);
-            }
-            scored.sort_unstable();
-            scored.into_iter().map(move |score| {
-                let index = candidates[usize::conv(score.index)];
-                self.data[usize::conv(index)].most_recent_id
-            })
-        })
+        tracing::span!(Level::TRACE, "index_search_match")
+            .in_scope(|| best.find(matcher))
+            .into_iter()
+            .map(|score| self.data[usize::conv(score.index)].most_recent_id)
     }
 
     /// Recompute the global frecency of every command.
@@ -883,36 +838,6 @@ pub(super) mod tests {
             "make -j",
         ];
         (0..12_000).map(|i| format!("{} run-{i}", prefixes[i % prefixes.len()])).collect()
-    }
-
-    /// The parallel-matching switch must be invisible in the results:
-    /// frizbee's match_list_parallel must return exactly the same matches,
-    /// scores, and order as match_list for our config. Guards the 10k
-    /// threshold in search(), which machines cross as history grows.
-    #[rstest]
-    fn parallel_matching_equals_serial() {
-        let corpus = equivalence_corpus();
-        let haystack: Vec<&str> = corpus.iter().map(String::as_str).collect();
-        let config = frizbee::Config::default()
-            .casing(frizbee::CaseMatching::Smart)
-            .sort(frizbee::SortStrategy::IndexAsc);
-
-        // multi-atom and negated atoms exercise the progressive-filter path
-        for query in ["git", "git p", "docker compose up", "cargo !release", "g"] {
-            let serial = frizbee::Matcher::from_query(query, &config).match_list(&haystack);
-            for threads in [2, 8] {
-                let parallel = frizbee::Matcher::from_query(query, &config)
-                    .match_list_parallel(&haystack, threads);
-                assert_eq!(serial.len(), parallel.len(), "query {query:?}");
-                for (s, p) in serial.iter().zip(&parallel) {
-                    assert_eq!(
-                        (s.index, s.score),
-                        (p.index, p.score),
-                        "query {query:?}, {threads} threads"
-                    );
-                }
-            }
-        }
     }
 
     /// End-to-end determinism above the parallel threshold: the same query
