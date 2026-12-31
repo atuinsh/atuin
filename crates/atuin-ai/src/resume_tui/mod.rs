@@ -39,7 +39,6 @@ use std::time::{Duration, Instant};
 use atuin_client::ai_session::{HarnessKind, HarnessSession};
 use atuin_client::settings::Settings;
 use atuin_client::theme::{Meaning, Theme};
-use atuin_common::os::clipboard::Clipboard;
 use atuin_common::path::PathBufExt as _;
 use atuin_common::quote;
 use eyre::Result;
@@ -181,7 +180,6 @@ pub struct Picker<'a> {
     pub preselect: Option<(SessionRow, NotResumable)>,
     /// The sessions the query names by id, when it names several: open on them, to pick one.
     pub matches: Vec<SessionRow>,
-    pub clipboard: Clipboard,
 }
 
 /// Holds back detail requests while the selection moves fast, so the sessions it passes over
@@ -833,7 +831,7 @@ fn copy(state: &mut State, line: &str) {
     } else {
         ""
     };
-    state.status = Some(match (state.copy_to_clipboard)(line) {
+    state.status = Some(match state.clipboard.copy(line) {
         Ok(()) => (format!("copied: {first}{more}"), Meaning::AlertInfo),
         Err(e) => (format!("copy failed: {e}"), Meaning::AlertError),
     });
@@ -870,9 +868,7 @@ impl Picker<'_> {
             },
         })?;
 
-        let mut clipboard = self.clipboard;
-        let copy_to_clipboard = Box::new(move |text: &str| clipboard.copy(text));
-        let mut state = State::new(settings, self.context, &self.query, copy_to_clipboard);
+        let mut state = State::new(settings, self.context, &self.query);
         if let Some((row, why)) = self.preselect {
             state.pin(row, why);
         } else if !self.matches.is_empty() {

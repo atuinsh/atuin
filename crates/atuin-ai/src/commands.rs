@@ -1,7 +1,6 @@
 use atuin_client::logs::FromSettings;
 use atuin_client::settings::Settings;
 use atuin_common::logs::{FileConfig, LogConfig};
-use atuin_common::os::clipboard::Clipboard;
 use clap::Subcommand;
 
 pub(crate) mod hub;
@@ -82,11 +81,7 @@ pub fn inline(args: &[std::ffi::OsString]) {
     }
 }
 
-pub async fn run(
-    command: Command,
-    settings: Settings,
-    open_clipboard: fn() -> Clipboard,
-) -> eyre::Result<()> {
+pub async fn run(command: Command, settings: Settings) -> eyre::Result<()> {
     match command {
         Command::Inline { args } => {
             inline(&args);
@@ -101,7 +96,7 @@ pub async fn run(
             );
             Ok(())
         }
-        Command::Threads(cmd) => session::run(cmd, settings, open_clipboard).await,
-        Command::Resume(cmd) => resume::run(cmd, settings, open_clipboard).await,
+        Command::Threads(cmd) => session::run(cmd, settings).await,
+        Command::Resume(cmd) => resume::run(cmd, settings).await,
     }
 }

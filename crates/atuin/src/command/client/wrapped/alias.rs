@@ -18,7 +18,6 @@ use parking_lot::Mutex;
 
 use super::facts::typo::Typo;
 use super::player::script::Action;
-use crate::command::client::internal;
 
 /// The comment that goes before each line that Atuin Wrapped adds to an rc file.
 const MARKER: &str = "# Added by Atuin Wrapped";
@@ -290,7 +289,7 @@ pub enum Effects {
 
 impl Effects {
     pub fn real() -> Self {
-        Self::Real(Arc::new(Mutex::new(internal::Cmd::clipboard())))
+        Self::Real(Arc::new(Mutex::new(Clipboard::from_env())))
     }
 }
 
@@ -334,6 +333,7 @@ pub fn perform(action: &Action, effects: &Effects) -> Result<Performed, ActionEr
 mod tests {
     use std::fs;
     use std::path::Path;
+    use std::sync::mpsc;
 
     use proptest::prelude::*;
     use rstest::{fixture, rstest};
@@ -702,6 +702,19 @@ mod tests {
         assert!(matches!(perform(&append, &effects), Ok(Performed::Done)));
         assert!(matches!(perform(&append, &effects), Ok(Performed::AlreadyThere)));
         assert_eq!(fs::read_to_string(&path).unwrap(), MARKED);
+    }
+
+    #[rstest]
+    fn a_real_copy_puts_the_text_on_the_clipboard() {
+        let (sender, copied) = mpsc::channel();
+        let clipboard =
+            Clipboard::from_env().with_mock(move |text| Ok(sender.send(text.to_owned())?));
+        let copy = Action::Copy(LINE.to_owned());
+
+        let performed = perform(&copy, &Effects::Real(Arc::new(Mutex::new(clipboard))));
+
+        assert!(matches!(performed, Ok(Performed::Done)));
+        assert_eq!(copied.try_recv().unwrap(), LINE);
     }
 
     #[rstest]

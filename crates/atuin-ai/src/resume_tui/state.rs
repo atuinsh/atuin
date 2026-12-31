@@ -13,7 +13,7 @@ use atuin_client::theme::Meaning;
 use atuin_client::tui::cursor::Cursor;
 use atuin_client::tui::key::{KeyCodeValue, KeyInput, SingleKey};
 use atuin_common::harnesstools::continuation::Flattened;
-use atuin_common::os::clipboard::CopyError;
+use atuin_common::os::clipboard::Clipboard;
 use atuin_common::time::TimestampExt as _;
 use atuin_domain::record::HostId;
 use crossterm::event::{Event, KeyEvent, KeyEventKind, MouseButton, MouseEvent, MouseEventKind};
@@ -232,8 +232,6 @@ pub struct ListState {
     pub chooser_shift: Option<usize>,
 }
 
-pub type CopyToClipboard = Box<dyn FnMut(&str) -> Result<(), CopyError> + Send>;
-
 #[allow(clippy::struct_excessive_bools)]
 pub struct State {
     pub input: Cursor,
@@ -346,8 +344,7 @@ pub struct State {
     /// status row while it has nothing else to say.
     pub rebuilding: Option<Rebuilding>,
     pub now: Box<dyn Fn() -> Timestamp + Send>,
-    /// Puts text on the clipboard.
-    pub copy_to_clipboard: CopyToClipboard,
+    pub clipboard: Clipboard,
 }
 
 /// Drawn bottom-up (index 0 at the bottom), each root's forks go before it, last first, so they
@@ -365,12 +362,7 @@ fn bottom_up(rows: &mut [SessionRow]) {
 }
 
 impl State {
-    pub fn new(
-        settings: &Settings,
-        context: ResumeContext,
-        query: &str,
-        copy_to_clipboard: CopyToClipboard,
-    ) -> Self {
+    pub fn new(settings: &Settings, context: ResumeContext, query: &str) -> Self {
         let sessions = &settings.threads;
         let mut input = Cursor::from(query.to_owned());
         input.end();
@@ -433,7 +425,7 @@ impl State {
             } else {
                 Box::new(Timestamp::now)
             },
-            copy_to_clipboard,
+            clipboard: Clipboard::from_env(),
         };
         state.set_initial_mode(sessions.filter_mode);
         state
@@ -1179,7 +1171,7 @@ mod tests {
     }
 
     fn state_in(context: ResumeContext) -> State {
-        State::new(&settings(), context, "", fake::copy_to_clipboard())
+        State::new(&settings(), context, "")
     }
 
     fn key(code: KeyCode, modifiers: KeyModifiers) -> Event {
@@ -1202,7 +1194,7 @@ mod tests {
         if !branch {
             ctx.branch = None;
         }
-        State::new(&settings, ctx, "", fake::copy_to_clipboard())
+        State::new(&settings, ctx, "")
     }
 
     /// The configured scope, when it can apply here; else, for a branch on a detached `HEAD`, the
@@ -1250,7 +1242,7 @@ mod tests {
     fn a_narrowed_workspace_stays_workspace(#[case] query: &str) {
         let mut settings = settings();
         settings.threads.filter_mode = Some(FilterMode::Workspace);
-        let mut state = State::new(&settings, fake::context(), query, fake::copy_to_clipboard());
+        let mut state = State::new(&settings, fake::context(), query);
         let (generation, _) = state.next_search().unwrap();
         state.apply_results(generation, Vec::new());
         assert_eq!(state.mode, FilterMode::Workspace);
@@ -1376,8 +1368,7 @@ mod tests {
 
     #[rstest]
     fn a_pinned_session_stays_first_until_the_query_changes() {
-        let mut state =
-            State::new(&settings(), fake::context(), "s7a1b2c", fake::copy_to_clipboard());
+        let mut state = State::new(&settings(), fake::context(), "s7a1b2c");
         let pinned = fake::row(HarnessKind::ClaudeCode, "s7a1b2c", "t");
         state.pin(pinned.clone(), NotResumable::NotInstalled("claude".to_owned()));
         assert_eq!(state.selected(), Some(&pinned));
@@ -1403,8 +1394,7 @@ mod tests {
     /// the search finds, until the query changes.
     #[rstest]
     fn the_sessions_an_id_names_stay_first_until_the_query_changes() {
-        let mut state =
-            State::new(&settings(), fake::context(), "7aaabc31", fake::copy_to_clipboard());
+        let mut state = State::new(&settings(), fake::context(), "7aaabc31");
         let claude = fake::row(HarnessKind::ClaudeCode, "7aaabc31-1631", "a");
         let pi = fake::row(HarnessKind::Pi, "7aaabc31-1631", "b");
         state.pin_matches(vec![claude.clone(), pi.clone()]);
@@ -1532,7 +1522,7 @@ mod tests {
     fn keys_map_to_outcomes() {
         let mut s = settings();
         s.enter_accept = true;
-        let mut state = State::new(&s, fake::context(), "", fake::copy_to_clipboard());
+        let mut state = State::new(&s, fake::context(), "");
         state.results = rows(3);
         state.list.selected = 1;
 
@@ -1569,7 +1559,7 @@ mod tests {
     #[rstest]
     fn typing_inserts_and_navigation_respects_invert() {
         let mut s = settings();
-        let mut state = State::new(&s, fake::context(), "", fake::copy_to_clipboard());
+        let mut state = State::new(&s, fake::context(), "");
         state.results = rows(5);
         for c in "bug".chars() {
             let _ = state.handle_input(&s, &key(KeyCode::Char(c), KeyModifiers::NONE));
@@ -1591,7 +1581,7 @@ mod tests {
     fn vim_modes() {
         let mut s = settings();
         s.keymap_mode = KeymapMode::VimInsert;
-        let mut state = State::new(&s, fake::context(), "", fake::copy_to_clipboard());
+        let mut state = State::new(&s, fake::context(), "");
         state.results = rows(5);
         let _ = state.handle_input(&s, &key(KeyCode::Char('k'), KeyModifiers::NONE));
         assert_eq!(state.input.as_str(), "k");

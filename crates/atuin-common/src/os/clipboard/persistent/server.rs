@@ -1,14 +1,12 @@
-use std::io::{self, BufRead as _, Read as _, Write as _};
-use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::io::{self, BufRead as _, Write as _};
 use std::{process, thread};
 
 use arboard::SetExtLinux as _;
+use wl_clipboard_rs::utils::is_primary_selection_supported;
 use x11rb::connection::Connection as _;
 
 use super::Answer;
 use crate::env;
-use crate::path::PathBufExt as _;
 
 pub struct Server {
     clipboard: arboard::Clipboard,
@@ -81,23 +79,38 @@ impl Server {
     }
 
     fn wait_until_replaced(mut self, copied: String) -> ! {
-        match self.clipboard.get_text() {
-            Ok(text) if text != copied => process::exit(0),
-            Err(arboard::Error::ContentNotAvailable) => process::exit(0),
-            Ok(_) | Err(_) => {}
+        if self.is_replaced(&copied) {
+            process::exit(0);
         }
 
-        thread::spawn(Self::wait_for_window_server);
+        // On Wayland, the wait fails once the compositor exits.
+        if !Self::uses_wayland() {
+            thread::spawn(Self::wait_for_x_server);
+        }
+
         let served = self.clipboard.set().wait().text(copied);
         process::exit(i32::from(served.is_err()))
     }
 
-    fn wait_for_window_server() {
-        if let Some(mut compositor) = Self::connect_to_wayland() {
-            let _ = compositor.read(&mut [0]);
-            process::exit(1);
+    fn is_replaced(&mut self, copied: &str) -> bool {
+        match self.clipboard.get_text() {
+            Ok(text) if text != copied => return true,
+            Err(arboard::Error::ContentNotAvailable) => return true,
+            Ok(_) | Err(_) => {}
         }
 
+        // The server copies only plain text, so another app has copied the same text.
+        let has_html =
+            matches!(self.clipboard.get().html(), Ok(_) | Err(arboard::Error::ConversionFailure));
+        has_html || self.clipboard.get().file_list().is_ok()
+    }
+
+    // `arboard` chooses between Wayland and X11 in the same way.
+    fn uses_wayland() -> bool {
+        env::var_os("WAYLAND_DISPLAY").is_some() && is_primary_selection_supported().is_ok()
+    }
+
+    fn wait_for_x_server() {
         let Ok((x_server, _)) = x11rb::connect(None) else {
             return;
         };
@@ -105,12 +118,5 @@ impl Server {
         while x_server.wait_for_event().is_ok() {}
 
         process::exit(1);
-    }
-
-    fn connect_to_wayland() -> Option<UnixStream> {
-        let display = env::var_nonempty("WAYLAND_DISPLAY")?;
-        let runtime_dir = PathBuf::from(env::var_nonempty("XDG_RUNTIME_DIR").unwrap_or_default());
-
-        UnixStream::connect(runtime_dir.joined(display)).ok()
     }
 }

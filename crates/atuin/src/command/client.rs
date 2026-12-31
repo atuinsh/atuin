@@ -255,7 +255,7 @@ pub enum Cmd {
     #[command(
         subcommand,
         hide = true,
-        name = internal::NAME,
+        name = "__internal",
         help_template = "error: this command is not meant to be accessed directly",
         disable_help_flag = true,
         disable_help_subcommand = true
@@ -571,7 +571,7 @@ impl Cmd {
                     daemon::ready_client(&settings).await?;
                 }
 
-                Box::pin(atuin_ai::commands::run(cli, settings, internal::Cmd::clipboard)).await
+                Box::pin(atuin_ai::commands::run(cli, settings)).await
             }
 
             #[cfg(feature = "ai")]

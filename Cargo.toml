@@ -225,6 +225,7 @@ whoami = "2"
 # held at 0.61: mio 1 pins windows-sys 0.61; bumping would add another copy
 windows-sys = { version = "0.61", features = ["Win32_System_Console", "Win32_System_Threading", "Win32_Foundation", "Win32_Storage_FileSystem"] }
 wiremock = "0.6"
+wl-clipboard-rs = "0.9"
 x11rb = "0.13"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 # No defaults: `encoding` pulls encoding_rs, and Atuin only parses YAML from strings.

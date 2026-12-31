@@ -146,7 +146,7 @@ atuin-ai = { workspace = true, optional = true }
 # Keep inline tables on one line: i18n-embed-fl's `fl!` parses this manifest
 # with a TOML 1.0 parser (find-crate -> toml 0.5).
 atuin-client = { path = "../atuin-client", version = "18.30.0", optional = true, default-features = false }
-atuin-common = { workspace = true, features = ["cli-reference", "clipboard", "db", "os", "terminal", "unicode"] }
+atuin-common = { workspace = true, features = ["cli-reference", "db", "os", "terminal", "unicode"] }
 atuin-daemon = { workspace = true, optional = true }
 atuin-desktop-capture = { workspace = true, optional = true, features = ["link"] }
 atuin-domain = { workspace = true }
@@ -263,6 +263,8 @@ toml_edit = { workspace = true, features = ["serde"] }
 tonic = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
+# The e2e clipboard tests copy formatted text as another app would.
+arboard = { workspace = true }
 # The e2e clipboard tests talk to the clipboard server.
 rmp-serde = { workspace = true }
 

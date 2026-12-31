@@ -1,6 +1,5 @@
 //! OS-specific utilities.
 
-#[cfg(feature = "clipboard")]
 pub mod clipboard;
 pub mod disk;
 pub mod fs;

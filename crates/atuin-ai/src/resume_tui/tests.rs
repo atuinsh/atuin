@@ -1,8 +1,11 @@
 //! Rendering tests: the picker drawn from the fake source into ratatui's `TestBackend`.
 
+use std::sync::mpsc;
+
 use atuin_client::settings::{KeymapMode, Settings, Style as UiStyle};
 use atuin_client::theme::ThemeManager;
 use atuin_client::tui::cursor::Cursor;
+use atuin_common::os::clipboard::Clipboard;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;
@@ -29,8 +32,9 @@ fn settings() -> Settings {
 async fn loaded(settings: &Settings, query: &str, tab: usize) -> State {
     let source = FakeSource::new();
     let resumer = FakeResumer::default();
-    let mut state = State::new(settings, fake::context(), "", fake::copy_to_clipboard());
+    let mut state = State::new(settings, fake::context(), "");
     state.now = Box::new(fake::now);
+    state.clipboard = Clipboard::from_env().with_mock(|_| Ok(()));
     state.input = Cursor::from(query.to_owned());
     state.input.end();
     while let Some((generation, filter)) = state.next_search() {
@@ -464,7 +468,7 @@ async fn opens_on_every_session() {
     let source = FakeSource::new();
     let mut s = settings();
     s.threads.filter_mode = None;
-    let mut state = State::new(&s, ctx, "", fake::copy_to_clipboard());
+    let mut state = State::new(&s, ctx, "");
     state.now = Box::new(fake::now);
     while let Some((generation, filter)) = state.next_search() {
         state.apply_results(generation, source.search(&filter).await.unwrap());
@@ -1338,11 +1342,14 @@ async fn the_chooser_opens_when_there_is_a_choice() {
 
     // ctrl-y copies the original's command; it never asks.
     let mut state = loaded(&s, "", 0).await;
+    let (sender, copied) = mpsc::channel();
+    state.clipboard =
+        Clipboard::from_env().with_mock(move |text| Ok(sender.send(text.to_owned())?));
     let outcome = accept(&mut state, Pending::Copy, resumer.as_ref(), &requests, true);
     assert_eq!(outcome, None);
     assert!(state.chooser.is_none());
     let (status, _) = state.status.as_ref().expect("says that it copied");
-    assert!(status.starts_with("copied: "), "{status}");
+    assert_eq!(*status, format!("copied: {}", copied.try_recv().unwrap()));
 
     let mut state = loaded(&s, "theme preview", 0).await;
     let outcome = accept(&mut state, Pending::Resume, resumer.as_ref(), &requests, false);
@@ -2529,7 +2536,7 @@ fn a_worktree_is_its_own_workspace_and_branch() {
     ctx.cwd = deep;
     ctx.git_root = root;
     ctx.branch = branch;
-    let mut state = State::new(&s, ctx, "", fake::copy_to_clipboard());
+    let mut state = State::new(&s, ctx, "");
     state.mode = FilterMode::Branch;
     let filter = state.filter();
     assert_eq!(filter.db.workspace.as_deref(), Some(worktree.as_path()));

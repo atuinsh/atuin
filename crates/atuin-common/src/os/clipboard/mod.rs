@@ -6,6 +6,8 @@ use std::error::Error;
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use self::backend::Arboard;
+#[cfg(any(test, feature = "test-utils"))]
+use self::backend::Generic;
 #[cfg(target_os = "linux")]
 use self::backend::Persistent;
 use self::backend::{Backend, Osc52, Tmux};
@@ -21,10 +23,7 @@ pub struct CopyError(#[from] Box<dyn Error + Send + Sync>);
 
 impl Clipboard {
     #[must_use]
-    pub fn from_env(
-        #[cfg_attr(not(target_os = "linux"), expect(unused_variables))]
-        server_cli_args: &'static [&'static str],
-    ) -> Self {
+    pub fn from_env() -> Self {
         let mut priorities: Vec<Box<dyn Backend>> = vec![Box::new(Osc52)];
 
         if env::var_nonempty("TMUX").is_some() {
@@ -33,7 +32,7 @@ impl Clipboard {
 
         if env::var_os("SSH_CONNECTION").is_none() {
             #[cfg(target_os = "linux")]
-            priorities.push(Box::new(Persistent::new(server_cli_args)));
+            priorities.push(Box::new(Persistent::default()));
 
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             match Arboard::new() {
@@ -43,6 +42,16 @@ impl Clipboard {
         }
 
         Self { priorities }
+    }
+
+    #[cfg(any(test, feature = "test-utils"))]
+    #[must_use]
+    pub fn with_mock(
+        mut self,
+        copy: impl FnMut(&str) -> Result<(), Box<dyn Error + Send + Sync>> + Send + 'static,
+    ) -> Self {
+        self.priorities.push(Box::new(Generic(copy)));
+        self
     }
 
     pub fn copy(&mut self, text: &str) -> Result<(), CopyError> {
@@ -61,7 +70,7 @@ impl Clipboard {
 #[cfg(test)]
 mod tests {
     use std::iter;
-    use std::sync::Arc;
+    use std::sync::{Arc, mpsc};
 
     use parking_lot::Mutex;
     use rstest::{fixture, rstest};
@@ -84,34 +93,17 @@ mod tests {
         Fails,
     }
 
-    struct Fake {
-        name: &'static str,
-        outcome: Outcome,
-        calls: Calls,
-    }
-
-    impl Fake {
-        fn boxed(name: &'static str, outcome: Outcome, calls: &Calls) -> Box<dyn Backend> {
-            Box::new(Self {
-                name,
-                outcome,
-                calls: Arc::clone(calls),
-            })
-        }
-    }
-
-    impl Backend for Fake {
-        fn name(&self) -> &'static str {
-            self.name
-        }
-
-        fn copy(&mut self, text: &str) -> Result<(), Box<dyn Error + Send + Sync>> {
-            assert_eq!(text, "text");
-            self.calls.lock().push(self.name);
-            match self.outcome {
-                Outcome::Works => Ok(()),
-                Outcome::Fails => Err(self.name.into()),
-            }
+    impl Outcome {
+        fn backend(self, name: &'static str, calls: &Calls) -> Box<dyn Backend> {
+            let calls = Arc::clone(calls);
+            Box::new(Generic(move |text: &str| {
+                assert_eq!(text, "text");
+                calls.lock().push(name);
+                match self {
+                    Self::Works => Ok(()),
+                    Self::Fails => Err(name.into()),
+                }
+            }))
         }
     }
 
@@ -134,7 +126,7 @@ mod tests {
             }
         }
 
-        let clipboard = Clipboard::from_env(&[]);
+        let clipboard = Clipboard::from_env();
 
         let system = if cfg!(target_os = "linux") {
             Some("persistent")
@@ -167,8 +159,8 @@ mod tests {
         let preferred = ["first", "second"]
             .into_iter()
             .zip(outcomes)
-            .map(|(name, &outcome)| Fake::boxed(name, outcome, &calls));
-        let fallback = Fake::boxed("fallback", Outcome::Works, &calls);
+            .map(|(name, &outcome)| outcome.backend(name, &calls));
+        let fallback = Outcome::Works.backend("fallback", &calls);
         let mut clipboard = Clipboard {
             priorities: iter::once(fallback).chain(preferred.rev()).collect(),
         };
@@ -179,11 +171,25 @@ mod tests {
     }
 
     #[rstest]
+    fn a_mock_gets_the_text_before_the_other_backends(calls: Calls) {
+        let (sender, copied) = mpsc::channel();
+        let mut clipboard = Clipboard {
+            priorities: vec![Outcome::Works.backend("fallback", &calls)],
+        }
+        .with_mock(move |text| Ok(sender.send(text.to_owned())?));
+
+        clipboard.copy("text").unwrap();
+
+        assert_eq!(copied.try_recv().unwrap(), "text");
+        assert!(calls.lock().is_empty());
+    }
+
+    #[rstest]
     fn when_every_backend_fails_the_error_is_the_fallbacks(calls: Calls) {
         let mut clipboard = Clipboard {
             priorities: vec![
-                Fake::boxed("fallback", Outcome::Fails, &calls),
-                Fake::boxed("first", Outcome::Fails, &calls),
+                Outcome::Fails.backend("fallback", &calls),
+                Outcome::Fails.backend("first", &calls),
             ],
         };
         assert_eq!(clipboard.copy("text").unwrap_err().to_string(), "fallback");

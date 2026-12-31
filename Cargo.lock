@@ -283,6 +283,7 @@ name = "atuin"
 version = "18.30.0"
 dependencies = [
  "ansi-to-tui",
+ "arboard",
  "async-stream",
  "async-trait",
  "atuin-ai",
@@ -588,6 +589,7 @@ dependencies = [
  "url",
  "uuid",
  "windows-sys 0.61.2",
+ "wl-clipboard-rs",
  "x11rb",
  "xxhash-rust",
  "yaml-rust2",
