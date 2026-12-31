@@ -319,6 +319,10 @@ uuid.opt-level = 3
 time.opt-level = 3
 unicode-segmentation.opt-level = 3
 unicode-width.opt-level = 3
+# Drawing the TUI. At "z", a frame of the interactive search takes about 50% longer.
+ratatui-core.opt-level = 3
+ratatui-crossterm.opt-level = 3
+ratatui-widgets.opt-level = 3
 
 [profile.profiling]
 inherits = "dist"
