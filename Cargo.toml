@@ -184,6 +184,10 @@ tantivy = { version = "0.27", default-features = false, features = ["mmap", "lz4
 tempfile = { version = "3" }
 terminal-colorsaurus = "1"
 thiserror = "2"
+# jemalloc is built for one page size, and it aborts on a kernel with larger pages. Before 0.7.1, that
+# was the page size of the build machine. From 0.7.1, it is 64K on aarch64 Linux, which also works on
+# kernels with smaller pages. The feature makes C code, such as the bundled SQLite, use jemalloc too.
+tikv-jemallocator = { version = "0.8", features = ["unprefixed_malloc_on_supported_platforms"] }
 # Only for the boundary with interim, which has no jiff 1.x support yet. Several dependencies
 # (plist, ratatui-widgets, rusty_paseto, tracing-appender) keep time in the tree regardless.
 time = "0.3"

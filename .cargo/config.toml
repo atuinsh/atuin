@@ -4,5 +4,8 @@ build-traced = "build -p atuin --profile profiling-traced --features profiling-t
 [env]
 # https://www.sqlite.org/compile.html#recommended_compile_time_options
 LIBSQLITE3_FLAGS = "-DSQLITE_DEFAULT_MEMSTATUS=0"
+# jemalloc builds for 64K pages only if the target is `aarch64-unknown-linux-*`, and Alpine's Rust has
+# its own target name. Without this, Alpine's package would abort on a kernel with 16K or 64K pages.
+AARCH64_ALPINE_LINUX_MUSL_JEMALLOC_SYS_WITH_LG_PAGE = "16"
 # From macOS 12, Apple Silicon binaries use chained fixups, which dyld applies faster at startup.
 MACOSX_DEPLOYMENT_TARGET = "12.0"

@@ -66,6 +66,9 @@ tracing-subscriber = { workspace = true }
 url = { workspace = true }
 uuid = { workspace = true }
 
+[target.'cfg(target_env = "musl")'.dependencies]
+tikv-jemallocator = { workspace = true }
+
 # Integration tests in tests/ spin up a real server and drive it with the
 # client's api_client. atuin-client is only a dev dependency here so the client
 # binary crate stays free of server/postgres deps (see issue #2884).
