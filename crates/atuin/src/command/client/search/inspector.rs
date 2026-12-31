@@ -5,12 +5,14 @@ mod output;
 use std::time::Duration;
 
 use atuin_client::history::HistoryStats;
+use atuin_common::num::DisplayCompactExt as _;
 use atuin_common::time::DurationExt as _;
 use jiff::civil::Date;
 use ratatui::Frame;
 use ratatui::backend::FromCrossterm as _;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
+use ratatui::symbols::block;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Bar, BarChart, BarGroup, Block, BorderType, Borders, Padding, Paragraph};
 
@@ -64,13 +66,20 @@ fn monthly_durations(durations: &[(String, i64)]) -> Vec<(Date, i64)> {
     durations
 }
 
+/// One bar of a chart, with the text that states its value.
+struct Column {
+    label: String,
+    value: u64,
+    text: String,
+}
+
 /// Formatted once when the database statistics change, independent of viewport size.
 pub struct Stats {
     metrics: [(&'static str, String); 3],
-    exits: Vec<Bar<'static>>,
+    exits: Vec<Column>,
     exit_width: u16,
-    weekdays: [Vec<Bar<'static>>; 2],
-    months: Vec<Bar<'static>>,
+    weekdays: [Vec<Column>; 2],
+    months: Vec<Column>,
 }
 
 impl From<HistoryStats> for Stats {
@@ -91,13 +100,19 @@ impl From<HistoryStats> for Stats {
             .exits
             .iter()
             .map(|(exit, count)| {
-                Bar::default()
-                    .label(if *exit < 0 {
+                let count = u64::try_from(*count).unwrap_or(0);
+                Column {
+                    label: if *exit < 0 {
                         "Unknown".into()
                     } else {
                         exit.to_string()
-                    })
-                    .value(u64::try_from(*count).unwrap_or(0))
+                    },
+                    value: count,
+                    text: count
+                        .display_compact(usize::from(exit_width))
+                        .expect("an exit code's bar is at least four columns wide")
+                        .to_string(),
+                }
             })
             .collect();
 
@@ -116,22 +131,23 @@ impl From<HistoryStats> for Stats {
             labels
                 .into_iter()
                 .zip(days)
-                .map(|(label, count)| Bar::default().label(label).value(count))
+                .map(|(label, count)| Column {
+                    label: label.into(),
+                    value: count,
+                    text: count.to_string(),
+                })
                 .collect()
         });
 
         let months = monthly_durations(&stats.duration_over_time)
             .into_iter()
-            .map(|(date, duration)| {
-                Bar::default()
-                    .label(date.strftime("%m/%Y").to_string())
-                    .value(u64::try_from(duration).unwrap_or(0))
-                    .text_value(
-                        Duration::saturating_from_nanos_i64(duration)
-                            .display()
-                            .largest_unit()
-                            .to_string(),
-                    )
+            .map(|(date, duration)| Column {
+                label: date.strftime("%m/%Y").to_string(),
+                value: u64::try_from(duration).unwrap_or(0),
+                text: Duration::saturating_from_nanos_i64(duration)
+                    .display()
+                    .largest_unit()
+                    .to_string(),
             })
             .collect();
 
@@ -190,25 +206,79 @@ pub fn draw(f: &mut Frame<'_>, area: Rect, stats: &Stats, theme: &Theme) {
     }
 }
 
+/// Draws each column's text inside its bar, or on top of a bar that is shorter than one cell.
+///
+/// A short bar with text on top fills its cell, so its height is rounded up.
 fn chart(
     f: &mut Frame<'_>,
     area: Rect,
     title: String,
-    bars: &[Bar<'_>],
+    columns: &[Column],
     width: u16,
     styles: Styles,
 ) {
+    const EIGHTHS_PER_CELL: u128 = 8;
+
+    let panel = panel(title, styles);
+    let inner = panel.inner(area);
+    let bars: Vec<_> = columns
+        .iter()
+        .map(|column| {
+            // Ratatui leans left when it can't center a label exactly. The extra space makes the
+            // label lean right, which lines it up with the text above it.
+            let spare = usize::from(width).saturating_sub(Span::raw(&column.label).width());
+            let lean = if spare % 2 == 1 {
+                " "
+            } else {
+                ""
+            };
+            // Ratatui can only place text inside a bar, so the text is drawn separately below.
+            Bar::default()
+                .label(format!("{lean}{}", column.label))
+                .value(column.value)
+                .text_value("")
+        })
+        .collect();
     f.render_widget(
         BarChart::default()
-            .block(panel(title, styles))
+            .block(panel)
             .bar_width(width)
             .bar_gap(1)
             .bar_style(styles.important)
-            .value_style(styles.base)
             .label_style(styles.muted)
-            .data(BarGroup::default().bars(bars)),
+            .data(BarGroup::default().bars(&bars)),
         area,
     );
+
+    let bars_height = inner.height.saturating_sub(1);
+    let Some(bottom) = (inner.y + bars_height).checked_sub(1).filter(|_| bars_height > 0) else {
+        return;
+    };
+    let max = columns.iter().map(|column| column.value).max().unwrap_or(0).max(1);
+    let starts = (inner.x..inner.right()).step_by(usize::from(width) + 1);
+    for (x, column) in starts.zip(columns) {
+        let text = Span::raw(column.text.as_str());
+        let Some(spare) = u16::try_from(text.width()).ok().and_then(|text| width.checked_sub(text))
+        else {
+            continue;
+        };
+        if x + width > inner.right() {
+            break;
+        }
+        let eighths =
+            u128::from(column.value) * u128::from(bars_height) * EIGHTHS_PER_CELL / u128::from(max);
+        let (y, style) = match eighths {
+            EIGHTHS_PER_CELL.. => (bottom, styles.important.add_modifier(Modifier::REVERSED)),
+            1.. if bars_height > 1 => {
+                // A partly filled cell would leave a gap between the bar and its text.
+                let bar = block::FULL.repeat(usize::from(width));
+                f.buffer_mut().set_string(x, bottom, bar, styles.important);
+                (bottom - 1, styles.base)
+            }
+            _ => (bottom, styles.base),
+        };
+        f.buffer_mut().set_string(x + spare.div_ceil(2), y, &column.text, style);
+    }
 }
 
 fn draw_charts(f: &mut Frame<'_>, area: Rect, stats: &Stats, styles: Styles) {
@@ -260,6 +330,9 @@ fn draw_charts(f: &mut Frame<'_>, area: Rect, stats: &Stats, styles: Styles) {
 
 #[cfg(test)]
 mod tests {
+    use atuin_client::theme::ThemeManager;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
     use rstest::{fixture, rstest};
 
     use super::*;
@@ -297,5 +370,116 @@ mod tests {
         let months = monthly_durations(&stats.duration_over_time);
         assert!(months[0].0 < months[1].0);
         assert_eq!(months[0].1, 1_000_000_000);
+    }
+
+    #[rstest]
+    #[case::inside_a_tall_bar(8, 2000, "2000", 0, true, "2000")]
+    #[case::above_a_short_bar(8, 1000, "1000", 1, false, "████")]
+    #[case::on_the_baseline_without_a_bar(8, 10, " 10 ", 0, false, " 10 ")]
+    #[case::over_the_bar_without_a_row_above(4, 1000, "1000", 0, false, "1000")]
+    fn count_moves_above_a_bar_too_short_to_hold_it(
+        mut stats: HistoryStats,
+        #[case] height: u16,
+        #[case] count: i64,
+        #[case] expected: &str,
+        #[case] rows_up: u16,
+        #[case] reversed: bool,
+        #[case] expected_bottom: &str,
+    ) {
+        stats.exits = vec![(0, 7590), (2, count)];
+        let stats = Stats::from(stats);
+        let mut terminal = Terminal::new(TestBackend::new(50, height)).unwrap();
+        let styles = Styles {
+            base: Style::default(),
+            muted: Style::default(),
+            important: Style::default(),
+        };
+        terminal
+            .draw(|f| {
+                chart(f, f.area(), " Exit codes ".into(), &stats.exits, stats.exit_width, styles);
+            })
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let (x, bottom) = (stats.exit_width + 2, height - 3);
+        let y = bottom - rows_up;
+        let row =
+            |y| -> String { (x..x + stats.exit_width).map(|x| buffer[(x, y)].symbol()).collect() };
+        assert_eq!((row(y).as_str(), row(bottom).as_str()), (expected, expected_bottom));
+        assert_eq!(buffer[(x, y)].modifier.contains(Modifier::REVERSED), reversed);
+    }
+
+    #[rstest]
+    #[case::one_column(7, 2, "  7 ", "  2 ")]
+    #[case::two_columns(10, 12, " 10 ", " 12 ")]
+    #[case::three_columns(759, 130, " 759", " 130")]
+    fn count_lines_up_with_its_exit_code(
+        mut stats: HistoryStats,
+        #[case] count: i64,
+        #[case] exit: i64,
+        #[case] expected_count: &str,
+        #[case] expected_exit: &str,
+    ) {
+        stats.exits = vec![(0, 759_000), (exit, count)];
+        let stats = Stats::from(stats);
+        let mut terminal = Terminal::new(TestBackend::new(50, 8)).unwrap();
+        let styles = Styles {
+            base: Style::default(),
+            muted: Style::default(),
+            important: Style::default(),
+        };
+        terminal
+            .draw(|f| {
+                chart(f, f.area(), " Exit codes ".into(), &stats.exits, stats.exit_width, styles);
+            })
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let row = |y| -> String {
+            let x = stats.exit_width + 2;
+            (x..x + stats.exit_width).map(|x| buffer[(x, y)].symbol()).collect()
+        };
+        assert_eq!((row(5).as_str(), row(6).as_str()), (expected_count, expected_exit));
+    }
+
+    #[rstest]
+    #[case(vec![], 4)]
+    #[case(vec![(0, 0), (1, -1)], 4)]
+    #[case(vec![(0, 759), (2, 200)], 4)]
+    #[case(vec![(-1, 7), (0, 759)], 7)]
+    #[case(vec![(0, i64::MAX)], 4)]
+    fn exit_width_preserves_label_space(
+        mut stats: HistoryStats,
+        #[case] exits: Vec<(i64, i64)>,
+        #[case] expected: u16,
+    ) {
+        stats.exits = exits;
+        assert_eq!(Stats::from(stats).exit_width, expected);
+    }
+
+    #[rstest]
+    #[case(50, 16, "Exit codes · 4/5 shown")]
+    #[case(80, 24, "Exit codes")]
+    #[case(49, 16, "Known exits only")]
+    #[case(80, 15, "Known exits only")]
+    fn exit_chart_fits_viewport(
+        mut stats: HistoryStats,
+        #[case] width: u16,
+        #[case] height: u16,
+        #[case] expected: &str,
+    ) {
+        stats.exits = vec![(137, 2), (130, 1), (2, 1000), (1, 2000), (0, 7590)];
+        let stats = Stats::from(stats);
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        let mut themes = ThemeManager::builtin_only();
+        let theme = themes.load_theme("(none)");
+        terminal.draw(|f| draw(f, f.area(), &stats, theme)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let text: String = buffer.content.iter().map(ratatui::buffer::Cell::symbol).collect();
+        assert!(text.contains(expected), "{text}");
+        if width >= 50 && height >= 16 {
+            assert!(text.contains("7590"));
+            assert!(text.contains("2000"));
+        } else {
+            assert!(!text.contains("Exit codes"));
+        }
     }
 }
