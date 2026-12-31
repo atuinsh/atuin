@@ -345,7 +345,7 @@ pub struct State {
     pub rebuilding: Option<Rebuilding>,
     pub now: Box<dyn Fn() -> Timestamp + Send>,
     /// Puts text on the clipboard.
-    pub copy_to_clipboard: fn(&str) -> Result<(), CopyError>,
+    pub copy_to_clipboard: Box<dyn FnMut(&str) -> Result<(), CopyError> + Send>,
 }
 
 /// Drawn bottom-up (index 0 at the bottom), each root's forks go before it, last first, so they
@@ -368,6 +368,7 @@ impl State {
         let mut input = Cursor::from(query.to_owned());
         input.end();
 
+        let mut clipboard = Clipboard::from_env();
         let mut state = Self {
             input,
             invert: settings.invert,
@@ -426,7 +427,7 @@ impl State {
             } else {
                 Box::new(Timestamp::now)
             },
-            copy_to_clipboard: |text| Clipboard::from_env().copy(text),
+            copy_to_clipboard: Box::new(move |text| clipboard.copy(text)),
         };
         state.set_initial_mode(sessions.filter_mode);
         state

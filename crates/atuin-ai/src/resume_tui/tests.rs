@@ -31,7 +31,7 @@ async fn loaded(settings: &Settings, query: &str, tab: usize) -> State {
     let resumer = FakeResumer::default();
     let mut state = State::new(settings, fake::context(), "");
     state.now = Box::new(fake::now);
-    state.copy_to_clipboard = |_| Ok(());
+    state.copy_to_clipboard = Box::new(|_| Ok(()));
     state.input = Cursor::from(query.to_owned());
     state.input.end();
     while let Some((generation, filter)) = state.next_search() {

@@ -7,12 +7,14 @@ use std::fmt::{self, Display};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead as _, BufReader, Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use atuin_common::executable::resolve_in_dirs;
 use atuin_common::os::clipboard::{Clipboard, CopyError};
 use atuin_common::path::PathBufExt as _;
 use atuin_common::shell::Shell;
 use atuin_common::{quote, secrets};
+use parking_lot::Mutex;
 
 use super::facts::typo::Typo;
 use super::player::script::Action;
@@ -278,11 +280,17 @@ pub fn is_in_path(name: &str, search_path: &OsStr) -> bool {
 }
 
 /// Whether the film's actions change the viewer's files and clipboard.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone)]
 pub enum Effects {
-    Real,
+    Real(Arc<Mutex<Clipboard>>),
     /// Every action changes nothing and succeeds, as a demo's actions do.
     Simulated,
+}
+
+impl Effects {
+    pub fn real() -> Self {
+        Self::Real(Arc::new(Mutex::new(Clipboard::from_env())))
+    }
 }
 
 /// How an action that succeeded went.
@@ -305,16 +313,16 @@ pub enum ActionError {
 }
 
 /// Performs `action`, or with [`Effects::Simulated`], succeeds without changing anything.
-pub fn perform(action: &Action, effects: Effects) -> Result<Performed, ActionError> {
+pub fn perform(action: &Action, effects: &Effects) -> Result<Performed, ActionError> {
     match effects {
         Effects::Simulated => Ok(Performed::Simulated),
-        Effects::Real => match action {
+        Effects::Real(clipboard) => match action {
             Action::AppendLine { path, line } => Ok(match append_line(path, line)? {
                 Appended::Added => Performed::Done,
                 Appended::AlreadyThere => Performed::AlreadyThere,
             }),
             Action::Copy(text) => {
-                Clipboard::from_env().copy(text)?;
+                clipboard.lock().copy(text)?;
                 Ok(Performed::Done)
             }
         },
@@ -689,8 +697,9 @@ mod tests {
             path: path.clone(),
             line: LINE.to_owned(),
         };
-        assert!(matches!(perform(&append, Effects::Real), Ok(Performed::Done)));
-        assert!(matches!(perform(&append, Effects::Real), Ok(Performed::AlreadyThere)));
+        let effects = Effects::real();
+        assert!(matches!(perform(&append, &effects), Ok(Performed::Done)));
+        assert!(matches!(perform(&append, &effects), Ok(Performed::AlreadyThere)));
         assert_eq!(fs::read_to_string(&path).unwrap(), MARKED);
     }
 
@@ -701,11 +710,11 @@ mod tests {
             path: path.clone(),
             line: LINE.to_owned(),
         };
-        assert!(matches!(perform(&append, Effects::Simulated), Ok(Performed::Simulated)));
+        assert!(matches!(perform(&append, &Effects::Simulated), Ok(Performed::Simulated)));
         assert!(!path.exists());
 
         let copy = Action::Copy(LINE.to_owned());
-        assert!(matches!(perform(&copy, Effects::Simulated), Ok(Performed::Simulated)));
+        assert!(matches!(perform(&copy, &Effects::Simulated), Ok(Performed::Simulated)));
     }
 
     /// A file in the place of the rc file's directory fails the write, even for `root`.
@@ -717,7 +726,7 @@ mod tests {
             path: blocker.join("fish/config.fish"),
             line: LINE.to_owned(),
         };
-        assert!(matches!(perform(&append, Effects::Real), Err(ActionError::Write(_))));
+        assert!(matches!(perform(&append, &Effects::real()), Err(ActionError::Write(_))));
         assert_eq!(fs::read_to_string(&blocker).unwrap(), "");
     }
 }

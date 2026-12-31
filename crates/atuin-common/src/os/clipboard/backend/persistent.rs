@@ -1,9 +1,32 @@
 use std::error::Error;
+use std::io;
+use std::process::Command;
 
 use super::Backend;
-use crate::os::clipboard::persistent::Client;
+use crate::os::clipboard::persistent::{Client, ClientError};
+use crate::os::unix::process::CommandExt as _;
 
-pub struct Persistent;
+#[derive(Default)]
+pub struct Persistent {
+    client: Option<Client>,
+}
+
+impl Persistent {
+    fn get_or_start(&mut self) -> Result<&mut Client, ClientError> {
+        let client = match self.client.take_if(Client::is_running) {
+            Some(client) => client,
+            None => Client::start(Self::command().map_err(ClientError::Start)?)?,
+        };
+
+        Ok(self.client.insert(client))
+    }
+
+    fn command() -> io::Result<Command> {
+        let mut command = Command::current_exe()?;
+        command.args(["__internal", "persist-clipboard"]);
+        Ok(command)
+    }
+}
 
 impl Backend for Persistent {
     fn name(&self) -> &'static str {
@@ -11,6 +34,6 @@ impl Backend for Persistent {
     }
 
     fn copy(&mut self, text: &str) -> Result<(), Box<dyn Error + Send + Sync>> {
-        Ok(Client::get_or_start()?.copy(text)?)
+        Ok(self.get_or_start()?.copy(text)?)
     }
 }

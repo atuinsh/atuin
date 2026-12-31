@@ -103,8 +103,8 @@ async fn run_on(
 
     let opening = move |logo| intro(number, logo);
     let effects = effects(demo);
-    let build = |facts: &Facts| feature(facts, &env, effects);
-    let perform = |action: &Action| perform_action(action, effects, &env);
+    let build = |facts: &Facts| feature(facts, &env, effects.clone());
+    let perform = |action: &Action| perform_action(action, &effects, &env);
     let facts: sidecar::LoadFacts<'_> = Box::pin(facts);
     let terminals = match mode {
         Mode::Auto => Terminals::Proven,
@@ -184,16 +184,16 @@ fn check_explain_quotes() -> Result<()> {
 /// What the film's actions do when the viewer picks them.
 ///
 /// A demo plays on synthetic facts, so its actions change nothing.
-const fn effects(demo: Option<DemoProfile>) -> Effects {
+fn effects(demo: Option<DemoProfile>) -> Effects {
     match demo {
         Some(_) => Effects::Simulated,
-        None => Effects::Real,
+        None => Effects::real(),
     }
 }
 
 /// Performs an action that the viewer picked, and returns the line that tells the viewer how it
 /// went.
-fn perform_action(action: &Action, effects: Effects, env: &SceneEnv) -> Prose {
+fn perform_action(action: &Action, effects: &Effects, env: &SceneEnv) -> Prose {
     mistakes::report(action, &alias::perform(action, effects), env.home.as_deref())
 }
 
@@ -297,7 +297,7 @@ impl FinalCard for FilmCard {
     }
 
     fn copy(&self) -> Result<()> {
-        alias::perform(&Action::Copy(self.card.text().to_string()), self.effects)?;
+        alias::perform(&Action::Copy(self.card.text().to_string()), &self.effects)?;
         Ok(())
     }
 }
@@ -560,7 +560,7 @@ mod tests {
         let env = env(&home);
         let action = add_alias(year, &env);
 
-        let report = perform_action(&action, effects(Some(DemoProfile::Typical)), &env);
+        let report = perform_action(&action, &effects(Some(DemoProfile::Typical)), &env);
         assert_eq!(
             unix_separators(&report.to_string()),
             "Added to ~/.config/fish/config.fish. New shells will pick it up.\nThis is a demo, so \
@@ -579,7 +579,7 @@ mod tests {
         fs::write(&rc, "set -gx EDITOR vim").unwrap();
         let action = add_alias(year, &env);
 
-        let report = perform_action(&action, effects(None), &env);
+        let report = perform_action(&action, &effects(None), &env);
         assert_eq!(
             unix_separators(&report.to_string()),
             "Added to ~/.config/fish/config.fish. New shells will pick it up."
@@ -598,7 +598,7 @@ mod tests {
         fs::create_dir_all(home.path().join(".config/fish/config.fish")).unwrap();
         let action = add_alias(year, &env);
 
-        let report = unix_separators(&perform_action(&action, effects(None), &env).to_string());
+        let report = unix_separators(&perform_action(&action, &effects(None), &env).to_string());
         assert!(report.starts_with("Couldn't write ~/.config/fish/config.fish: "), "{report}");
     }
 

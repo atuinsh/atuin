@@ -15,7 +15,7 @@ pub use self::persistent::Persistent;
 pub use self::tmux::Tmux;
 
 /// An implementation of a clipboard backend.
-pub trait Backend {
+pub trait Backend: Send {
     /// The name of this backend.
     ///
     /// Useful for logs.

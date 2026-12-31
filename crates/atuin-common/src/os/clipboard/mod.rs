@@ -28,7 +28,7 @@ impl Clipboard {
         // server would also keep the SSH session open until another app takes the clipboard.
         if env::var_os("SSH_CONNECTION").is_none() {
             #[cfg(target_os = "linux")]
-            preferred.push(Box::new(Persistent));
+            preferred.push(Box::new(Persistent::default()));
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             match Arboard::new() {
                 Ok(arboard) => preferred.push(Box::new(arboard)),
@@ -57,7 +57,7 @@ impl Clipboard {
 
 #[cfg(test)]
 mod tests {
-    use std::rc::Rc;
+    use std::sync::Arc;
 
     use parking_lot::Mutex;
     use rstest::{fixture, rstest};
@@ -67,7 +67,7 @@ mod tests {
     const SSH: Option<&str> = Some("192.0.2.1 50000 192.0.2.2 22");
     const TMUX: Option<&str> = Some("/tmp/tmux-1000/default,1234,0");
 
-    type Calls = Rc<Mutex<Vec<&'static str>>>;
+    type Calls = Arc<Mutex<Vec<&'static str>>>;
 
     #[fixture]
     fn calls() -> Calls {
@@ -91,7 +91,7 @@ mod tests {
             Box::new(Self {
                 name,
                 outcome,
-                calls: Rc::clone(calls),
+                calls: Arc::clone(calls),
             })
         }
     }

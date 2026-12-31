@@ -17,11 +17,31 @@ pub trait CommandExt {
     /// Make the child process not inherit any file descriptors except the standard streams, like
     /// Python's `close_fds`.
     fn close_fds(&mut self) -> &mut Self;
+
+    fn current_exe() -> std::io::Result<Self>
+    where
+        Self: Sized;
 }
 
 impl CommandExt for std::process::Command {
     fn close_fds(&mut self) -> &mut Self {
         close_fds::close_fds(self)
+    }
+
+    fn current_exe() -> std::io::Result<Self> {
+        use std::os::unix::process::CommandExt as _;
+
+        const SELF_EXE: &str = "/proc/self/exe";
+
+        let exe = crate::os::process::current_exe()?;
+        if !std::fs::exists(SELF_EXE).unwrap_or(false) {
+            return Ok(Self::new(exe));
+        }
+
+        let mut command = Self::new(SELF_EXE);
+        // The process tree shows the child as `atuin`.
+        command.arg0(exe);
+        Ok(command)
     }
 }
 

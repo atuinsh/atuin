@@ -44,7 +44,6 @@ impl Server {
     }
 
     pub fn run(mut self) -> ! {
-        // In a session of its own, the server outlives the terminal that it was started from.
         let _ = rustix::process::setsid();
 
         if let Err(err) = self.serve_client() {
@@ -111,6 +110,7 @@ impl Server {
     fn connect_to_wayland() -> Option<UnixStream> {
         let display = env::var_nonempty("WAYLAND_DISPLAY")?;
         let runtime_dir = PathBuf::from(env::var_nonempty("XDG_RUNTIME_DIR").unwrap_or_default());
+
         UnixStream::connect(runtime_dir.joined(display)).ok()
     }
 }
