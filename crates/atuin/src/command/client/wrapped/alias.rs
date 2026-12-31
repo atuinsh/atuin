@@ -14,7 +14,7 @@ use atuin_common::os::clipboard::{Clipboard, CopyError};
 use atuin_common::path::PathBufExt as _;
 use atuin_common::shell::Shell;
 use atuin_common::{quote, secrets};
-use parking_lot::Mutex;
+use tokio::sync::Mutex;
 
 use super::facts::typo::Typo;
 use super::player::script::Action;
@@ -313,7 +313,7 @@ pub enum ActionError {
 }
 
 /// Performs `action`, or with [`Effects::Simulated`], succeeds without changing anything.
-pub fn perform(action: &Action, effects: &Effects) -> Result<Performed, ActionError> {
+pub async fn perform(action: &Action, effects: &Effects) -> Result<Performed, ActionError> {
     match effects {
         Effects::Simulated => Ok(Performed::Simulated),
         Effects::Real(clipboard) => match action {
@@ -322,7 +322,7 @@ pub fn perform(action: &Action, effects: &Effects) -> Result<Performed, ActionEr
                 Appended::AlreadyThere => Performed::AlreadyThere,
             }),
             Action::Copy(text) => {
-                clipboard.lock().copy(text)?;
+                clipboard.lock().await.copy(text).await?;
                 Ok(Performed::Done)
             }
         },
@@ -692,55 +692,59 @@ mod tests {
 
     /// Performing the same append twice writes the alias once, and says so the second time.
     #[rstest]
-    fn real_append_twice_writes_once(dir: TempDir) {
+    #[tokio::test]
+    async fn real_append_twice_writes_once(dir: TempDir) {
         let path = dir.path().join(".zshrc");
         let append = Action::AppendLine {
             path: path.clone(),
             line: LINE.to_owned(),
         };
         let effects = Effects::real();
-        assert!(matches!(perform(&append, &effects), Ok(Performed::Done)));
-        assert!(matches!(perform(&append, &effects), Ok(Performed::AlreadyThere)));
+        assert!(matches!(perform(&append, &effects).await, Ok(Performed::Done)));
+        assert!(matches!(perform(&append, &effects).await, Ok(Performed::AlreadyThere)));
         assert_eq!(fs::read_to_string(&path).unwrap(), MARKED);
     }
 
     #[rstest]
-    fn a_real_copy_puts_the_text_on_the_clipboard() {
+    #[tokio::test]
+    async fn a_real_copy_puts_the_text_on_the_clipboard() {
         let (sender, copied) = mpsc::channel();
         let clipboard =
             Clipboard::from_env().with_mock(move |text| Ok(sender.send(text.to_owned())?));
         let copy = Action::Copy(LINE.to_owned());
 
-        let performed = perform(&copy, &Effects::Real(Arc::new(Mutex::new(clipboard))));
+        let performed = perform(&copy, &Effects::Real(Arc::new(Mutex::new(clipboard)))).await;
 
         assert!(matches!(performed, Ok(Performed::Done)));
         assert_eq!(copied.try_recv().unwrap(), LINE);
     }
 
     #[rstest]
-    fn simulated_actions_change_nothing(dir: TempDir) {
+    #[tokio::test]
+    async fn simulated_actions_change_nothing(dir: TempDir) {
         let path = dir.path().join(".zshrc");
         let append = Action::AppendLine {
             path: path.clone(),
             line: LINE.to_owned(),
         };
-        assert!(matches!(perform(&append, &Effects::Simulated), Ok(Performed::Simulated)));
+        assert!(matches!(perform(&append, &Effects::Simulated).await, Ok(Performed::Simulated)));
         assert!(!path.exists());
 
         let copy = Action::Copy(LINE.to_owned());
-        assert!(matches!(perform(&copy, &Effects::Simulated), Ok(Performed::Simulated)));
+        assert!(matches!(perform(&copy, &Effects::Simulated).await, Ok(Performed::Simulated)));
     }
 
     /// A file in the place of the rc file's directory fails the write, even for `root`.
     #[rstest]
-    fn real_append_reports_a_write_error(dir: TempDir) {
+    #[tokio::test]
+    async fn real_append_reports_a_write_error(dir: TempDir) {
         let blocker = dir.path().join(".config");
         fs::write(&blocker, "").unwrap();
         let append = Action::AppendLine {
             path: blocker.join("fish/config.fish"),
             line: LINE.to_owned(),
         };
-        assert!(matches!(perform(&append, &Effects::real()), Err(ActionError::Write(_))));
+        assert!(matches!(perform(&append, &Effects::real()).await, Err(ActionError::Write(_))));
         assert_eq!(fs::read_to_string(&blocker).unwrap(), "");
     }
 }

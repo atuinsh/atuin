@@ -2,11 +2,13 @@ use std::future::{self, Future};
 use std::io::{self, IsTerminal as _, Write as _};
 use std::sync::Arc;
 
+use async_trait::async_trait;
 use atuin_client::database::Sqlite;
 use atuin_client::settings::Settings;
 use atuin_common::logs::LogConfig;
 use atuin_wrapped_film::Terminals;
 use eyre::{Result, ensure};
+use futures_util::FutureExt as _;
 use futures_util::future::Either;
 use jiff::Timestamp;
 use ratatui::buffer::Buffer;
@@ -104,7 +106,7 @@ async fn run_on(
     let opening = move |logo| intro(number, logo);
     let effects = effects(demo);
     let build = |facts: &Facts| feature(facts, &env, effects.clone());
-    let perform = |action: &Action| perform_action(action, &effects, &env);
+    let perform = |action: Action| perform_action(action, &effects, &env).boxed();
     let facts: sidecar::LoadFacts<'_> = Box::pin(facts);
     let terminals = match mode {
         Mode::Auto => Terminals::Proven,
@@ -193,8 +195,9 @@ fn effects(demo: Option<DemoProfile>) -> Effects {
 
 /// Performs an action that the viewer picked, and returns the line that tells the viewer how it
 /// went.
-fn perform_action(action: &Action, effects: &Effects, env: &SceneEnv) -> Prose {
-    mistakes::report(action, &alias::perform(action, effects), env.home.as_deref())
+async fn perform_action(action: Action, effects: &Effects, env: &SceneEnv) -> Prose {
+    let performed = alias::perform(&action, effects).await;
+    mistakes::report(&action, &performed, env.home.as_deref())
 }
 
 /// The logging for `atuin wrapped`, which keeps log lines off the screen while the film plays.
@@ -291,13 +294,14 @@ struct FilmCard {
     effects: Effects,
 }
 
+#[async_trait]
 impl FinalCard for FilmCard {
     fn draw(&self, logo: Option<&mut Logo>, palette: &Palette, area: Rect, buf: &mut Buffer) {
         self.card.draw(logo, palette, area, buf);
     }
 
-    fn copy(&self) -> Result<()> {
-        alias::perform(&Action::Copy(self.card.text().to_string()), &self.effects)?;
+    async fn copy(&self) -> Result<()> {
+        alias::perform(&Action::Copy(self.card.text().to_string()), &self.effects).await?;
         Ok(())
     }
 }
@@ -520,10 +524,11 @@ mod tests {
 
     /// A demo's card reports a copy without putting anything on the clipboard.
     #[rstest]
-    fn demo_card_copies_nothing(year: WrappedYear, home: TempDir) {
+    #[tokio::test]
+    async fn demo_card_copies_nothing(year: WrappedYear, home: TempDir) {
         let facts = DemoProfile::Typical.facts(year);
         let card = feature(&facts, &env(&home), Effects::Simulated).card;
-        assert!(card.copy().is_ok());
+        assert!(card.copy().await.is_ok());
     }
 
     /// When stdout isn't a terminal, `atuin wrapped` prints the card's text version.
@@ -556,11 +561,12 @@ mod tests {
     /// Picking "Add to ~/.config/fish/config.fish" in a demo reports success without writing any
     /// file.
     #[rstest]
-    fn demo_alias_writes_nothing(year: WrappedYear, home: TempDir) {
+    #[tokio::test]
+    async fn demo_alias_writes_nothing(year: WrappedYear, home: TempDir) {
         let env = env(&home);
         let action = add_alias(year, &env);
 
-        let report = perform_action(&action, &effects(Some(DemoProfile::Typical)), &env);
+        let report = perform_action(action, &effects(Some(DemoProfile::Typical)), &env).await;
         assert_eq!(
             unix_separators(&report.to_string()),
             "Added to ~/.config/fish/config.fish. New shells will pick it up.\nThis is a demo, so \
@@ -572,14 +578,15 @@ mod tests {
     /// Picking "Add to ~/.config/fish/config.fish" on the viewer's own history appends the alias
     /// to `config.fish`.
     #[rstest]
-    fn own_alias_appends_to_the_rc_file(year: WrappedYear, home: TempDir) {
+    #[tokio::test]
+    async fn own_alias_appends_to_the_rc_file(year: WrappedYear, home: TempDir) {
         let env = env(&home);
         let rc = home.path().join(".config/fish/config.fish");
         fs::create_dir_all(rc.parent().unwrap()).unwrap();
         fs::write(&rc, "set -gx EDITOR vim").unwrap();
         let action = add_alias(year, &env);
 
-        let report = perform_action(&action, &effects(None), &env);
+        let report = perform_action(action, &effects(None), &env).await;
         assert_eq!(
             unix_separators(&report.to_string()),
             "Added to ~/.config/fish/config.fish. New shells will pick it up."
@@ -592,13 +599,15 @@ mod tests {
 
     /// A write error shows in the scene.
     #[rstest]
-    fn own_alias_reports_a_write_error(year: WrappedYear, home: TempDir) {
+    #[tokio::test]
+    async fn own_alias_reports_a_write_error(year: WrappedYear, home: TempDir) {
         let env = env(&home);
         // A directory in the place of the rc file can't be appended to, even by `root`.
         fs::create_dir_all(home.path().join(".config/fish/config.fish")).unwrap();
         let action = add_alias(year, &env);
 
-        let report = unix_separators(&perform_action(&action, &effects(None), &env).to_string());
+        let report =
+            unix_separators(&perform_action(action, &effects(None), &env).await.to_string());
         assert!(report.starts_with("Couldn't write ~/.config/fish/config.fish: "), "{report}");
     }
 

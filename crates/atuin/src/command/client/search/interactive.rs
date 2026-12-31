@@ -2440,7 +2440,7 @@ pub async fn history(
                 None
             };
             if let Some(cmd) = cmd
-                && let Err(e) = Clipboard::from_env().copy(&cmd)
+                && let Err(e) = Clipboard::from_env().copy(&cmd).await
             {
                 tracing::warn!(?e, "failed to copy to clipboard");
             }

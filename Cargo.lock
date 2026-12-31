@@ -515,6 +515,7 @@ version = "18.30.0"
 dependencies = [
  "arboard",
  "async-stream",
+ "async-trait",
  "base64 0.23.1",
  "bytes",
  "bytesize",

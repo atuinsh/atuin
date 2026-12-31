@@ -54,6 +54,22 @@ pub fn current_exe_name() -> Option<String> {
     Some(exe.file_name()?.to_string_lossy().into_owned())
 }
 
+/// The path of the executable that a process is running.
+///
+/// Returns `None` when the process cannot be inspected, or on non-Unix platforms.
+#[must_use]
+pub fn exe(pid: u32) -> Option<PathBuf> {
+    #[cfg(unix)]
+    {
+        unix::process::exe(unix::process::pid_from_u32(pid)?)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
 /// The path of the executable that the parent of this process is running.
 ///
 /// Returns `None` when the parent process cannot be inspected, or on non-Unix platforms.

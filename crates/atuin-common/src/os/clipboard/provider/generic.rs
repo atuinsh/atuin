@@ -1,10 +1,13 @@
 use std::error::Error;
 
-use super::Backend;
+use async_trait::async_trait;
+
+use super::Provider;
 
 pub struct Generic<F>(pub F);
 
-impl<F> Backend for Generic<F>
+#[async_trait]
+impl<F> Provider for Generic<F>
 where
     F: FnMut(&str) -> Result<(), Box<dyn Error + Send + Sync>> + Send,
 {
@@ -12,7 +15,7 @@ where
         "generic"
     }
 
-    fn copy(&mut self, text: &str) -> Result<(), Box<dyn Error + Send + Sync>> {
+    async fn copy(&mut self, text: &str) -> Result<(), Box<dyn Error + Send + Sync>> {
         (self.0)(text)
     }
 }

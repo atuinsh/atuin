@@ -27,7 +27,7 @@ jsonl = ["io"]
 # Enables `atuin_common::io`.
 io = ["os"]
 # Enables `atuin_common::os`.
-os = ["terminal", "dep:arboard", "dep:libc", "dep:objc2", "dep:objc2-foundation", "dep:objc2-service-management", "dep:rmp-serde", "dep:windows-sys", "dep:wl-clipboard-rs", "dep:x11rb"]
+os = ["rmp-frame", "terminal", "dep:arboard", "dep:async-trait", "dep:libc", "dep:objc2", "dep:objc2-foundation", "dep:objc2-service-management", "dep:windows-sys", "dep:wl-clipboard-rs", "dep:x11rb"]
 # Enables protobuf derives and conversions throughout the crate.
 proto = ["dep:prost"]
 # Adds the prompt hook, which brings recent desktop activity into each prompt, to the plugins that
@@ -50,6 +50,7 @@ unicode = ["dep:unicode-width", "dep:unicode-segmentation"]
 
 [dependencies]
 async-stream = { workspace = true }
+async-trait = { workspace = true, optional = true }
 base64 = { workspace = true }
 bytes = { workspace = true }
 clap = { workspace = true, optional = true }

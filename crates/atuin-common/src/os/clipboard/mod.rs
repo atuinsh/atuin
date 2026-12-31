@@ -1,20 +1,22 @@
-mod backend;
 #[cfg(target_os = "linux")]
 pub mod persistent;
+mod provider;
 
 use std::error::Error;
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
-use self::backend::Arboard;
+use self::provider::Arboard;
 #[cfg(any(test, feature = "test-utils"))]
-use self::backend::Generic;
+use self::provider::Generic;
+use self::provider::Osc52;
 #[cfg(target_os = "linux")]
-use self::backend::Persistent;
-use self::backend::{Backend, Osc52, Tmux};
+use self::provider::Persistent;
+pub use self::provider::Provider;
 use crate::env;
+use crate::termemu::tmux::Tmux;
 
 pub struct Clipboard {
-    priorities: Vec<Box<dyn Backend>>,
+    priorities: Vec<Box<dyn Provider>>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -24,10 +26,10 @@ pub struct CopyError(#[from] Box<dyn Error + Send + Sync>);
 impl Clipboard {
     #[must_use]
     pub fn from_env() -> Self {
-        let mut priorities: Vec<Box<dyn Backend>> = vec![Box::new(Osc52)];
+        let mut priorities: Vec<Box<dyn Provider>> = vec![Box::new(Osc52)];
 
-        if env::var_nonempty("TMUX").is_some() {
-            priorities.push(Box::new(Tmux));
+        if let Some(tmux) = Tmux::find_active() {
+            priorities.push(Box::new(tmux));
         }
 
         if env::var_os("SSH_CONNECTION").is_none() {
@@ -54,12 +56,12 @@ impl Clipboard {
         self
     }
 
-    pub fn copy(&mut self, text: &str) -> Result<(), CopyError> {
-        for (priority, backend) in self.priorities.iter_mut().enumerate().rev() {
-            match backend.copy(text) {
+    pub async fn copy(&mut self, text: &str) -> Result<(), CopyError> {
+        for (priority, provider) in self.priorities.iter_mut().enumerate().rev() {
+            match provider.copy(text).await {
                 Ok(()) => return Ok(()),
                 Err(err) if priority == 0 => return Err(err.into()),
-                Err(err) => tracing::debug!(?err, backend = backend.name(), "couldn't copy"),
+                Err(err) => tracing::debug!(?err, provider = provider.name(), "couldn't copy"),
             }
         }
 
@@ -94,7 +96,7 @@ mod tests {
     }
 
     impl Outcome {
-        fn backend(self, name: &'static str, calls: &Calls) -> Box<dyn Backend> {
+        fn provider(self, name: &'static str, calls: &Calls) -> Box<dyn Provider> {
             let calls = Arc::clone(calls);
             Box::new(Generic(move |text: &str| {
                 assert_eq!(text, "text");
@@ -113,13 +115,17 @@ mod tests {
     #[case::with_an_empty_tmux_variable(None, Some(""), true, false)]
     #[case::over_ssh(SSH, None, false, false)]
     #[case::over_ssh_in_tmux(SSH, TMUX, false, true)]
-    fn the_environment_decides_which_backends_apply(
+    fn the_environment_decides_which_providers_apply(
         #[case] ssh_connection: Option<&str>,
         #[case] tmux: Option<&str>,
         #[case] uses_system: bool,
         #[case] uses_tmux: bool,
     ) {
         let env = env::MockEnv::install();
+        #[cfg(unix)]
+        let program = crate::test_utils::FakeProgram::new("tmux", "");
+        #[cfg(unix)]
+        env.set("PATH", program.dir());
         for (name, value) in [("SSH_CONNECTION", ssh_connection), ("TMUX", tmux)] {
             if let Some(value) = value {
                 env.set(name, value);
@@ -136,10 +142,10 @@ mod tests {
             None
         };
         let expected: Vec<_> = iter::once("OSC 52")
-            .chain(uses_tmux.then_some("tmux"))
+            .chain((uses_tmux && cfg!(unix)).then_some("tmux"))
             .chain(system.filter(|_| uses_system))
             .collect();
-        let names: Vec<_> = clipboard.priorities.iter().map(|backend| backend.name()).collect();
+        let names: Vec<_> = clipboard.priorities.iter().map(|provider| provider.name()).collect();
         assert_eq!(names, expected);
     }
 
@@ -151,7 +157,8 @@ mod tests {
         &["first", "second", "fallback"]
     )]
     #[case::there_is_only_the_fallback(&[], &["fallback"])]
-    fn a_copy_stops_at_the_first_backend_that_works(
+    #[tokio::test]
+    async fn a_copy_stops_at_the_first_provider_that_works(
         calls: Calls,
         #[case] outcomes: &[Outcome],
         #[case] expected: &[&str],
@@ -159,39 +166,41 @@ mod tests {
         let preferred = ["first", "second"]
             .into_iter()
             .zip(outcomes)
-            .map(|(name, &outcome)| outcome.backend(name, &calls));
-        let fallback = Outcome::Works.backend("fallback", &calls);
+            .map(|(name, &outcome)| outcome.provider(name, &calls));
+        let fallback = Outcome::Works.provider("fallback", &calls);
         let mut clipboard = Clipboard {
             priorities: iter::once(fallback).chain(preferred.rev()).collect(),
         };
 
-        clipboard.copy("text").unwrap();
+        clipboard.copy("text").await.unwrap();
 
         assert_eq!(*calls.lock(), expected);
     }
 
     #[rstest]
-    fn a_mock_gets_the_text_before_the_other_backends(calls: Calls) {
+    #[tokio::test]
+    async fn a_mock_gets_the_text_before_the_other_providers(calls: Calls) {
         let (sender, copied) = mpsc::channel();
         let mut clipboard = Clipboard {
-            priorities: vec![Outcome::Works.backend("fallback", &calls)],
+            priorities: vec![Outcome::Works.provider("fallback", &calls)],
         }
         .with_mock(move |text| Ok(sender.send(text.to_owned())?));
 
-        clipboard.copy("text").unwrap();
+        clipboard.copy("text").await.unwrap();
 
         assert_eq!(copied.try_recv().unwrap(), "text");
         assert!(calls.lock().is_empty());
     }
 
     #[rstest]
-    fn when_every_backend_fails_the_error_is_the_fallbacks(calls: Calls) {
+    #[tokio::test]
+    async fn when_every_provider_fails_the_error_is_the_fallbacks(calls: Calls) {
         let mut clipboard = Clipboard {
             priorities: vec![
-                Outcome::Fails.backend("fallback", &calls),
-                Outcome::Fails.backend("first", &calls),
+                Outcome::Fails.provider("fallback", &calls),
+                Outcome::Fails.provider("first", &calls),
             ],
         };
-        assert_eq!(clipboard.copy("text").unwrap_err().to_string(), "fallback");
+        assert_eq!(clipboard.copy("text").await.unwrap_err().to_string(), "fallback");
     }
 }

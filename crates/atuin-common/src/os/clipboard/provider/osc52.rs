@@ -1,7 +1,9 @@
 use std::error::Error;
 use std::io::{self, Write};
 
-use super::Backend;
+use async_trait::async_trait;
+
+use super::Provider;
 use crate::terminal::Writer;
 
 /// Clipboard implementation via OSC52.
@@ -13,12 +15,13 @@ pub struct Osc52;
 #[error("couldn't write to the terminal")]
 struct Osc52Error(#[from] io::Error);
 
-impl Backend for Osc52 {
+#[async_trait]
+impl Provider for Osc52 {
     fn name(&self) -> &'static str {
         "OSC 52"
     }
 
-    fn copy(&mut self, text: &str) -> Result<(), Box<dyn Error + Send + Sync>> {
+    async fn copy(&mut self, text: &str) -> Result<(), Box<dyn Error + Send + Sync>> {
         let base64 = base64::display::Base64Display::new(
             text.as_bytes(),
             &base64::engine::general_purpose::STANDARD,

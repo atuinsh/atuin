@@ -7,6 +7,7 @@ use x11rb::connection::Connection as _;
 
 use super::Answer;
 use crate::env;
+use crate::rmp::frame::{FrameError, encode_frame};
 
 pub struct Server {
     clipboard: arboard::Clipboard,
@@ -20,13 +21,16 @@ pub enum ServerError {
     #[error(transparent)]
     Decode(#[from] rmp_serde::decode::Error),
     #[error(transparent)]
-    Encode(#[from] rmp_serde::encode::Error),
+    Encode(#[from] FrameError),
 }
 
 impl Answer {
     pub fn send(&self) -> Result<(), ServerError> {
+        let mut answer = Vec::new();
+        encode_frame(self, &mut answer)?;
+
         let mut stdout = io::stdout();
-        rmp_serde::encode::write(&mut stdout, self)?;
+        stdout.write_all(&answer)?;
         stdout.flush()?;
 
         Ok(())

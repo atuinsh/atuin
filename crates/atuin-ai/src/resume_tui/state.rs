@@ -345,6 +345,8 @@ pub struct State {
     pub rebuilding: Option<Rebuilding>,
     pub now: Box<dyn Fn() -> Timestamp + Send>,
     pub clipboard: Clipboard,
+    /// A line to put on the clipboard before the next frame.
+    pub copying: Option<String>,
 }
 
 /// Drawn bottom-up (index 0 at the bottom), each root's forks go before it, last first, so they
@@ -426,6 +428,7 @@ impl State {
                 Box::new(Timestamp::now)
             },
             clipboard: Clipboard::from_env(),
+            copying: None,
         };
         state.set_initial_mode(sessions.filter_mode);
         state

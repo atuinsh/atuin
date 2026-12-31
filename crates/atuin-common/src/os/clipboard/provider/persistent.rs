@@ -2,7 +2,9 @@ use std::error::Error;
 use std::io;
 use std::process::Command;
 
-use super::Backend;
+use async_trait::async_trait;
+
+use super::Provider;
 use crate::os::clipboard::persistent::{Client, ClientError};
 use crate::os::unix::process::CommandExt as _;
 
@@ -28,12 +30,13 @@ impl Persistent {
     }
 }
 
-impl Backend for Persistent {
+#[async_trait]
+impl Provider for Persistent {
     fn name(&self) -> &'static str {
         "persistent"
     }
 
-    fn copy(&mut self, text: &str) -> Result<(), Box<dyn Error + Send + Sync>> {
-        Ok(self.get_or_start()?.copy(text)?)
+    async fn copy(&mut self, text: &str) -> Result<(), Box<dyn Error + Send + Sync>> {
+        Ok(self.get_or_start()?.copy(text).await?)
     }
 }

@@ -1321,7 +1321,7 @@ async fn the_chooser_opens_when_there_is_a_choice() {
     use std::sync::Arc;
 
     use super::state::Pending;
-    use super::{Outcome, accept, worker};
+    use super::{Outcome, accept, finish_copy, worker};
 
     let mut s = settings();
     s.threads.filter_mode = Some(atuin_client::settings::AiSessionFilterMode::Global);
@@ -1347,6 +1347,7 @@ async fn the_chooser_opens_when_there_is_a_choice() {
         Clipboard::from_env().with_mock(move |text| Ok(sender.send(text.to_owned())?));
     let outcome = accept(&mut state, Pending::Copy, resumer.as_ref(), &requests, true);
     assert_eq!(outcome, None);
+    finish_copy(&mut state).await;
     assert!(state.chooser.is_none());
     let (status, _) = state.status.as_ref().expect("says that it copied");
     assert_eq!(*status, format!("copied: {}", copied.try_recv().unwrap()));
