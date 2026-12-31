@@ -1296,10 +1296,8 @@ impl State {
 
         match self.tab_index {
             0 => {
-                let history_highlighter = HistoryHighlighter {
-                    engine: &self.engine,
-                    search_input: self.search.input.as_str(),
-                };
+                let history_highlighter =
+                    HistoryHighlighter::new(&self.engine, self.search.input.as_str());
                 let tz = settings.timezone.time_zone();
                 let results_list = Self::build_results_list(
                     style,

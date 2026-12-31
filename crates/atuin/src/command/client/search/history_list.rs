@@ -18,17 +18,24 @@ use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::widgets::{Block, StatefulWidget, Widget};
 
-use super::engines::{AnySearchEngine, SearchEngine};
+use super::engines::{AnySearchEngine, Highlighter, SearchEngine as _};
 use super::syntax;
 
 pub struct HistoryHighlighter<'a> {
-    pub engine: &'a AnySearchEngine,
-    pub search_input: &'a str,
+    search_input: &'a str,
+    highlighter: Highlighter<'a>,
 }
 
-impl HistoryHighlighter<'_> {
-    pub fn get_highlight_indices(&self, command: &str) -> Vec<usize> {
-        self.engine.get_highlight_indices(command, self.search_input)
+impl<'a> HistoryHighlighter<'a> {
+    pub fn new(engine: &AnySearchEngine, search_input: &'a str) -> Self {
+        Self {
+            search_input,
+            highlighter: engine.highlighter(search_input),
+        }
+    }
+
+    pub fn get_highlight_indices(&mut self, command: &str) -> Vec<usize> {
+        (self.highlighter)(command)
     }
 }
 
@@ -428,27 +435,40 @@ impl DrawState<'_> {
         let ellipsized =
             normalized.ellipsize(Measure::Columns(avail), Pos::Middle, Indicator::UNICODE);
         let display = ellipsized.to_string();
-        for (i, ch) in display.char_indices() {
-            if self.x > self.list_area.width {
-                return;
-            }
+        let style_at = |i: usize| {
             // Map each output cell back to its source byte and test the existing
             // highlight set; a cell on the spliced ellipsis maps to None and is
             // never highlighted (this is why the "…" is never bolded).
             let source_byte = ellipsized.source_index(i);
             let highlighted = source_byte.is_some_and(|b| highlight_indices.contains(&b));
-            let mut char_style = source_byte
-                .and_then(|b| syntax.get(b))
-                .map_or(style, |&meaning| self.theme.as_style(meaning));
-            if highlighted {
-                if row_highlighted {
-                    char_style = self.theme.as_style(Meaning::AlertWarn);
-                }
-                char_style.attributes.set(style::Attribute::Bold);
+            (source_byte.and_then(|b| syntax.get(b)).copied(), highlighted)
+        };
+
+        let mut chars = display.char_indices().peekable();
+        while let Some((start, ch)) = chars.next() {
+            if self.x > self.list_area.width {
+                return;
+            }
+            let run @ (meaning, highlighted) = style_at(start);
+            let mut end = start + ch.len_utf8();
+            // Draw a run of ASCII in one style with one call. Draw every other character on its
+            // own, because ratatui merges the characters of a grapheme cluster. For example, the
+            // two halves of a flag would become one symbol.
+            while ch.is_ascii()
+                && let Some((i, _)) =
+                    chars.next_if(|&(i, next)| next.is_ascii() && style_at(i) == run)
+            {
+                end = i + 1;
             }
 
-            let mut ch_buf = [0u8; 4];
-            self.draw(ch.encode_utf8(&mut ch_buf), Style::from_crossterm(char_style));
+            let mut run_style = meaning.map_or(style, |meaning| self.theme.as_style(meaning));
+            if highlighted {
+                if row_highlighted {
+                    run_style = self.theme.as_style(Meaning::AlertWarn);
+                }
+                run_style.attributes.set(style::Attribute::Bold);
+            }
+            self.draw(&display[start..end], Style::from_crossterm(run_style));
         }
     }
 
@@ -533,5 +553,166 @@ impl DrawState<'_> {
 
         let w = usize::conv(self.list_area.width - self.x);
         self.x += self.buf.set_stringn(cx, cy, s, w, style).0 - cx;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    use atuin_client::settings::{SearchMode, Settings};
+    use ratatui::style::Color;
+    use rstest::{fixture, rstest};
+
+    use super::super::engines;
+    use super::*;
+
+    /// A theme that colors each meaning with the ANSI value of a letter, for [`cells`] to show.
+    #[fixture]
+    fn theme() -> Theme {
+        let styles = [
+            (Meaning::Base, 'a'),
+            (Meaning::AlertError, 'e'),
+            (Meaning::AlertWarn, 'm'),
+            (Meaning::SyntaxCommand, 'c'),
+            (Meaning::SyntaxFlag, 'f'),
+            (Meaning::SyntaxString, 's'),
+            (Meaning::SyntaxOperator, 'o'),
+        ]
+        .map(|(meaning, letter)| {
+            let style = style::ContentStyle {
+                foreground_color: Some(style::Color::AnsiValue(letter as u8)),
+                ..Default::default()
+            };
+            (meaning, style)
+        });
+        Theme::new("letters".to_owned(), None, HashMap::from(styles))
+    }
+
+    /// The text in row `y` after the indicator, and the style of each cell: the letter from
+    /// [`theme`], in uppercase if the cell is bold, or `.` if nothing styled the cell.
+    fn cells(buf: &Buffer, y: u16) -> (String, String) {
+        (RowLayout::INDICATOR_WIDTH..buf.area.width)
+            .map(|x| {
+                let cell = &buf[(x, y)];
+                let letter = match cell.fg {
+                    Color::Indexed(letter) => char::from(letter),
+                    _ => '.',
+                };
+                let bold = cell.modifier.contains(Modifier::BOLD);
+                (
+                    cell.symbol(),
+                    if bold {
+                        letter.to_ascii_uppercase()
+                    } else {
+                        letter
+                    },
+                )
+            })
+            .unzip()
+    }
+
+    #[rstest]
+    #[case::match_across_syntax_colors(
+        "git log --all|wc",
+        "all|w",
+        18,
+        "git log --all|wc  ",
+        "cccaaaaaffFFFOCc..",
+        "EEEEEEEEEEMMMMME.."
+    )]
+    #[case::control_characters(
+        "ls\t-la\nfoo\u{7}\u{9b}",
+        "foo",
+        20,
+        "ls^I-la^Jfoo^GM-^[  ",
+        "cccccccccCCCcccccc..",
+        "EEEEEEEEEMMMEEEEEE.."
+    )]
+    #[case::wide_characters(
+        "echo 日本 git",
+        "本",
+        14,
+        "echo 日 本  git ",
+        "ccccaa.A.aaaa.",
+        "EEEEEE.M.EEEE."
+    )]
+    #[case::combining_marks(
+        "echo cafe\u{301} e\u{301}x",
+        "fe",
+        14,
+        "echo cafe ex  ",
+        "ccccaaaAAaaa..",
+        "EEEEEEEMMEEE.."
+    )]
+    #[case::match_inside_an_emoji(
+        "echo a👨\u{200d}👩\u{200d}👧b",
+        "👩",
+        14,
+        "echo a👨 👩 👧 b ",
+        "ccccaaa.A.a.a.",
+        "EEEEEEE.M.E.E."
+    )]
+    #[case::emoji_modifier_and_flag(
+        "echo 👍🏽 ❤\u{fe0f} 🇳🇱",
+        "🇱",
+        16,
+        "echo 👍 🏽  ❤ 🇳🇱  ",
+        "ccccaa.a.aaaaA..",
+        "EEEEEE.E.EEEEM.."
+    )]
+    #[case::halfwidth_voiced_mark("echo ｶﾞ", "echo", 8, "echo ｶﾞ ", "CCCCaaa.", "MMMMEEE.")]
+    #[case::emoji_wider_than_measured(
+        "echo 👨\u{200d}👩\u{200d}👧 ab",
+        "ab",
+        10,
+        "echo 👨 👩  ",
+        "ccccaa.a.a",
+        "EEEEEE.E.E"
+    )]
+    #[case::elided_middle(
+        "git commit -m 'hello world'",
+        "world",
+        16,
+        "git comm… world'",
+        "cccaaaaaasSSSSSs",
+        "EEEEEEEEEEMMMMME"
+    )]
+    #[case::elided_wide_characters("日本日本日本", "本", 6, "日 …本  ", "c.aC..", "E.EM..")]
+    #[case::one_column("git status", "git", 1, "…", "a", "E")]
+    #[case::three_columns("git status", "git", 3, "g…s", "Caa", "MEE")]
+    fn draws_each_character_in_its_own_style(
+        theme: Theme,
+        #[case] command: &str,
+        #[case] query: &str,
+        #[case] width: u16,
+        #[case] text: &str,
+        #[case] style: &str,
+        #[case] selected_style: &str,
+    ) {
+        let entry: History =
+            History::import().timestamp(Timestamp::UNIX_EPOCH).command(command).build().into();
+        let history = [entry.clone(), entry];
+        let engine = engines::engine(SearchMode::FullText, &Arc::new(Settings::utc()));
+        let mut buf = Buffer::empty(Rect::new(0, 0, RowLayout::INDICATOR_WIDTH + width, 2));
+
+        HistoryList::new(
+            &history,
+            true,
+            false,
+            &|| Timestamp::UNIX_EPOCH,
+            &TimeZone::UTC,
+            " > ",
+            &theme,
+            HistoryHighlighter::new(&engine, query),
+            false,
+            true,
+            &[UiColumn::new(UiColumnType::Command)],
+        )
+        .render(buf.area, &mut buf, &mut ListState::default());
+
+        assert_eq!(cells(&buf, 0), (text.to_owned(), selected_style.to_owned()));
+        assert_eq!(cells(&buf, 1), (text.to_owned(), style.to_owned()));
     }
 }

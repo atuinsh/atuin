@@ -5,9 +5,9 @@ use atuin_client::history::{History, all_user_author_filter};
 use eyre::Result;
 use norm::Metric;
 use norm::fzf::{FzfParser, FzfV2};
-use tracing::{Level, instrument};
+use tracing::{Level, instrument, span};
 
-use super::{SearchEngine, SearchState};
+use super::{Highlighter, SearchEngine, SearchState};
 
 pub struct Search(pub DbSearchMode);
 
@@ -28,21 +28,23 @@ impl SearchEngine for Search {
         Ok(results)
     }
 
-    #[instrument(skip_all, level = Level::TRACE, name = "db_highlight")]
-    fn get_highlight_indices(&self, command: &str, search_input: &str) -> Vec<usize> {
+    fn highlighter<'q>(&self, search_input: &'q str) -> Highlighter<'q> {
         if self.0 == DbSearchMode::Prefix {
-            return vec![];
+            return Box::new(|_| vec![]);
         } else if self.0 == DbSearchMode::FullText {
-            return get_highlight_indices_fulltext(command, search_input);
+            return Box::new(|command| get_highlight_indices_fulltext(command, search_input));
         }
         let mut fzf = FzfV2::new();
         let mut parser = FzfParser::new();
-        let query = parser.parse(search_input);
-        let mut ranges: Vec<Range<usize>> = Vec::new();
-        let _ = fzf.distance_and_ranges(query, command, &mut ranges);
+        Box::new(move |command| {
+            let _span = span!(Level::TRACE, "db_highlight").entered();
+            let query = parser.parse(search_input);
+            let mut ranges: Vec<Range<usize>> = Vec::new();
+            let _ = fzf.distance_and_ranges(query, command, &mut ranges);
 
-        // convert ranges to all indices
-        ranges.into_iter().flatten().collect()
+            // convert ranges to all indices
+            ranges.into_iter().flatten().collect()
+        })
     }
 }
 
