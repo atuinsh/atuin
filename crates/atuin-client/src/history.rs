@@ -7,7 +7,7 @@ use atuin_common::secrets::contains_secret;
 use atuin_common::string::NonNulStr;
 use atuin_common::time::TimestampExt;
 use atuin_common::utils::{normalize_optional_string, uuid_v7};
-use atuin_domain::record::{CmdOrigin, DecryptedData, UNKNOWN_USER};
+use atuin_domain::record::{CmdOrigin, DecryptedData};
 use easy_cast::Conv;
 use eyre::Result;
 use jiff::Timestamp;
@@ -17,10 +17,12 @@ use uuid::Uuid;
 
 use crate::settings::Settings;
 
+mod borrowed;
 pub(crate) mod builder;
 pub mod capture;
 pub mod store;
 
+pub use borrowed::HistoryRef;
 pub use builder::HistoryImported;
 pub use capture::CommandCapture;
 
@@ -81,6 +83,11 @@ impl AuthorKind {
     #[must_use]
     pub const fn as_u8(self) -> u8 {
         self as u8
+    }
+
+    /// The kind that the database stores as `value`, if this version recognises it.
+    pub(crate) fn from_db(value: i64) -> Option<Self> {
+        u8::try_from(value).ok().and_then(Self::from_repr)
     }
 
     /// The kind stated by the invoking integration's environment (`ATUIN_HISTORY_AUTHOR_KIND`).
@@ -531,22 +538,7 @@ impl History {
     /// the `pi` agent.
     #[must_use]
     pub fn is_agent(&self) -> bool {
-        match self.author_kind {
-            Some(kind) => kind == AuthorKind::Agent,
-            None => {
-                // The username the author would have defaulted to. `CmdOrigin::parse_lenient`
-                // maps a legacy colonless hostname to a placeholder user ("unknown-user"), but
-                // old writers defaulted the author to the whole hostname there — as does the SQL
-                // author filter's user expression — so compare against the host in that case.
-                let user = self.cmd_origin.user();
-                let defaulted = if user.as_ref() == UNKNOWN_USER {
-                    self.cmd_origin.host().into_inner()
-                } else {
-                    user.into_inner()
-                };
-                is_known_agent(&self.author) && self.author != defaulted
-            }
-        }
+        HistoryRef::from(self).is_agent()
     }
 
     /// Serializes a history entry in the V2 format.

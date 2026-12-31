@@ -4,7 +4,9 @@ use std::path::PathBuf;
 use std::str::FromStr;
 use std::time::Duration;
 
+use percent_encoding::{NON_ALPHANUMERIC, percent_encode};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqliteSynchronous};
+use url::form_urlencoded;
 
 use super::compactor::Compactor;
 use super::{Sqlite, SqliteOpenOrCreateError};
@@ -324,7 +326,8 @@ impl<'a> SqliteBuilder<'a> {
             }
         }
 
-        let mut sqlite = Sqlite::connect(opts, self.timeout).await?;
+        let reader_name = self.reader_name(path_str, &opts, mode);
+        let mut sqlite = Sqlite::connect(opts, reader_name, self.timeout).await?;
 
         if matches!(self.journal, Some(Journaling::Wal { .. })) && !is_memory && !read_only {
             let compactor_opts = SqliteConnectOptions::clone(&sqlite.pool().connect_options());
@@ -343,6 +346,35 @@ impl<'a> SqliteBuilder<'a> {
         }
 
         Ok(sqlite)
+    }
+
+    /// The [`Sqlite::reader_name`] of the database that `opts`, parsed from `input`, opens in
+    /// `mode`.
+    fn reader_name(&self, input: &str, opts: &SqliteConnectOptions, mode: Mode) -> String {
+        let filename = opts.get_filename().to_string_lossy();
+
+        // sqlx keeps these options apart from the file name, and it doesn't return them.
+        let mut query = form_urlencoded::Serializer::new(String::new());
+        if self.is_memory() {
+            query.append_pair("mode", "memory").append_pair("cache", "shared");
+        }
+        if mode == Mode::Immutable {
+            query.append_pair("immutable", "true");
+        }
+        let params = input.split_once('?').map_or("", |(_, params)| params);
+        query.extend_pairs(
+            form_urlencoded::parse(params.as_bytes()).filter(|(key, _)| key == "vfs"),
+        );
+        let query = query.finish();
+
+        // SQLite takes parameters only in a URI. sqlx already names an in-memory database by one.
+        if query.is_empty() {
+            filename.into_owned()
+        } else if filename.starts_with("file:") {
+            format!("{filename}?{query}")
+        } else {
+            format!("file:{}?{query}", percent_encode(filename.as_bytes(), NON_ALPHANUMERIC))
+        }
     }
 }
 

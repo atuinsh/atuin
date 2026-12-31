@@ -137,6 +137,15 @@ pub struct HistoryFromDb {
     author_kind: Option<AuthorKind>,
 }
 
+impl HistoryFromDb {
+    /// The author of a row: the one that it records, or else the user in its `hostname`.
+    pub(crate) fn author_or_user<'a>(author: Option<&'a str>, hostname: &'a str) -> &'a str {
+        author
+            .filter(|author| !author.trim().is_empty())
+            .unwrap_or_else(|| hostname.split_once(':').map_or(hostname, |(_, user)| user))
+    }
+}
+
 impl From<HistoryFromDb> for History {
     // Reads a `hostname` column that predates the strict `host:user` format.
     fn from(from_db: HistoryFromDb) -> Self {
@@ -201,5 +210,34 @@ impl From<HistoryDaemonCapture> for History {
             captured.shell,
             captured.author_kind,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+
+    use super::*;
+
+    /// A row without an author belongs to the user in its hostname, as [`CmdOrigin`] parses it. If
+    /// the hostname has no user, the whole hostname is the author.
+    #[rstest]
+    #[case::recorded(Some("pi"), "host:ellie", "pi")]
+    #[case::missing(None, "host:ellie", "ellie")]
+    #[case::blank(Some(" "), "host:ellie", "ellie")]
+    #[case::several_colons(None, "host:a:b", "a:b")]
+    #[case::empty_user(None, "host:", "")]
+    #[case::legacy_hostname(None, "legacy-host", "legacy-host")]
+    #[case::empty_hostname(None, "", "")]
+    fn author_or_user(
+        #[case] author: Option<&str>,
+        #[case] hostname: &str,
+        #[case] expected: &str,
+    ) {
+        assert_eq!(HistoryFromDb::author_or_user(author, hostname), expected);
+
+        let user = CmdOrigin::try_from(hostname.to_owned())
+            .map_or_else(|err| err.0, |origin| origin.user().into_inner().to_owned());
+        assert_eq!(HistoryFromDb::author_or_user(None, hostname), user);
     }
 }
