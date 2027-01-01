@@ -184,6 +184,38 @@ fn vi_command_search_starts_with_an_empty_query(
     });
 }
 
+/// The existing search widgets keep passing the current line to the search,
+/// so only the vi-command `/` widget starts with an empty query.
+#[rstest]
+fn search_widgets_still_pass_the_current_line(
+    #[values("zsh-vi.toml", "bash-preexec.toml")] setup_name: &str,
+) {
+    let setup = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/shells").join(setup_name);
+    let Some(shell) = Shell::start(&setup, None) else {
+        return;
+    };
+    let pty = &shell.pty;
+
+    let marker = marker();
+    pty.send_str(&marker);
+    pty.wait_for(&format!("{PROMPT} {marker}"));
+    pty.send_ctrl_r();
+
+    pty.wait_for(": exit");
+    let screen = pty.screen();
+    let input = screen
+        .lines()
+        .find(|line| line.contains("GLOBAL"))
+        .unwrap_or_else(|| panic!("search input line missing from screen:\n{screen}"));
+    assert!(input.contains(&marker), "search widget did not pass the current line: {input:?}");
+
+    pty.send(&[0x03]);
+    pty.wait_for_screen("search closed", |s| !s.contains(": exit"));
+    pty.wait_for_screen("current line restored", |s| {
+        s.lines().any(|line| line.contains(PROMPT) && line.contains(&marker))
+    });
+}
+
 #[rstest]
 fn selection_preserves_multiline_and_shell_quoting(
     #[files("tests/shells/*.toml")] setup: PathBuf,
