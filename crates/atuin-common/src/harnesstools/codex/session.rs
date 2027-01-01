@@ -1218,6 +1218,22 @@ impl CodexMessage {
         self.kind == "event_msg" && self.payload_type() == Some(kind)
     }
 
+    /// Codex sends the active goal as a standalone output. It has no call to answer,
+    /// so replay it as a prompt rather than an orphaned tool result.
+    fn goal_objective(&self) -> Option<&str> {
+        let payload = self.payload.as_ref()?;
+        if self.kind == "response_item"
+            && payload["type"] == "function_call_output"
+            && payload["namespace"] == "agent"
+            && payload["name"] == "goal_objective"
+            && payload["call_id"].is_null()
+        {
+            payload["output"].as_str()
+        } else {
+            None
+        }
+    }
+
     fn is_token_count(&self) -> bool {
         self.is_event("token_count")
     }
@@ -1469,6 +1485,7 @@ impl Message for CodexMessage {
             }
             Some("agent_message") => Role::Assistant,
             Some(kind) if self.is_item() && is_opaque_item(kind) => Role::System,
+            Some("function_call_output") if self.goal_objective().is_some() => Role::User,
             Some("function_call_output" | "custom_tool_call_output" | "tool_search_output") => {
                 Role::Tool
             }
@@ -1581,6 +1598,9 @@ impl Message for CodexMessage {
                 &payload["arguments"],
             ),
             Some("function_call_output" | "custom_tool_call_output") => {
+                if let Some(objective) = self.goal_objective() {
+                    return vec![Content::Text(objective.to_owned())];
+                }
                 vec![Content::ToolResult(ToolResult {
                     call: call_id("call_id"),
                     output: payload["output"].clone(),
@@ -1710,6 +1730,24 @@ mod tests {
         let m: CodexMessage = serde_json::from_str(&raw).unwrap();
         assert_eq!(m.model(), Some("gpt-5.6-terra".to_owned()));
         assert_eq!(m.cwd(), Some(PathBuf::from("/work/atuin")));
+    }
+
+    #[rstest]
+    #[case::real_call("agent", "goal_objective", Some("call_1"))]
+    #[case::another_namespace("other", "goal_objective", None)]
+    #[case::another_output("agent", "other", None)]
+    fn only_the_standalone_goal_objective_is_a_prompt(
+        #[case] namespace: &str,
+        #[case] name: &str,
+        #[case] call_id: Option<&str>,
+    ) {
+        let output: CodexMessage = serde_json::from_value(serde_json::json!({
+            "type": "response_item", "payload": {"type": "function_call_output",
+                "namespace": namespace, "name": name, "call_id": call_id, "output": "result"}
+        }))
+        .unwrap();
+        assert_eq!(output.role(), Role::Tool);
+        assert!(matches!(output.content().as_slice(), [Content::ToolResult(_)]));
     }
 
     #[rstest]
