@@ -196,8 +196,11 @@ impl_record_series_point_from_row!(sqlx::mysql::MySqlRow);
 #[cfg(test)]
 mod tests {
     use rstest::rstest;
+    use tokio::sync::Mutex;
 
     use super::{ARGON2_QUEUE, Argon2Busy, HashedPassword, NewUsername};
+
+    static PASSWORD_TEST_LOCK: Mutex<()> = Mutex::const_new(());
 
     #[rstest]
     #[case::letters_digits_and_hyphens("Alice-2", true)]
@@ -221,6 +224,7 @@ mod tests {
         #[case] attempt: &str,
         #[case] verified: bool,
     ) {
+        let _guard = PASSWORD_TEST_LOCK.lock().await;
         let hash = HashedPassword::new("hunter2".into()).await.unwrap();
         assert_eq!(hash.verify(attempt.into()).await.unwrap(), verified);
     }
@@ -228,12 +232,14 @@ mod tests {
     #[rstest]
     #[tokio::test]
     async fn a_stored_password_that_is_not_a_hash_never_verifies() {
+        let _guard = PASSWORD_TEST_LOCK.lock().await;
         assert!(!HashedPassword("hunter2".to_owned()).verify("hunter2".into()).await.unwrap());
     }
 
     #[rstest]
     #[tokio::test]
     async fn a_full_argon2_queue_rejects_work_instead_of_waiting() {
+        let _guard = PASSWORD_TEST_LOCK.lock().await;
         let hash = HashedPassword::new("hunter2".into()).await.unwrap();
         let permits = (0..ARGON2_QUEUE.available_permits())
             .map(|_| ARGON2_QUEUE.try_acquire().unwrap())

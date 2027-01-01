@@ -33,15 +33,17 @@ impl fmt::Display for ErrorResponseStatus<'_> {
     }
 }
 
+fn retry_after_seconds(retry_after: Duration) -> u64 {
+    retry_after.as_secs().saturating_add(u64::from(retry_after.subsec_nanos() > 0)).max(1)
+}
+
 impl IntoResponse for ErrorResponseStatus<'_> {
     fn into_response(self) -> axum::response::Response {
         let mut response = (self.status, Json(self.error)).into_response();
         if let Some(retry_after) = self.retry_after {
             response.headers_mut().insert(
                 http::header::RETRY_AFTER,
-                retry_after
-                    .as_secs()
-                    .max(1)
+                retry_after_seconds(retry_after)
                     .to_string()
                     .parse()
                     .expect("seconds are a valid header"),
@@ -82,5 +84,22 @@ impl<'a> RespExt<'a> for ErrorResponse<'a> {
         Self {
             reason: reason.into(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use rstest::rstest;
+
+    use super::retry_after_seconds;
+
+    #[rstest]
+    #[case::zero(Duration::ZERO, 1)]
+    #[case::whole_seconds(Duration::from_secs(17), 17)]
+    #[case::rounds_up(Duration::from_millis(17_800), 18)]
+    fn retry_after_rounds_positive_durations_up(#[case] duration: Duration, #[case] expected: u64) {
+        assert_eq!(retry_after_seconds(duration), expected);
     }
 }

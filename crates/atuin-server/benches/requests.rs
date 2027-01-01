@@ -140,7 +140,9 @@ impl Server {
             let new_user = NewUser {
                 username: "bench-user".parse().expect("the username is valid"),
                 email: "bench@example.com".to_owned(),
-                password: HashedPassword::new("hunter2".into()).await,
+                password: HashedPassword::new("hunter2".into())
+                    .await
+                    .expect("the queue has capacity"),
             };
             let token = SecretString::from(TOKEN);
             database.add_user_with_session(&new_user, &token).await.expect("the user is new");

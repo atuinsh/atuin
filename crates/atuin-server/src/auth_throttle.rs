@@ -1,5 +1,6 @@
 use std::collections::HashMap;
-use std::hash::Hash;
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hash};
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -9,11 +10,13 @@ use parking_lot::Mutex;
 const ATTEMPT_WINDOW: Duration = Duration::from_secs(60);
 const IP_ATTEMPT_LIMIT: u32 = 30;
 const USERNAME_ATTEMPT_LIMIT: u32 = 10;
+const MAX_TRACKED_KEYS: usize = 4096;
 
 #[derive(Clone, Default)]
 pub struct AuthThrottle {
     by_ip: Arc<Mutex<FixedWindow<IpAddr>>>,
-    by_username: Arc<Mutex<FixedWindow<(IpAddr, String)>>>,
+    by_username: Arc<Mutex<FixedWindow<(IpAddr, u64)>>>,
+    username_hasher: RandomState,
 }
 
 impl AuthThrottle {
@@ -24,7 +27,11 @@ impl AuthThrottle {
 
     fn check_at(&self, ip: IpAddr, username: &str, now: Instant) -> Result<(), Duration> {
         self.by_ip.lock().check_at(ip, IP_ATTEMPT_LIMIT, now)?;
-        self.by_username.lock().check_at((ip, username.to_owned()), USERNAME_ATTEMPT_LIMIT, now)
+        self.by_username.lock().check_at(
+            (ip, self.username_hasher.hash_one(username)),
+            USERNAME_ATTEMPT_LIMIT,
+            now,
+        )
     }
 }
 
@@ -56,6 +63,9 @@ impl<K: Eq + Hash> FixedWindow<K> {
             self.last_pruned = now;
         }
 
+        if self.attempts.len() >= MAX_TRACKED_KEYS && !self.attempts.contains_key(&key) {
+            return Ok(());
+        }
         let attempts = self.attempts.entry(key).or_insert(Attempts {
             window_start: now,
             count: 0,
@@ -82,7 +92,8 @@ mod tests {
     use rstest::rstest;
 
     use super::{
-        ATTEMPT_WINDOW, AuthThrottle, FixedWindow, IP_ATTEMPT_LIMIT, USERNAME_ATTEMPT_LIMIT,
+        ATTEMPT_WINDOW, AuthThrottle, FixedWindow, IP_ATTEMPT_LIMIT, MAX_TRACKED_KEYS,
+        USERNAME_ATTEMPT_LIMIT,
     };
 
     #[rstest]
@@ -118,6 +129,19 @@ mod tests {
         limiter.check_at("carol", 1, start + 2 * ATTEMPT_WINDOW).unwrap();
         assert_eq!(limiter.attempts.len(), 2);
         assert!(!limiter.attempts.contains_key("alice"));
+    }
+
+    #[rstest]
+    fn a_full_table_accepts_new_keys_without_growing() {
+        let start = Instant::now();
+        let mut limiter = FixedWindow::default();
+        for key in 0..MAX_TRACKED_KEYS {
+            limiter.check_at(key, 1, start).unwrap();
+        }
+
+        limiter.check_at(MAX_TRACKED_KEYS, 1, start).unwrap();
+        limiter.check_at(MAX_TRACKED_KEYS + 1, 1, start).unwrap();
+        assert_eq!(limiter.attempts.len(), MAX_TRACKED_KEYS);
     }
 
     #[rstest]
