@@ -176,6 +176,24 @@ async fn agys_next_step_goes_on_from_the_rows_written() {
     assert_eq!(new.parent_id().map(|id| id.to_string()).as_deref(), Some("a1"));
 }
 
+#[rstest]
+#[tokio::test]
+async fn a_restored_title_does_not_become_the_tip() {
+    let app = tempfile::tempdir().unwrap();
+    let session = session(vec![
+        row("u1", Role::User, vec![Content::Text("list the files".into())], 1),
+        row("a1", Role::Assistant, vec![Content::Text("README.md".into())], 2),
+        row("syn-title-1", Role::Other("atuin-title".into()), vec![], 3),
+    ]);
+    let read = written(app.path(), &session).await;
+    let tip = read.iter().rfind(|m| m.title().is_none()).unwrap();
+    assert_eq!(tip.id().unwrap().as_ref(), "a1");
+    assert_eq!(tip.cwd().as_ref(), Some(&session.cwd));
+    let titles: Vec<_> = read.iter().filter_map(|m| m.title()).collect();
+    assert_eq!(titles.len(), 1);
+    assert_eq!(titles[0].text, session.title);
+}
+
 /// A fork names the conversation it was made from, as agy's `/fork` does.
 #[rstest]
 #[tokio::test]

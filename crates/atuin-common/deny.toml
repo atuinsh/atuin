@@ -19,5 +19,6 @@ multiple-versions = "allow"
 wildcards = "allow"
 deny = [
     { crate = "eyre", reason = "eyre and anyhow are considered anti-patterns for library crates. atuin-common is a library crate." },
-    { crate = "anyhow", wrappers = ["prost-derive"], reason = "eyre and anyhow are considered anti-patterns for library crates. atuin-common is a library crate." },
+    # Only the benchmarks use codspeed.
+    { crate = "anyhow", wrappers = ["codspeed", "prost-derive"], reason = "eyre and anyhow are considered anti-patterns for library crates. atuin-common is a library crate." },
 ]

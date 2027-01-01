@@ -1,3 +1,7 @@
+/// The proxy's work on each read of the child's output, for the benchmarks.
+#[cfg(unix)]
+#[doc(hidden)]
+pub mod bench;
 #[cfg(unix)]
 mod capture;
 #[cfg(unix)]

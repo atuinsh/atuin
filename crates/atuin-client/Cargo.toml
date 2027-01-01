@@ -127,5 +127,18 @@ wiremock = { workspace = true }
 name = "client"
 harness = false
 
+[[bench]]
+name = "save"
+harness = false
+
+[[bench]]
+name = "sync"
+harness = false
+
+[[bench]]
+name = "threads"
+harness = false
+required-features = ["ai"]
+
 [lints]
 workspace = true

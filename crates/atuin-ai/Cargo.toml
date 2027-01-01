@@ -17,7 +17,7 @@ desktop-capture = ["atuin-daemon/desktop-capture", "dep:imara-diff"]
 
 [dependencies]
 atuin-client = { workspace = true, features = ["ai"] }
-atuin-common = { workspace = true, features = ["ai", "clipboard", "sqlite", "terminal", "unicode"] }
+atuin-common = { workspace = true, features = ["ai", "os", "sqlite", "terminal", "unicode"] }
 atuin-daemon = { workspace = true, features = ["ai"] }
 atuin-domain = { workspace = true }
 

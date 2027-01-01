@@ -17,6 +17,7 @@ use atuin_domain::record::{HostId, RecordId};
 use futures::{Stream, TryStreamExt};
 use itertools::Itertools as _;
 use jiff::Timestamp;
+use serde::de::DeserializeOwned;
 use sqlx::migrate::MigrateError;
 use tracing::warn;
 use uuid::Uuid;
@@ -273,6 +274,8 @@ pub enum DbError {
     Decompress(std::io::Error),
     #[error("stored thread content is not valid utf-8")]
     InvalidContentEncoding,
+    #[error("failed to decode the stored metadata of a thread message: {0}")]
+    InvalidMetadata(serde_json::Error),
     #[error("failed to load smolqlite into sqlite: {0}")]
     Smolqlite(#[from] smolqlite::RegisterError),
     #[error("failed to change the threads database file at {}: {source}", path.display())]
@@ -1178,21 +1181,22 @@ impl AiSessionDatabase {
         session: &HarnessSession,
         checkpoint: Checkpoint,
     ) -> Result<(), DbError> {
-        db::query(
-            "INSERT OR REPLACE INTO checkpoints (harness, session_id, \"offset\", digest) VALUES \
-             (?, ?, ?, ?)",
-        )
-        .bind(session.harness as i64)
-        .bind(session.session.as_ref())
-        // Both are kept bit for bit: a checkpoint may use every bit of either (opencode's packs
-        // two places into `at`, its top bit set).
-        .bind(checkpoint.at.cast_signed())
-        .bind(checkpoint.digest.cast_signed())
-        .execute(self.db.pool())
+        let (harness, session) = (session.harness as i64, session.session.to_string());
+        self.write(move |conn| {
+            query::query(
+                "INSERT OR REPLACE INTO checkpoints (harness, session_id, \"offset\", digest) \
+                 VALUES (?, ?, ?, ?)",
+            )
+            .bind(harness)
+            .bind(session)
+            // Both are kept bit for bit: a checkpoint may use every bit of either (opencode's
+            // packs two places into `at`, its top bit set).
+            .bind(checkpoint.at.cast_signed())
+            .bind(checkpoint.digest.cast_signed())
+            .execute(conn)?;
+            Ok(())
+        })
         .await
-        .checked(&self.damage)?;
-
-        Ok(())
     }
 
     /// The newest stored message of a session, by timestamp then record id.
@@ -2303,14 +2307,19 @@ impl AiSessionDatabase {
         }
     }
 
+    /// Decode a column beside the content of a message, such as its role.
+    fn read_metadata<T: DeserializeOwned>(json: &str) -> Result<T, DbError> {
+        serde_json::from_str(json).map_err(DbError::InvalidMetadata)
+    }
+
     fn message_from_row(row: MessageRow) -> Result<Message, DbError> {
         let harness = Self::harness_from_repr(row.harness)?;
         let parent = Self::optional_session(row.parent_harness, row.parent_session_id)?;
         let parent_kind =
             parent.as_ref().and(row.parent_kind).and_then(Self::parent_kind_from_repr);
         let content = Self::read_content(row.content, row.content_z)?;
-        let role: Role = serde_json::from_str(&row.role)?;
-        let stop_reason = row.stop_reason.map(|s| serde_json::from_str(&s)).transpose()?;
+        let role: Role = Self::read_metadata(&row.role)?;
+        let stop_reason = row.stop_reason.as_deref().map(Self::read_metadata).transpose()?;
         let id = uuid::Uuid::from_slice(&row.id).map_err(|_| DbError::InvalidRecordId)?;
 
         Ok(Message::builder()
@@ -2681,7 +2690,7 @@ mod tests {
     use atuin_common::harnesstools::session::{
         Checkpoint, Content, ParentKind, Role, ToolCallId, ToolResult, ToolUse, UnknownBlock, Usage,
     };
-    use atuin_domain::record::{HostId, RecordId};
+    use atuin_domain::record::{HostId, RecordId, RecordSeriesKey, RecordTag};
     use bytesize::ByteSize;
     use futures::TryStreamExt;
     use jiff::Timestamp;
@@ -2696,7 +2705,7 @@ mod tests {
     };
     use crate::ai_session::{
         ContentBlocks, HarnessKind, HarnessSession, Message, MessageRole, NativeSessionId,
-        SearchTerms, Session, SessionFilter, SessionMatch, SourceId, ThreadDeletion,
+        SearchTerms, Session, SessionFilter, SessionMatch, SourceId, ThreadDeletion, Watermark,
     };
 
     fn harness_filter(harness: HarnessKind) -> SessionFilter {
@@ -3028,6 +3037,52 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(body, "survives");
+    }
+
+    /// A `VACUUM` of a big database holds the write lock for longer than SQLite waits for it.
+    #[rstest]
+    #[tokio::test]
+    async fn recovery_and_checkpoints_wait_for_a_long_vacuum() {
+        const LONGER_THAN_THE_BUSY_TIMEOUT: Duration = Duration::from_secs(6);
+        let dir = tempfile::tempdir().unwrap();
+        let db = AiSessionDatabase::open(dir.path().join("threads.db")).await.unwrap();
+        let generation = db.projection_generation().await.unwrap();
+        let series = RecordSeriesKey::new(
+            HostId(atuin_common::utils::uuid_v7()),
+            RecordTag::from("ai-session"),
+        );
+        let mark = Watermark {
+            idx: 1,
+            record_id: RecordId(atuin_common::utils::uuid_v7()),
+        };
+        let checkpoint = Checkpoint::new(1, b"line");
+
+        let (locked, lock) = tokio::sync::oneshot::channel();
+        let vacuum = tokio::spawn({
+            let db = db.clone();
+            async move {
+                db.write(move |conn| {
+                    conn.execute_batch("BEGIN IMMEDIATE")?;
+                    locked.send(()).unwrap();
+                    std::thread::sleep(LONGER_THAN_THE_BUSY_TIMEOUT);
+                    Ok(conn.execute_batch("COMMIT")?)
+                })
+                .await
+            }
+        });
+        lock.await.unwrap();
+        let handle = sample_handle();
+        let (advanced, checkpointed) = tokio::join!(
+            db.advance_reproject_watermark(&series, generation, None, mark),
+            db.set_checkpoint(&handle, checkpoint),
+        );
+        assert!(advanced.unwrap());
+        checkpointed.unwrap();
+        vacuum.await.unwrap().unwrap();
+
+        assert!(db.check_projection_key("k4.lid.a").await.unwrap());
+        assert!(!db.check_projection_key("k4.lid.a").await.unwrap());
+        assert!(db.reproject_watermarks().await.unwrap().is_empty());
     }
 
     #[rstest]
@@ -3727,6 +3782,22 @@ mod tests {
         assert!(search(&db, "ENOSPC").await.is_empty(), "tool output is not indexed");
     }
 
+    /// A query without a letter or digit has nothing to search for, with a filter or without one.
+    #[rstest]
+    #[tokio::test]
+    async fn search_for_punctuation_matches_nothing(
+        #[values("--", "???", "*", "🚀")] query: &str,
+        #[values(None, Some(HarnessKind::ClaudeCode))] harness: Option<HarnessKind>,
+    ) {
+        let db = AiSessionDatabase::in_memory().await.unwrap();
+        db.append(&sample_message()).await.unwrap();
+        let filter = SessionFilter {
+            harness,
+            ..SessionFilter::default()
+        };
+        assert!(search_with(&db, query, &filter, 0).await.is_empty());
+    }
+
     /// A session is found by the files its calls changed, a moved file by both its names; not
     /// by the lines changed.
     #[rstest]
@@ -4404,34 +4475,34 @@ mod tests {
         assert!(db.contains_message(&first.session, &first.source_id).await.unwrap());
     }
 
-    /// A reset leaves no smolqlite checkpoint past the messages, so the messages written after it
-    /// don't count as idle since before the reset.
+    /// A message written after a reset takes the `seq` of a deleted one, and smolqlite doesn't count
+    /// it as idle since before the reset.
     #[rstest]
-    #[case::per_row(ContentFormat::PerRow)]
-    #[case::smolqlite(ContentFormat::Smolqlite)]
     #[tokio::test]
-    async fn a_reset_leaves_no_checkpoint_past_the_messages(#[case] format: ContentFormat) {
-        let db = AiSessionDatabase::in_memory_as(format).await.unwrap();
+    async fn a_message_written_after_a_reset_is_not_idle() {
+        let db = AiSessionDatabase::in_memory_as(ContentFormat::Smolqlite).await.unwrap();
         let session = sample_handle();
         for i in 0..3 {
             db.append(&message_in(&session, i, "text")).await.unwrap();
         }
-        let packed = format == ContentFormat::Smolqlite;
-        if packed {
-            db::query("INSERT INTO _smolqlite_1_checkpoints (time_ms, counter) VALUES (0, 3)")
-                .execute(db.db.pool())
-                .await
-                .unwrap();
-        }
+        db::query(
+            "INSERT INTO _smolqlite_1_checkpoints (time_ms, counter) SELECT 0, max(seq) FROM \
+             messages",
+        )
+        .execute(db.db.pool())
+        .await
+        .unwrap();
 
         db.reset().await.unwrap();
-        if packed {
-            let newest: i64 = db::query_scalar("SELECT max(counter) FROM _smolqlite_1_checkpoints")
-                .fetch_one(db.db.pool())
-                .await
-                .unwrap();
-            assert_eq!(newest, 0);
-        }
+        db.append(&message_in(&session, 0, "text")).await.unwrap();
+        let idle: i64 = db::query_scalar(
+            "SELECT count(*) FROM messages WHERE seq <= (SELECT max(counter) FROM \
+             _smolqlite_1_checkpoints)",
+        )
+        .fetch_one(db.db.pool())
+        .await
+        .unwrap();
+        assert_eq!(idle, 0);
     }
 
     /// Text interned by a page that failed is gone with the rest of it: a later row with the
@@ -6370,7 +6441,7 @@ mod tests {
     }
 
     /// The newest schema. Only a packed database runs migrations 14 and 15 on the way there.
-    const SCHEMA_VERSION: i64 = 23;
+    const SCHEMA_VERSION: i64 = 24;
 
     #[rstest]
     #[case::per_row(ContentFormat::PerRow)]
@@ -6844,10 +6915,11 @@ mod tests {
         assert_eq!(hits[0].message_index, 1);
     }
 
-    /// A sidecar at `path` migrated only as far as `version`, as an older build left it.
-    fn sidecar_at(path: &Path, version: i64) -> rusqlite::Connection {
-        #[allow(clippy::disallowed_macros)]
-        let migrator = sqlx::migrate!("./src/ai_session/migrations");
+    /// A sidecar at `path` in `format`, migrated only as far as `version`, as an older build left
+    /// it.
+    fn sidecar_at(path: &Path, format: ContentFormat, version: i64) -> rusqlite::Connection {
+        format.load().unwrap();
+        let migrator = format.migrator();
         let conn = rusqlite::Connection::open(path).unwrap();
         conn.execute_batch(
             "CREATE TABLE _sqlx_migrations (
@@ -6888,7 +6960,7 @@ mod tests {
             _ => Uuid::from_u128(i).hyphenated().to_string(),
         };
         let pages_before: i64 = {
-            let conn = sidecar_at(&path, BEFORE_BINARY_IDS);
+            let conn = sidecar_at(&path, ContentFormat::PerRow, BEFORE_BINARY_IDS);
             let content = serde_json::to_string(&vec![Content::Text("hi".to_owned())]).unwrap();
             conn.execute_batch(
                 "INSERT INTO interned (id, value) VALUES (1, '\"User\"');
@@ -6986,7 +7058,7 @@ mod tests {
         let session = sample_handle();
         let forgotten = handle(HarnessKind::ClaudeCode, "forgotten");
         let before = {
-            let mut conn = sidecar_at(&path, INDEXED_IDS);
+            let mut conn = sidecar_at(&path, ContentFormat::PerRow, INDEXED_IDS);
             // Supply today's extra column while populating the legacy rows, then drop it.
             conn.execute_batch(
                 "ALTER TABLE messages ADD COLUMN parent_kind INTEGER;
@@ -7030,6 +7102,71 @@ mod tests {
             assert_eq!(hits.len(), 1);
             assert_eq!(hits[0].message_index, u64::try_from(i).unwrap());
         }
+    }
+
+    /// Every value of every `calls` row, in key order.
+    fn call_rows(conn: &rusqlite::Connection) -> Vec<Vec<rusqlite::types::Value>> {
+        let mut stmt =
+            conn.prepare("SELECT * FROM calls ORDER BY harness, turn_id, scope").unwrap();
+        let columns = stmt.column_count();
+        stmt.query_map([], |row| (0..columns).map(|i| row.get(i)).collect())
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    /// Whether `calls` stores its rows without a rowid.
+    fn calls_without_rowid(conn: &rusqlite::Connection) -> bool {
+        conn.query_row("SELECT wr FROM pragma_table_list WHERE name = 'calls'", [], |row| {
+            row.get(0)
+        })
+        .unwrap()
+    }
+
+    /// Opening a sidecar from before `calls` went without a rowid keeps every call as it was,
+    /// stored without the rowid, and a later row of a call counts it again as before.
+    #[rstest]
+    #[case::per_row(ContentFormat::PerRow)]
+    #[case::smolqlite(ContentFormat::Smolqlite)]
+    #[tokio::test]
+    async fn opening_an_older_sidecar_keeps_its_calls_without_a_rowid(
+        #[case] format: ContentFormat,
+    ) {
+        /// The newest schema that stores `calls` with a rowid.
+        const ROWID_CALLS: i64 = 23;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("threads.db");
+        let mut rows = vec![
+            // Two rows of one call, and a fork that shares a call and a content-derived one.
+            call_row("a", None, "a0", 0, Some("call-0"), 10),
+            call_row("a", None, "a1", 1, Some("call-0"), 5),
+            call_row("b", Some("a"), "b0", 3, Some("call-1"), 12),
+            call_row("a", None, "a3", 4, Some("line:3"), 7),
+            call_row("b", Some("a"), "b1", 5, Some("line:3"), 7),
+        ];
+        rows.extend(
+            (2..20)
+                .map(|i| call_row("a", None, &format!("a{i}x"), i, Some(&format!("call-{i}")), 1)),
+        );
+        let before = {
+            let mut conn = sidecar_at(&path, format, ROWID_CALLS);
+            let mut interned = Interned::default();
+            for row in rows {
+                let row = PreparedMessage::new(row, format).unwrap();
+                AiSessionDatabase::append_one(&mut conn, &mut interned, &row).unwrap();
+            }
+            assert!(!calls_without_rowid(&conn));
+            call_rows(&conn)
+        };
+
+        let db = AiSessionDatabase::open(&path).await.unwrap();
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        assert_eq!(call_rows(&conn), before);
+        assert!(calls_without_rowid(&conn));
+
+        let output = output_of(&db, "a").await;
+        db.append(&call_row("a", None, "a-late", 30, Some("call-0"), 100)).await.unwrap();
+        assert_eq!(output_of(&db, "a").await, output + 90);
     }
 
     /// Migration 10 preserves `sessions`, `messages`, `calls`, and `reproject_watermark` in place

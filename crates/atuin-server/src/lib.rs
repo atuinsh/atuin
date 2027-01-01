@@ -20,6 +20,7 @@ mod trace;
 pub mod admin;
 pub mod db;
 
+pub use router::router;
 pub use settings::{Settings, example_config};
 
 pub mod settings;

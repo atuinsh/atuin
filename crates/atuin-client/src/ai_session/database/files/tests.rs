@@ -21,7 +21,7 @@ use super::{DbFile, IndexDir, SmolqliteState, Steps, ThreadsFiles};
 use crate::ai_session::{
     AiSessionDatabase, ContentFormat, ConversionProgress, ConversionStage, ConvertError, Converted,
     DbError, HarnessKind, HarnessSession, Message, NativeSessionId, SearchTerms, Session,
-    SessionFilter, SourceId,
+    SessionFilter, SourceId, ThreadDeletion,
 };
 
 /// A data directory.
@@ -190,6 +190,13 @@ impl Machine {
 
     fn packed(&self) -> PathBuf {
         self.files().packed().0
+    }
+
+    /// Sets columns of the first message of the first session in the packed database.
+    fn damage_first_message(&self, columns: &str) {
+        let conn = rusqlite::Connection::open(self.packed()).unwrap();
+        let sql = format!("UPDATE messages SET {columns} WHERE seq = 1");
+        assert_eq!(conn.execute(&sql, []).unwrap(), 1);
     }
 }
 
@@ -730,6 +737,51 @@ async fn a_column_renamed_by_damage_is_replaced(#[future(awt)] machine: Machine)
 
     assert_eq!(machine.files().state().unwrap(), SmolqliteState::Off);
     assert!(machine.files().set_aside_file().exists(), "kept for a look at what happened");
+}
+
+/// smolqlite keeps a checksum of only the content of a message, so damage to the other columns shows
+/// when they are decoded.
+#[rstest]
+#[case::role_that_is_not_interned("role = 99")]
+#[case::stop_reason_that_is_not_json("stop_reason = '{'")]
+#[tokio::test]
+async fn damaged_message_metadata_is_replaced(
+    #[future(awt)] machine: Machine,
+    #[case] damage: &str,
+) {
+    machine.turn_on().await;
+    machine.damage_first_message(damage);
+
+    Damaged::use_until_sound(&machine).await;
+
+    assert_eq!(machine.files().state().unwrap(), SmolqliteState::Off);
+    assert!(machine.files().set_aside_file().exists(), "kept for a look at what happened");
+}
+
+/// Reading the threads skips a damaged title, but a deletion needs every title that is left to work
+/// out the title of the session.
+#[rstest]
+#[tokio::test]
+async fn a_deletion_that_finds_a_damaged_title_reaches_the_daemon(#[future(awt)] machine: Machine) {
+    machine.turn_on().await;
+    machine.damage_first_message("title_change = '{'");
+    let deleted = Sample::message(0, 1, Vec::new());
+
+    let db = machine.files().open().await.unwrap();
+    let result = db
+        .apply_deletion(ThreadDeletion::Message {
+            session: deleted.session,
+            source_id: deleted.source_id,
+            parent_source_id: None,
+            atuin_id: None,
+            cwd_at: None,
+            calls: Vec::new(),
+        })
+        .await;
+    db.close().await;
+
+    assert!(matches!(result, Err(DbError::Replacing)), "{result:?}");
+    assert_eq!(machine.files().state().unwrap(), SmolqliteState::Damaged);
 }
 
 /// SQLite would replay a WAL that it finds beside a database into it, regardless of which database

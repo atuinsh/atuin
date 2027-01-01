@@ -502,3 +502,59 @@ fn gen_completions_out_dir_follows_the_callers_umask(env: FreshEnv) {
     .map(|(path, mode)| (path, mode.to_owned()));
     assert_eq!(modes, expected);
 }
+
+/// Before Zsh 5.3, `printf -v` prints its arguments and succeeds.
+#[rstest]
+#[case::with_printf_v("")]
+#[case::without_printf_v("printf() { print -r -- \"$@\"; }\n")]
+fn zsh_gets_a_session_id(env: FreshEnv, #[case] setup: &str) {
+    let script = format!("{setup}eval \"$(atuin init zsh)\"\nprint -r -- \"id=$ATUIN_SESSION\"");
+    let mut command = std::process::Command::new("zsh");
+    command.args(["-fc", &script]).env_clear().envs(env.env_vars());
+    let out = match command.output() {
+        Ok(out) => out,
+        Err(err) => {
+            let required = atuin_common::env::var_os("ATUIN_E2E_REQUIRE_SHELLS").is_some();
+            assert!(!required, "Zsh did not start: {err}");
+            eprintln!("skipping: Zsh did not start: {err}");
+            return;
+        }
+    };
+
+    let stdout = stdout(&out);
+    let id = stdout.trim_end().strip_prefix("id=");
+    let id = id.unwrap_or_else(|| panic!("the shell printed more than its id: {stdout:?}"));
+    let id = uuid::Uuid::parse_str(id).unwrap_or_else(|err| panic!("{err}: {stdout:?}"));
+    assert_eq!(id.get_version_num(), 7);
+}
+
+/// The reader of a pipe can leave early, as `head` does.
+#[rstest]
+fn a_closed_stdout_is_not_a_crash(
+    env: FreshEnv,
+    #[values(
+        &["doctor"],
+        &["init", "zsh"],
+        &["info"],
+        &["config", "print"],
+        &["stats"],
+        &["store", "status"],
+        &["default-config"],
+        &["gen-completions", "--shell", "zsh"],
+        &["contributors"],
+        &["history", "list"],
+        &["--help"]
+    )]
+    args: &[&str],
+) {
+    std::fs::write(env.home().join(".bash_history"), "echo hello\n").unwrap();
+    env.run(&["import", "bash"]);
+
+    let mut command = env.atuin(args);
+    command.env("ATUIN_SESSION", SESSION);
+    let out = Process::spawn_with_closed_stdout(command).wait();
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(matches!(out.status.code(), Some(0 | 141)), "{:?}: {stderr}", out.status);
+    assert!(!stderr.contains("Broken pipe"), "stderr: {stderr}");
+}

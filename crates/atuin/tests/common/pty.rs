@@ -17,15 +17,16 @@ struct PtyState {
     closed: bool,
 }
 
-/// The text that programs in the PTY last asked the terminal to copy with OSC 52, in base64.
+/// The text that programs in the PTY last asked the terminal to copy with OSC 52, in base64, for
+/// each selection that they named.
 #[derive(Default)]
 struct Osc52 {
-    copied: Option<Vec<u8>>,
+    copied: BTreeMap<Vec<u8>, Vec<u8>>,
 }
 
 impl vt100::Callbacks for Osc52 {
-    fn copy_to_clipboard(&mut self, _: &mut vt100::Screen, _ty: &[u8], data: &[u8]) {
-        self.copied = Some(data.to_vec());
+    fn copy_to_clipboard(&mut self, _: &mut vt100::Screen, selection: &[u8], data: &[u8]) {
+        self.copied.insert(selection.to_vec(), data.to_vec());
     }
 }
 
@@ -278,15 +279,18 @@ impl PtyShell {
         self.wait_for_screen(&format!("{needle:?} on screen"), |s| s.contains(needle))
     }
 
-    /// Wait until a program in the PTY asks the terminal to copy text with OSC 52, and return the
-    /// text.
+    /// Wait until a program in the PTY asks the terminal to copy text to `selection` with OSC 52, and
+    /// return the text.
     #[allow(dead_code, reason = "not every test binary copies")]
-    pub fn wait_for_osc52_copy(&self) -> String {
+    pub fn wait_for_osc52_copy(&self, selection: &str) -> String {
         use base64::Engine as _;
 
-        self.wait_for_terminal("an OSC 52 copy", |state| state.parser.callbacks().copied.is_some());
+        let selection = selection.as_bytes();
+        self.wait_for_terminal("an OSC 52 copy", |state| {
+            state.parser.callbacks().copied.contains_key(selection)
+        });
         let state = self.state.0.lock();
-        let copied = state.parser.callbacks().copied.as_deref().unwrap();
+        let copied = &state.parser.callbacks().copied[selection];
         let text = base64::engine::general_purpose::STANDARD.decode(copied).unwrap();
         drop(state);
         String::from_utf8(text).unwrap()

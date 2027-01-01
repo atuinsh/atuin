@@ -3,9 +3,11 @@
 use std::any::Any;
 
 mod abort;
+mod closed_stdout;
 mod handler;
 
 pub use abort::{OnPanicAbort, OnThreadPanicAbort};
+pub use closed_stdout::ExitOnClosedStdout;
 
 /// Extension trait for a caught panic.
 pub trait PanicExt {

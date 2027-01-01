@@ -9,6 +9,9 @@
 //! [`Generation`] in the same transaction. A reprojection moves a watermark only while the
 //! generation is the one it read before replaying, so it never records as projected what an
 //! invalidation removed or asked to be replayed meanwhile (see `projection_state` in the schema).
+//!
+//! A daemon's writes here go through the sidecar's writer (see [`mod@super::write`]), where they
+//! wait for a `VACUUM` to finish. On another connection they would fail after the busy timeout.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -17,35 +20,17 @@ use std::str::FromStr;
 use atuin_common::db::sqlite::Sqlite;
 use atuin_common::db::{self};
 use atuin_domain::record::{HostId, RecordId, RecordIdx, RecordSeriesKey, RecordTag};
-use sqlx::SqliteConnection;
+use rusqlite::TransactionBehavior;
 use tracing::warn;
 use uuid::Uuid;
 
 use super::damage::CheckDamage as _;
+use super::query::{query, query_scalar};
 use super::{AiSessionDatabase, ContentFormat, DbError};
 
-/// Record an invalidation: the statement [`AiSessionDatabase::bump_generation`] runs, for the
-/// writer to run too.
+/// Record an invalidation, inside the transaction making it.
 pub(super) const BUMP_GENERATION: &str =
     "UPDATE projection_state SET generation = generation + 1 WHERE id = 0";
-
-/// This query returns whether smolqlite packs the database's messages and so keeps idleness
-/// checkpoints.
-pub(super) const HAS_CHECKPOINTS: &str = "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = \
-                                          'table' AND name = '_smolqlite_1_checkpoints')";
-
-/// Lower smolqlite's idleness checkpoints to the largest `seq` left, for a transaction that
-/// deleted messages to run before it commits.
-///
-/// smolqlite counts a message as idle since a checkpoint whose `seq` reaches the message's. SQLite
-/// hands out the `seq` of deleted messages again, so without this, the messages written after the
-/// newest were deleted would count as idle since long before they were written. smolqlite would
-/// then pack each of them at once into a small chunk of its coldest tier.
-// TODO: Remove this, and its uses, once Atuin depends on a smolqlite release with
-// https://github.com/atuinsh/smolqlite/pull/125, which lowers the checkpoints at each pass.
-pub(super) const CLAMP_CHECKPOINTS: &str = "UPDATE _smolqlite_1_checkpoints SET counter = (SELECT \
-                                            coalesce(max(seq), 0) FROM messages) WHERE counter > \
-                                            (SELECT coalesce(max(seq), 0) FROM messages)";
 
 /// The last record of a series the sidecar has projected, and every one before it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,17 +71,19 @@ impl AiSessionDatabase {
                 // (which only ever inserts where there is none). Nothing it named is lost, so this
                 // is no invalidation; exactly this row goes, not one written meanwhile.
                 warn!(host, tag, idx, record_id, "deleting malformed reprojection watermark");
-                db::query(
-                    "DELETE FROM reproject_watermark WHERE rowid = ? AND host = ? AND tag = ? AND \
-                     record_id = ?",
-                )
-                .bind(rowid)
-                .bind(&host)
-                .bind(&tag)
-                .bind(&record_id)
-                .execute(self.db.pool())
-                .await
-                .checked(&self.damage)?;
+                self.write(move |conn| {
+                    query(
+                        "DELETE FROM reproject_watermark WHERE rowid = ? AND host = ? AND tag = ? \
+                         AND record_id = ?",
+                    )
+                    .bind(rowid)
+                    .bind(host)
+                    .bind(tag)
+                    .bind(record_id)
+                    .execute(conn)?;
+                    Ok(())
+                })
+                .await?;
                 continue;
             };
             let (host, record_id, idx) = (host_id, record_uuid, mark_idx);
@@ -138,49 +125,50 @@ impl AiSessionDatabase {
 
         // Each statement tests the generation as it writes, so an invalidation lands either
         // before it (and the write does nothing) or after it (and clears what it wrote).
-        let done = match from {
-            Some(from) => db::query(
-                "UPDATE reproject_watermark SET idx = ?, record_id = ? WHERE host = ? AND tag = ? \
-                 AND idx = ? AND record_id = ? AND (SELECT generation FROM projection_state WHERE \
-                 id = 0) = ?",
-            )
-            .bind(idx)
-            .bind(record_id)
-            .bind(host)
-            .bind(series.tag.as_str())
-            .bind(i64::try_from(from.idx).unwrap_or(i64::MAX))
-            .bind(from.record_id.as_hyphenated().to_string())
-            .bind(generation.0)
-            .execute(self.db.pool())
-            .await
-            .checked(&self.damage)?,
-            None => {
+        let tag = series.tag.as_str().to_owned();
+        self.write(move |conn| {
+            let done = match from {
+                Some(from) => query(
+                    "UPDATE reproject_watermark SET idx = ?, record_id = ? WHERE host = ? AND tag \
+                     = ? AND idx = ? AND record_id = ? AND (SELECT generation FROM \
+                     projection_state WHERE id = 0) = ?",
+                )
+                .bind(idx)
+                .bind(record_id)
+                .bind(host)
+                .bind(tag)
+                .bind(i64::try_from(from.idx).unwrap_or(i64::MAX))
+                .bind(from.record_id.as_hyphenated().to_string())
+                .bind(generation.0)
+                .execute(conn)?,
                 // The `WHERE` also settles the upsert's parsing ambiguity after a `SELECT`.
-                db::query(
+                None => query(
                     "INSERT INTO reproject_watermark (host, tag, idx, record_id) SELECT ?, ?, ?, \
                      ? WHERE (SELECT generation FROM projection_state WHERE id = 0) = ? ON \
                      CONFLICT(host, tag) DO NOTHING",
                 )
                 .bind(host)
-                .bind(series.tag.as_str())
+                .bind(tag)
                 .bind(idx)
                 .bind(record_id)
                 .bind(generation.0)
-                .execute(self.db.pool())
-                .await
-                .checked(&self.damage)?
-            }
-        };
-
-        Ok(done.rows_affected() == 1)
+                .execute(conn)?,
+            };
+            Ok(done.rows_affected() == 1)
+        })
+        .await
     }
 
     /// Forget every watermark: the next reprojection replays the whole record store.
     pub async fn clear_reproject_watermarks(&self) -> Result<(), DbError> {
-        let mut tx = self.db.pool().begin_with("BEGIN IMMEDIATE").await?;
-        db::query("DELETE FROM reproject_watermark").execute(&mut *tx).await?;
-        Self::bump_generation(&mut tx).await?;
-        tx.commit().await?;
+        self.write(|conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            query("DELETE FROM reproject_watermark").execute(&tx)?;
+            query(BUMP_GENERATION).execute(&tx)?;
+            tx.commit()?;
+            Ok(())
+        })
+        .await?;
         self.wake_index();
         Ok(())
     }
@@ -193,30 +181,30 @@ impl AiSessionDatabase {
     /// never moves a watermark past what the right one could project. This covers the rest: once
     /// the key changes, everything is replayed with the new one.
     pub async fn check_projection_key(&self, key_id: &str) -> Result<bool, DbError> {
-        let mut tx = self.db.pool().begin_with("BEGIN IMMEDIATE").await?;
-        let stored: Option<String> =
-            db::query_scalar("SELECT key_id FROM projection_state WHERE id = 0")
-                .fetch_one(&mut *tx)
-                .await?;
-        if stored.as_deref() == Some(key_id) {
-            return Ok(false);
-        }
+        let key_id = key_id.to_owned();
+        let cleared = self
+            .write(move |conn| {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let stored: Option<String> =
+                    query_scalar("SELECT key_id FROM projection_state WHERE id = 0")
+                        .fetch_one(&tx)?;
+                if stored.as_ref() == Some(&key_id) {
+                    return Ok(false);
+                }
 
-        db::query("DELETE FROM reproject_watermark").execute(&mut *tx).await?;
-        db::query("UPDATE projection_state SET key_id = ? WHERE id = 0")
-            .bind(key_id)
-            .execute(&mut *tx)
+                query("DELETE FROM reproject_watermark").execute(&tx)?;
+                query("UPDATE projection_state SET key_id = ? WHERE id = 0")
+                    .bind(key_id)
+                    .execute(&tx)?;
+                query(BUMP_GENERATION).execute(&tx)?;
+                tx.commit()?;
+                Ok(true)
+            })
             .await?;
-        Self::bump_generation(&mut tx).await?;
-        tx.commit().await?;
-        self.wake_index();
-        Ok(true)
-    }
-
-    /// Record an invalidation, inside the transaction making it.
-    pub(super) async fn bump_generation(conn: &mut SqliteConnection) -> Result<(), DbError> {
-        db::query(BUMP_GENERATION).execute(conn).await?;
-        Ok(())
+        if cleared {
+            self.wake_index();
+        }
+        Ok(cleared)
     }
 
     /// Make the next reprojection into the sidecar at `path` a full one, without migrating or
@@ -254,34 +242,33 @@ impl AiSessionDatabase {
         if let Some(fallback) = &self.fallback {
             fallback.remove()?;
         }
-        let mut tx = self.db.pool().begin_with("BEGIN IMMEDIATE").await?;
-        // Messages first: they reference their sessions.
-        for sql in [
-            "DELETE FROM search_removals",
-            "DELETE FROM deleted_messages",
-            "DELETE FROM deleted_tool_calls",
-            "DELETE FROM deleted_threads",
-            "DELETE FROM harness_replay",
-            "DELETE FROM session_terms",
-            "DELETE FROM msg_meta",
-            "DELETE FROM messages",
-            "DELETE FROM calls",
-            "DELETE FROM sessions",
-            "DELETE FROM reproject_watermark",
-        ] {
-            db::query(sql).execute(&mut *tx).await?;
-        }
-        let packed: bool = db::query_scalar(HAS_CHECKPOINTS).fetch_one(&mut *tx).await?;
-        if packed {
-            db::query(CLAMP_CHECKPOINTS).execute(&mut *tx).await?;
-        }
-        db::query(
-            "UPDATE projection_state SET search_index_ready = 1, last_removal = 0 WHERE id = 0",
-        )
-        .execute(&mut *tx)
+        self.write(|conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            // Messages first: they reference their sessions.
+            for sql in [
+                "DELETE FROM search_removals",
+                "DELETE FROM deleted_messages",
+                "DELETE FROM deleted_tool_calls",
+                "DELETE FROM deleted_threads",
+                "DELETE FROM harness_replay",
+                "DELETE FROM session_terms",
+                "DELETE FROM msg_meta",
+                "DELETE FROM messages",
+                "DELETE FROM calls",
+                "DELETE FROM sessions",
+                "DELETE FROM reproject_watermark",
+            ] {
+                query(sql).execute(&tx)?;
+            }
+            query(
+                "UPDATE projection_state SET search_index_ready = 1, last_removal = 0 WHERE id = 0",
+            )
+            .execute(&tx)?;
+            query(BUMP_GENERATION).execute(&tx)?;
+            tx.commit()?;
+            Ok(())
+        })
         .await?;
-        Self::bump_generation(&mut tx).await?;
-        tx.commit().await?;
         self.wake_index();
         Ok(())
     }
@@ -290,7 +277,7 @@ impl AiSessionDatabase {
     async fn invalidate_tables(sqlite: &Sqlite) -> Result<(), DbError> {
         let mut tx = sqlite.pool().begin_with("BEGIN IMMEDIATE").await?;
         db::query("DELETE FROM reproject_watermark").execute(&mut *tx).await?;
-        Self::bump_generation(&mut tx).await?;
+        db::query(BUMP_GENERATION).execute(&mut *tx).await?;
         tx.commit().await?;
         Ok(())
     }

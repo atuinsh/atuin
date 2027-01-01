@@ -8,16 +8,15 @@
 mod common;
 
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use atuin_client::history::HistoryId;
 use atuin_client::history::store::HistoryRecord;
 use atuin_client::settings::{CaptureLimits, OutputCapture, Search};
-use atuin_daemon::HistoryJournal;
 use atuin_daemon::grpc::history::pb::tail_history_reply::Event;
-use common::{TestEnv, capture, history};
+use common::{TestEnv, capture, history, history_at};
 use futures::future::join_all;
+use jiff::{SignedDuration, Timestamp};
 use rstest::*;
 
 /// Rows large enough that a full index reload takes hundreds of milliseconds in a debug build.
@@ -218,25 +217,33 @@ async fn finishes_racing_deletes_of_their_command_count_each_run_once() {
     const COMMAND: &str = "echo raced";
     const RACES: usize = 32;
     let env = TestEnv::builder().build().await;
-    let finish = |journal: Arc<HistoryJournal>, command: &'static str| async move {
-        let id = journal.start_cmd(history(command));
-        journal.finish(id, 0, Duration::from_millis(1)).await.unwrap();
-        id
+    // The history db keeps one run per command, directory and timestamp. The clock of macOS counts
+    // whole microseconds, so two racing runs can read the same time from it.
+    let first_start = Timestamp::now();
+    let mut starts = (0..).map(|run| first_start + SignedDuration::from_micros(run));
+    let mut finish = |command: &str| {
+        let journal = env.journal.clone();
+        let entry = history_at(command, starts.next().expect("the range has no end"));
+        async move {
+            let id = journal.start_cmd(entry);
+            journal.finish(id, 0, Duration::from_millis(1)).await.unwrap();
+            id
+        }
     };
     let mut doomed = Vec::with_capacity(RACES);
     for _ in 0..RACES {
-        doomed.push(finish(env.journal.clone(), COMMAND).await);
+        doomed.push(finish(COMMAND).await);
     }
     // These runs keep the command in the index through every update.
     for _ in 0..2 {
-        finish(env.journal.clone(), COMMAND).await;
+        finish(COMMAND).await;
     }
-    finish(env.journal.clone(), "echo bystander").await;
+    finish("echo bystander").await;
 
     let mut finishes = Vec::with_capacity(RACES);
     let mut deletes = Vec::with_capacity(RACES);
     for id in doomed {
-        finishes.push(tokio::spawn(finish(env.journal.clone(), COMMAND)));
+        finishes.push(tokio::spawn(finish(COMMAND)));
         let journal = env.journal.clone();
         deletes.push(tokio::spawn(async move {
             journal.delete(&[id], &Search::default()).await.unwrap()

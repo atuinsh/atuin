@@ -29,7 +29,14 @@ tracing-subscriber = { workspace = true }
 typed-builder = { workspace = true }
 
 [dev-dependencies]
+criterion = { workspace = true }
+easy-cast = { workspace = true }
 rstest = { workspace = true }
+uuid = { workspace = true }
+
+[[bench]]
+name = "kv"
+harness = false
 
 [lints]
 workspace = true

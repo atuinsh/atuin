@@ -108,6 +108,7 @@ mod packer;
 pub(crate) mod record;
 
 pub use packer::{PackingError, try_pack};
-#[cfg(test)]
-pub(crate) use record::PackManifestRecordView;
+/// Public only for the benchmarks.
+#[doc(hidden)]
+pub use record::PackManifestRecordView;
 pub use record::PackedPackfile;

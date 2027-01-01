@@ -1,8 +1,11 @@
 //! Rendering tests: the picker drawn from the fake source into ratatui's `TestBackend`.
 
+use std::sync::mpsc;
+
 use atuin_client::settings::{KeymapMode, Settings, Style as UiStyle};
 use atuin_client::theme::ThemeManager;
 use atuin_client::tui::cursor::Cursor;
+use atuin_common::os::clipboard::Clipboard;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;
@@ -31,7 +34,7 @@ async fn loaded(settings: &Settings, query: &str, tab: usize) -> State {
     let resumer = FakeResumer::default();
     let mut state = State::new(settings, fake::context(), "");
     state.now = Box::new(fake::now);
-    state.copy_to_clipboard = |_| Ok(());
+    state.clipboard = Clipboard::from_env().with_mock(|_| Ok(()));
     state.input = Cursor::from(query.to_owned());
     state.input.end();
     while let Some((generation, filter)) = state.next_search() {
@@ -1318,7 +1321,7 @@ async fn the_chooser_opens_when_there_is_a_choice() {
     use std::sync::Arc;
 
     use super::state::Pending;
-    use super::{Outcome, accept, worker};
+    use super::{Outcome, accept, finish_copy, worker};
 
     let mut s = settings();
     s.threads.filter_mode = Some(atuin_client::settings::AiSessionFilterMode::Global);
@@ -1339,11 +1342,15 @@ async fn the_chooser_opens_when_there_is_a_choice() {
 
     // ctrl-y copies the original's command; it never asks.
     let mut state = loaded(&s, "", 0).await;
+    let (sender, copied) = mpsc::channel();
+    state.clipboard =
+        Clipboard::from_env().with_mock(move |text| Ok(sender.send(text.to_owned())?));
     let outcome = accept(&mut state, Pending::Copy, resumer.as_ref(), &requests, true);
     assert_eq!(outcome, None);
+    finish_copy(&mut state).await;
     assert!(state.chooser.is_none());
     let (status, _) = state.status.as_ref().expect("says that it copied");
-    assert!(status.starts_with("copied: "), "{status}");
+    assert_eq!(*status, format!("copied: {}", copied.try_recv().unwrap()));
 
     let mut state = loaded(&s, "theme preview", 0).await;
     let outcome = accept(&mut state, Pending::Resume, resumer.as_ref(), &requests, false);

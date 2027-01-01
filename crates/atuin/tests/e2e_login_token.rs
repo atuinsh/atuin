@@ -17,11 +17,12 @@ fn login(token: &str, args: &[&str]) -> Output {
     Process::spawn(command).wait()
 }
 
-/// Without a valid prefix, the token is refused before login contacts the Hub.
+/// Each of these is refused before login contacts the Hub.
 #[rstest]
 #[case::from_the_environment("not-a-hub-token", &[], "start with `atapi_`")]
 #[case::flag_wins("atapi_0123456789abcdef", &["--token", "not-a-hub-token"], "start with `atapi_`")]
 #[case::conflicts_with_a_username("atapi_0123456789abcdef", &["-u", "u"], "cannot be used with")]
+#[case::empty_is_unset("", &["-u", "u", "--reset-store"], "must be run from a terminal")]
 fn login_reads_the_token_variable(
     #[case] token: &str,
     #[case] args: &[&str],

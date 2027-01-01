@@ -3,9 +3,12 @@ use std::io::{IsTerminal as _, Write, stderr, stdout};
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
-use atuin_client::database::{Context, DbSearchMode, OptFilters, Sqlite, current_context};
+use atuin_client::database::{
+    Context, DbSearchMode, OptFilters, Sqlite, current_context, ranking_terms,
+};
 use atuin_client::history::store::HistoryStore;
 use atuin_client::history::{AuthorPattern, History, HistoryId};
+use atuin_client::ordering::reorder_fuzzy;
 use atuin_client::record::sqlite_store::SqliteStore;
 use atuin_client::settings::{FilterMode, KeymapMode, RequestedSearchMode, Settings};
 use atuin_client::theme::Theme;
@@ -17,6 +20,7 @@ use atuin_common::userio::log::Held;
 use atuin_common::{userio, utils};
 use clap::Parser;
 use eyre::{Context as _, Result};
+use futures_util::TryStreamExt as _;
 use tracing::instrument;
 
 use super::history::{JsonStyle, ListMode};
@@ -415,6 +419,9 @@ async fn run_non_interactive(
 /// de-duplication leaves it short. Unless `--include-duplicates` is set, a command
 /// contributed by a higher-priority mode is dropped from lower-priority ones. The user's
 /// `offset` then applies to the combined, ordered result stream.
+///
+/// The matches on a page are the same in every search mode. A fuzzy search ranks each mode's
+/// matches within the page.
 #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap, clippy::cast_sign_loss)]
 async fn search_filter_modes(
     db: &Sqlite,
@@ -441,7 +448,9 @@ async fn search_filter_modes(
     let offset = opt_filter.offset.unwrap_or(0).max(0);
     let target = offset.saturating_add(limit);
 
-    let mut results = Vec::new();
+    // The matches of each mode, newest first.
+    let mut matches: Vec<Vec<History>> = Vec::with_capacity(modes.len());
+    let mut collected = 0;
     // Commands already contributed by a higher-priority mode, so each appears only once.
     let mut seen = std::collections::HashSet::new();
 
@@ -451,26 +460,29 @@ async fn search_filter_modes(
         // already-seen commands - the most this mode could collide with - so a single
         // query usually suffices.
         let mut page_offset = 0;
+        matches.push(Vec::new());
         loop {
-            let remaining = target - results.len() as i64;
+            let remaining = target - collected;
             if remaining <= 0 {
                 break 'modes;
             }
 
             let fetch = remaining + seen.len() as i64;
             let mut found = db
-                .search(search_mode, filter_mode, context, query, OptFilters {
+                .search_rows(search_mode, filter_mode, context, query, &OptFilters {
                     limit: Some(fetch),
                     offset: Some(page_offset),
                     ..opt_filter.clone()
-                })
+                })?
+                .try_collect::<Vec<_>>()
                 .await?;
 
             let fetched = found.len() as i64;
             if !opt_filter.include_duplicates {
                 found.retain(|h| seen.insert(h.command.clone()));
             }
-            results.append(&mut found);
+            collected += found.len() as i64;
+            matches.last_mut().expect("this mode's matches were pushed").append(&mut found);
 
             // A short page means this mode has no more results to page through.
             if fetched < fetch {
@@ -480,9 +492,17 @@ async fn search_filter_modes(
         }
     }
 
-    // Apply the user's offset and limit to the combined, ordered stream.
-    results.drain(..(offset as usize).min(results.len()));
-    results.truncate(limit as usize);
+    // Rank only what is on the page. Ranking everything that was collected would move matches
+    // between pages, because each page collects more than the page before it.
+    let terms = ranking_terms(query);
+    let (mut skip, mut take) = (offset as usize, limit as usize);
+    let mut results = Vec::new();
+    for found in matches {
+        let page: Vec<_> = found.iter().skip(skip).take(take).cloned().collect();
+        skip = skip.saturating_sub(found.len());
+        take -= page.len();
+        results.extend(reorder_fuzzy(search_mode, &terms, page));
+    }
     Ok(results)
 }
 
@@ -638,6 +658,63 @@ mod tests {
             // Not a special value; a typo'd one is an author name, as it was before.
             AuthorPattern::Name("$all-users".to_owned()),
         ],);
+    }
+
+    /// A command that ranks last must not come back on every page.
+    #[rstest]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_pages_of_a_fuzzy_search_hold_every_match_once(
+        #[values(&[FilterMode::Global], &[FilterMode::Session, FilterMode::Global])]
+        modes: &[FilterMode],
+        #[values(1, 3, 7)] limit: i64,
+    ) {
+        let db = Sqlite::new("sqlite::memory:", Duration::from_secs(5)).await.unwrap();
+        for i in 0..20_i64 {
+            // The spread-out matches rank below the exact ones.
+            let command = if i % 3 == 0 {
+                format!("g-i-t {i}")
+            } else {
+                format!("git {i}")
+            };
+            let mut h: History = History::capture()
+                .timestamp(Timestamp::from_second(1_700_000_000 + i).unwrap())
+                .command(command)
+                .cwd("/dir")
+                .cmd_origin(CmdOrigin::try_from("H:u".to_owned()).unwrap())
+                .build()
+                .into();
+            h.session = if i % 2 == 0 {
+                "S"
+            } else {
+                "X"
+            }
+            .to_owned();
+            db.save(&h).await.unwrap();
+        }
+
+        let mut commands = Vec::new();
+        for offset in (0..20).step_by(usize::try_from(limit).unwrap()) {
+            let page = search_filter_modes(
+                &db,
+                DbSearchMode::Fuzzy,
+                &test_context(),
+                modes,
+                "git",
+                OptFilters {
+                    limit: Some(limit),
+                    offset: Some(offset),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            commands.extend(page.into_iter().map(|h| h.command));
+        }
+
+        assert_eq!(commands.len(), 20);
+        commands.sort();
+        commands.dedup();
+        assert_eq!(commands.len(), 20);
     }
 
     async fn search_commands(modes: &[FilterMode], opt_filter: OptFilters<'_>) -> Vec<String> {

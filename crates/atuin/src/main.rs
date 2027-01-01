@@ -2,6 +2,7 @@
 #![allow(clippy::use_self, clippy::missing_const_for_fn)] // not 100% reliable
 #![allow(clippy::assert_is_empty, reason = "comparing with a typed empty array is harder to read")]
 
+use atuin_common::panic::ExitOnClosedStdout;
 use clap::Parser;
 use clap::builder::Styles;
 use clap::builder::styling::{AnsiColor, Effects};
@@ -21,6 +22,11 @@ pub(crate) mod shell;
 
 #[cfg(feature = "sync")]
 mod sync;
+
+/// musl's own `malloc` is slow, mostly when several threads allocate.
+#[cfg(target_env = "musl")]
+#[global_allocator]
+static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const SHA: &str = env!("GIT_HASH");
@@ -53,5 +59,6 @@ impl Atuin {
 }
 
 fn main() -> Result<(), CliError> {
+    ExitOnClosedStdout::install();
     Ok(Atuin::couture_parse().run()?)
 }

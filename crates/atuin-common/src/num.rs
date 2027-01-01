@@ -114,6 +114,83 @@ impl Display for Abbreviated {
     }
 }
 
+/// Returned by [`DisplayCompactExt::display_compact`] when `max_width` is below the minimum.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("max_width is {0}, but the minimum is {min}", min = CompactDisplay::MIN_WIDTH)]
+pub struct MaxWidthTooSmall(pub usize);
+
+/// Compact rendering of unsigned integers.
+pub trait DisplayCompactExt {
+    /// Render the number in at most `max_width` columns, such as `7590`, `75K` or `1.5M` in four.
+    ///
+    /// The number is exact if all its digits fit. Otherwise it rounds down to as many decimal
+    /// places as fit, without trailing zeros.
+    ///
+    /// The minimum max_width is 3.
+    fn display_compact(self, max_width: usize) -> Result<CompactDisplay, MaxWidthTooSmall>;
+}
+
+/// Implements [`DisplayCompactExt`] for each `$t`, which must fit in a [`u64`].
+macro_rules! impl_display_compact {
+    ($($t:ty),* $(,)?) => {$(
+        impl DisplayCompactExt for $t {
+            fn display_compact(self, max_width: usize) -> Result<CompactDisplay, MaxWidthTooSmall> {
+                if max_width < CompactDisplay::MIN_WIDTH {
+                    return Err(MaxWidthTooSmall(max_width));
+                }
+                Ok(CompactDisplay {
+                    number: u64::conv(self),
+                    max_width,
+                })
+            }
+        }
+    )*};
+}
+
+impl_display_compact!(u8, u16, u32, u64, usize);
+
+/// [`Display`] adapter produced by [`DisplayCompactExt::display_compact`].
+///
+/// The formatter's options, such as its width, don't apply to the number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompactDisplay {
+    number: u64,
+    max_width: usize,
+}
+
+impl CompactDisplay {
+    /// The fewest columns that every number fits in.
+    const MIN_WIDTH: usize = 3;
+
+    /// The letters for a thousand, a million and so on, up to the largest unit in a [`u64`].
+    const SUFFIXES: [char; 6] = ['K', 'M', 'B', 'T', 'P', 'E'];
+}
+
+impl Display for CompactDisplay {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let digits = self.number.to_string();
+        if digits.len() <= self.max_width {
+            return f.write_str(&digits);
+        }
+
+        let room = self.max_width - 1; // The suffix takes one column.
+        let mut thousands = (digits.len() - 1) / 3;
+        if digits.len() - 3 * thousands > room {
+            thousands += 1; // `759K` is too wide for three columns, but `.7M` fits.
+        }
+        let suffix = Self::SUFFIXES[thousands - 1];
+        let (whole, rest) = digits.split_at(digits.len() - 3 * thousands);
+
+        let places = (room - whole.len()).saturating_sub(1).min(rest.len());
+        let fraction = rest[..places].trim_end_matches('0');
+        if fraction.is_empty() {
+            write!(f, "{whole}{suffix}")
+        } else {
+            write!(f, "{whole}.{fraction}{suffix}")
+        }
+    }
+}
+
 /// Multiplication into a wider type, which never overflows.
 pub trait WideningMul {
     /// A type wide enough for the product of any two `Self`s.
@@ -340,6 +417,42 @@ mod tests {
         #[test]
         fn abbreviated_counts_below_a_thousand_in_full(count in 0..1_000u64) {
             prop_assert_eq!(Abbreviated(count).to_string(), count.to_string());
+        }
+    }
+
+    #[rstest]
+    #[case::zero(0, 4, "0")]
+    #[case::exact_at_the_limit(9999, 4, "9999")]
+    #[case::shortened_past_the_limit(10_000, 4, "10K")]
+    #[case::rounds_down(999_999, 4, "999K")]
+    #[case::drops_trailing_zeros(1_000_000, 4, "1M")]
+    #[case::one_decimal_place(1_590_000, 4, "1.5M")]
+    #[case::no_room_for_a_decimal_place(10_900_000, 4, "10M")]
+    #[case::largest(u64::MAX, 4, "18E")]
+    #[case::more_room_shows_more_places(12_345_678, 7, "12.345M")]
+    #[case::keeps_zeros_after_the_point(1_050_000, 5, "1.05M")]
+    #[case::three_columns(7590, 3, "7K")]
+    #[case::three_columns_below_one_unit(759_000, 3, ".7M")]
+    #[case::largest_in_full(u64::MAX, 20, "18446744073709551615")]
+    fn compact_cases(#[case] number: u64, #[case] max_width: usize, #[case] expected: &str) {
+        assert_eq!(number.display_compact(max_width).unwrap().to_string(), expected);
+    }
+
+    #[rstest]
+    fn compact_rejects_a_width_below_three(#[values(0, 2)] max_width: usize) {
+        assert_eq!(7_u64.display_compact(max_width), Err(MaxWidthTooSmall(max_width)));
+    }
+
+    proptest! {
+        /// The shift draws as many small numbers as large ones.
+        #[test]
+        fn compact_fits_in_the_width(
+            bits: u64,
+            shift in 0_u32..64,
+            max_width in CompactDisplay::MIN_WIDTH..=20,
+        ) {
+            let text = (bits >> shift).display_compact(max_width).unwrap().to_string();
+            prop_assert!(text.len() <= max_width, "{} is wider than {}", text, max_width);
         }
     }
 

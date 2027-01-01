@@ -4,7 +4,7 @@ members = ["crates/*"]
 exclude = ["ui/backend"]
 
 [workspace.package]
-version = "18.29.0"
+version = "18.30.1"
 authors = ["Ellie Huxtable <ellie@atuin.sh>"]
 # Windows needs 1.101: the daemon's autostart calls `CommandExt::inherit_handles`. This field can't
 # differ by platform, and Linux distributions build Atuin with an older Rust.
@@ -15,23 +15,23 @@ repository = "https://github.com/atuinsh/atuin"
 readme = "README.md"
 
 [workspace.dependencies]
-atuin-ai = { path = "crates/atuin-ai", version = "18.29.0", default-features = false }
-atuin-client = { path = "crates/atuin-client", version = "18.29.0" }
-atuin-common = { path = "crates/atuin-common", version = "18.29.0" }
-atuin-daemon = { path = "crates/atuin-daemon", version = "18.29.0", default-features = false }
-atuin-desktop-capture = { path = "crates/atuin-desktop-capture", version = "18.29.0", default-features = false }
-atuin-domain = { path = "crates/atuin-domain", version = "18.29.0" }
-atuin-dotfiles = { path = "crates/atuin-dotfiles", version = "18.29.0" }
-atuin-history = { path = "crates/atuin-history", version = "18.29.0" }
-atuin-kv = { path = "crates/atuin-kv", version = "18.29.0" }
-atuin-octavo = { path = "crates/atuin-octavo", version = "18.29.0" }
-atuin-pty-proxy = { path = "crates/atuin-pty-proxy", version = "18.29.0", default-features = false }
-atuin-scripts = { path = "crates/atuin-scripts", version = "18.29.0" }
-atuin-server = { path = "crates/atuin-server", version = "18.29.0" }
+atuin-ai = { path = "crates/atuin-ai", version = "18.30.1", default-features = false }
+atuin-client = { path = "crates/atuin-client", version = "18.30.1" }
+atuin-common = { path = "crates/atuin-common", version = "18.30.1" }
+atuin-daemon = { path = "crates/atuin-daemon", version = "18.30.1", default-features = false }
+atuin-desktop-capture = { path = "crates/atuin-desktop-capture", version = "18.30.1", default-features = false }
+atuin-domain = { path = "crates/atuin-domain", version = "18.30.1" }
+atuin-dotfiles = { path = "crates/atuin-dotfiles", version = "18.30.1" }
+atuin-history = { path = "crates/atuin-history", version = "18.30.1" }
+atuin-kv = { path = "crates/atuin-kv", version = "18.30.1" }
+atuin-octavo = { path = "crates/atuin-octavo", version = "18.30.1" }
+atuin-pty-proxy = { path = "crates/atuin-pty-proxy", version = "18.30.1", default-features = false }
+atuin-scripts = { path = "crates/atuin-scripts", version = "18.30.1" }
+atuin-server = { path = "crates/atuin-server", version = "18.30.1" }
 atuin-vt100 = "0.19"
 atuin-vte = "0.15"
-atuin-wrapped-film = { path = "crates/atuin-wrapped-gfx/film", version = "18.29.0" }
-atuin-wrapped-gfx = { path = "crates/atuin-wrapped-gfx", version = "18.29.0" }
+atuin-wrapped-film = { path = "crates/atuin-wrapped-gfx/film", version = "18.30.1" }
+atuin-wrapped-gfx = { path = "crates/atuin-wrapped-gfx", version = "18.30.1" }
 
 ansi-to-tui = { version = "9", default-features = false }
 arboard = { version = "3", default-features = false }
@@ -173,7 +173,7 @@ service-manager = { package = "atuin-service-manager", version = "0.12", default
 sha2 = "0.11"
 shellexpand = "3"
 shlex = "2"
-smolqlite = "0.1.2"
+smolqlite = "0.1.3"
 sql-builder = "3"
 sqlx = { version = "0.9", features = ["runtime-tokio", "uuid"] }
 strsim = "0.11"
@@ -184,6 +184,10 @@ tantivy = { version = "0.27", default-features = false, features = ["mmap", "lz4
 tempfile = { version = "3" }
 terminal-colorsaurus = "1"
 thiserror = "2"
+# jemalloc is built for one page size, and it aborts on a kernel with larger pages. Before 0.7.1, that
+# was the page size of the build machine. From 0.7.1, it is 64K on aarch64 Linux, which also works on
+# kernels with smaller pages. The feature makes C code, such as the bundled SQLite, use jemalloc too.
+tikv-jemallocator = { version = "0.8", features = ["unprefixed_malloc_on_supported_platforms"] }
 # Only for the boundary with interim, which has no jiff 1.x support yet. Several dependencies
 # (plist, ratatui-widgets, rusty_paseto, tracing-appender) keep time in the tree regardless.
 time = "0.3"
@@ -225,6 +229,8 @@ whoami = "2"
 # held at 0.61: mio 1 pins windows-sys 0.61; bumping would add another copy
 windows-sys = { version = "0.61", features = ["Win32_System_Console", "Win32_System_Threading", "Win32_Foundation", "Win32_Storage_FileSystem"] }
 wiremock = "0.6"
+wl-clipboard-rs = "0.9"
+x11rb = { version = "0.13", features = ["xfixes"] }
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 # No defaults: `encoding` pulls encoding_rs, and Atuin only parses YAML from strings.
 yaml-rust2 = { version = "0.13", default-features = false }
@@ -278,6 +284,8 @@ panic = "abort"
 [profile.dist.package]
 atuin-client.opt-level = 3
 atuin-common.opt-level = 3
+# The fuzzy search. It's as fast as at 3, and the binary is 2 MB smaller.
+atuin-daemon.opt-level = "s"
 atuin-domain.opt-level = 3
 atuin-history.opt-level = 3
 atuin-pty-proxy.opt-level = 3
@@ -317,6 +325,10 @@ uuid.opt-level = 3
 time.opt-level = 3
 unicode-segmentation.opt-level = 3
 unicode-width.opt-level = 3
+# Drawing the TUI. At "z", a frame of the interactive search takes about 50% longer.
+ratatui-core.opt-level = 3
+ratatui-crossterm.opt-level = 3
+ratatui-widgets.opt-level = 3
 
 [profile.profiling]
 inherits = "dist"

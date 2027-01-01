@@ -18,6 +18,11 @@ use tracing_subscriber::filter::LevelFilter;
 use tracing_subscriber::prelude::*;
 use tracing_subscriber::{EnvFilter, fmt};
 
+/// musl's own `malloc` is slow, mostly when several threads allocate.
+#[cfg(target_env = "musl")]
+#[global_allocator]
+static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
 #[derive(Parser, Debug)]
 #[clap(name = "atuin-server", about = "Atuin sync server", version, infer_subcommands = true)]
 enum Cmd {

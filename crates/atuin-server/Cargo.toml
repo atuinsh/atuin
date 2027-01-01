@@ -32,7 +32,7 @@ path = "src/bin/main.rs"
 vendored-tls = ["reqwest/native-tls-vendored"]
 
 [dependencies]
-atuin-common = { workspace = true, features = ["cli-reference", "db"] }
+atuin-common = { workspace = true, features = ["cli-reference", "db", "sqlite"] }
 atuin-domain = { workspace = true, features = ["axum"] }
 
 argon2 = { workspace = true }
@@ -66,12 +66,17 @@ tracing-subscriber = { workspace = true }
 url = { workspace = true }
 uuid = { workspace = true }
 
+[target.'cfg(target_env = "musl")'.dependencies]
+tikv-jemallocator = { workspace = true }
+
 # Integration tests in tests/ spin up a real server and drive it with the
 # client's api_client. atuin-client is only a dev dependency here so the client
 # binary crate stays free of server/postgres deps (see issue #2884).
 [dev-dependencies]
 # TODO(taylordotfish): in Rust 1.99 we can change this to `workspace = true`
-atuin-client = { path = "../atuin-client", version = "18.29.0", default-features = false, features = ["sync"] }
+atuin-client = { path = "../atuin-client", version = "18.30.1", default-features = false, features = ["sync"] }
+atuin-common = { workspace = true, features = ["test-utils"] }
+criterion = { workspace = true }
 futures-util = { workspace = true }
 percent-encoding = { workspace = true }
 proptest = { workspace = true }
@@ -79,6 +84,10 @@ rstest = { workspace = true }
 tempfile = { workspace = true }
 tower = { workspace = true, features = ["util"] }
 tracing-tree = { workspace = true }
+
+[[bench]]
+name = "requests"
+harness = false
 
 [lints]
 workspace = true

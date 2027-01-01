@@ -7,12 +7,14 @@ use std::fmt::{self, Display};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead as _, BufReader, Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use atuin_common::clipboard::{self, CopyError};
 use atuin_common::executable::resolve_in_dirs;
+use atuin_common::os::clipboard::{Clipboard, CopyError};
 use atuin_common::path::PathBufExt as _;
 use atuin_common::shell::Shell;
 use atuin_common::{quote, secrets};
+use tokio::sync::Mutex;
 
 use super::facts::typo::Typo;
 use super::player::script::Action;
@@ -278,11 +280,17 @@ pub fn is_in_path(name: &str, search_path: &OsStr) -> bool {
 }
 
 /// Whether the film's actions change the viewer's files and clipboard.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone)]
 pub enum Effects {
-    Real,
+    Real(Arc<Mutex<Clipboard>>),
     /// Every action changes nothing and succeeds, as a demo's actions do.
     Simulated,
+}
+
+impl Effects {
+    pub fn real() -> Self {
+        Self::Real(Arc::new(Mutex::new(Clipboard::from_env())))
+    }
 }
 
 /// How an action that succeeded went.
@@ -305,16 +313,16 @@ pub enum ActionError {
 }
 
 /// Performs `action`, or with [`Effects::Simulated`], succeeds without changing anything.
-pub fn perform(action: &Action, effects: Effects) -> Result<Performed, ActionError> {
+pub async fn perform(action: &Action, effects: &Effects) -> Result<Performed, ActionError> {
     match effects {
         Effects::Simulated => Ok(Performed::Simulated),
-        Effects::Real => match action {
+        Effects::Real(clipboard) => match action {
             Action::AppendLine { path, line } => Ok(match append_line(path, line)? {
                 Appended::Added => Performed::Done,
                 Appended::AlreadyThere => Performed::AlreadyThere,
             }),
             Action::Copy(text) => {
-                clipboard::copy(text)?;
+                clipboard.lock().await.copy(text).await?;
                 Ok(Performed::Done)
             }
         },
@@ -325,6 +333,7 @@ pub fn perform(action: &Action, effects: Effects) -> Result<Performed, ActionErr
 mod tests {
     use std::fs;
     use std::path::Path;
+    use std::sync::mpsc;
 
     use proptest::prelude::*;
     use rstest::{fixture, rstest};
@@ -683,41 +692,59 @@ mod tests {
 
     /// Performing the same append twice writes the alias once, and says so the second time.
     #[rstest]
-    fn real_append_twice_writes_once(dir: TempDir) {
+    #[tokio::test]
+    async fn real_append_twice_writes_once(dir: TempDir) {
         let path = dir.path().join(".zshrc");
         let append = Action::AppendLine {
             path: path.clone(),
             line: LINE.to_owned(),
         };
-        assert!(matches!(perform(&append, Effects::Real), Ok(Performed::Done)));
-        assert!(matches!(perform(&append, Effects::Real), Ok(Performed::AlreadyThere)));
+        let effects = Effects::real();
+        assert!(matches!(perform(&append, &effects).await, Ok(Performed::Done)));
+        assert!(matches!(perform(&append, &effects).await, Ok(Performed::AlreadyThere)));
         assert_eq!(fs::read_to_string(&path).unwrap(), MARKED);
     }
 
     #[rstest]
-    fn simulated_actions_change_nothing(dir: TempDir) {
+    #[tokio::test]
+    async fn a_real_copy_puts_the_text_on_the_clipboard() {
+        let (sender, copied) = mpsc::channel();
+        let clipboard =
+            Clipboard::from_env().with_mock(move |text| Ok(sender.send(text.to_owned())?));
+        let copy = Action::Copy(LINE.to_owned());
+
+        let performed = perform(&copy, &Effects::Real(Arc::new(Mutex::new(clipboard)))).await;
+
+        assert!(matches!(performed, Ok(Performed::Done)));
+        assert_eq!(copied.try_recv().unwrap(), LINE);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn simulated_actions_change_nothing(dir: TempDir) {
         let path = dir.path().join(".zshrc");
         let append = Action::AppendLine {
             path: path.clone(),
             line: LINE.to_owned(),
         };
-        assert!(matches!(perform(&append, Effects::Simulated), Ok(Performed::Simulated)));
+        assert!(matches!(perform(&append, &Effects::Simulated).await, Ok(Performed::Simulated)));
         assert!(!path.exists());
 
         let copy = Action::Copy(LINE.to_owned());
-        assert!(matches!(perform(&copy, Effects::Simulated), Ok(Performed::Simulated)));
+        assert!(matches!(perform(&copy, &Effects::Simulated).await, Ok(Performed::Simulated)));
     }
 
     /// A file in the place of the rc file's directory fails the write, even for `root`.
     #[rstest]
-    fn real_append_reports_a_write_error(dir: TempDir) {
+    #[tokio::test]
+    async fn real_append_reports_a_write_error(dir: TempDir) {
         let blocker = dir.path().join(".config");
         fs::write(&blocker, "").unwrap();
         let append = Action::AppendLine {
             path: blocker.join("fish/config.fish"),
             line: LINE.to_owned(),
         };
-        assert!(matches!(perform(&append, Effects::Real), Err(ActionError::Write(_))));
+        assert!(matches!(perform(&append, &Effects::real()).await, Err(ActionError::Write(_))));
         assert_eq!(fs::read_to_string(&blocker).unwrap(), "");
     }
 }
