@@ -113,7 +113,7 @@ steps:
       <<: *test-engine
       RUST_TOOLCHAIN: none
       CARGO_TOOLS: nextest bktec
-      APT_PACKAGES: "zsh fish xz-utils dbus-daemon xvfb xclip"
+      APT_PACKAGES: "zsh fish xz-utils dbus-daemon xvfb xclip tmux"
       ATUIN_DB_URI: postgres://atuin:pass@127.0.0.1:5432/atuin
       ATUIN_E2E_REQUIRE_SHELLS: "1"
       # Test databases live in tempdirs; tmpfs keeps concurrent SQLite WAL
@@ -217,7 +217,7 @@ steps:
       <<: *test-engine
       # pnpm: --all-features builds atuin's agent plugin.
       CARGO_TOOLS: nextest bktec pnpm
-      BREW_PACKAGES: "bash fish"
+      BREW_PACKAGES: "bash fish tmux"
       ATUIN_E2E_REQUIRE_SHELLS: "1"
     command:
       - *restore-macos
@@ -347,6 +347,9 @@ steps:
       - "crates/atuin-daemon/**"
       - "crates/atuin-domain/**"
       - "crates/atuin-history/**"
+      - "crates/atuin-kv/**"
+      - "crates/atuin-pty-proxy/**"
+      - "crates/atuin-server/**"
       - ".buildkite/pipeline.yml"
       - ".buildkite/scripts/toolchain.sh"
     agents: *linux-large
@@ -359,7 +362,7 @@ steps:
       - *restore
       - *toolchain
       - *save-toolchain
-      - 'section ":hammer: Build the benchmarks" cargo codspeed build -p atuin-client -p atuin-daemon -p atuin-history --bench client --bench search --bench smart_sort'
+      - 'section ":hammer: Build the benchmarks" cargo codspeed build -p atuin-client -p atuin-common -p atuin-daemon -p atuin-history -p atuin-kv -p atuin-pty-proxy -p atuin-server --features atuin-client/ai,atuin-common/ai,atuin-common/test-utils --bench client --bench kv --bench output --bench requests --bench save --bench search --bench secrets --bench smart_sort --bench stats --bench sync --bench threads --bench transcripts'
       # Simulation counts instructions and cache misses, so the load on the
       # agent doesn't affect the results.
       - 'section ":chart_with_upwards_trend: codspeed run" codspeed run --mode simulation -- cargo codspeed run'

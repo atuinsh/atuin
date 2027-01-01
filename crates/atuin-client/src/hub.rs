@@ -155,7 +155,8 @@ impl HubAuthSession {
     #[must_use]
     pub fn short_code(&self) -> &str {
         let code = self.code.expose_secret();
-        &code[..code.len().min(SHORT_CODE_LEN)]
+        let end = code.floor_char_boundary(code.len().min(SHORT_CODE_LEN));
+        &code[..end]
     }
 
     /// Poll for the authentication status
@@ -625,6 +626,18 @@ mod tests {
 
         assert!(!format!("{session:?}").contains("s3cret-code"));
         assert_eq!(session.short_code(), "s3cret-c");
+    }
+
+    #[rstest]
+    fn short_code_truncates_on_a_char_boundary() {
+        let hub = Url::parse("https://hub.example").unwrap();
+        let session = HubAuthSession {
+            code: SecretString::from("abcdefgé"),
+            auth_url: hub.clone(),
+            hub_address: hub,
+        };
+
+        assert_eq!(session.short_code(), "abcdefg");
     }
 
     #[rstest]

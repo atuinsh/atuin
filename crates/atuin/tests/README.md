@@ -6,7 +6,7 @@ Tests run the Cargo-built binary in temporary homes with private daemon sockets.
 ATUIN_E2E_REQUIRE_SHELLS=1 cargo nextest run -p atuin --test 'e2e_*'
 ```
 
-Install Bash, Zsh, Fish, and ble.sh first. Missing dependencies fail with
+Install Bash, Zsh, Fish, ble.sh, and tmux first. Missing dependencies fail with
 `ATUIN_E2E_REQUIRE_SHELLS=1`; otherwise their cases skip. CI runs on Linux and
 macOS, with Homebrew Bash on macOS.
 
@@ -25,7 +25,7 @@ macOS, with Homebrew Bash on macOS.
   restored, caught up, forked, switched, or continued in another agent.
 - `e2e_ai_resume_picker`: `atuin threads resume`'s picker and chooser on a PTY, and
   through each shell's widget.
-- `e2e_clipboard`: on Linux, the helper that keeps copied text on the clipboard after
+- `e2e_clipboard`: on Linux, the server that keeps copied text on the clipboard after
   `atuin` exits. It needs Xvfb and xclip. Without them, its cases skip, unless
   `ATUIN_E2E_REQUIRE_SHELLS=1` is set.
 

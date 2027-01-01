@@ -7,6 +7,7 @@
 //! abnormal end the driver puts the terminal back from what the side-car said it had done to it.
 
 use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 use std::future::{self, Future};
 use std::io::{self, Write as _};
 use std::os::unix::process::ExitStatusExt as _;
@@ -75,6 +76,9 @@ pub enum DriverError {
     Io(#[source] std::io::Error),
 }
 
+/// An action that is running, and its report once it has run.
+pub type Performing<'a> = Pin<Box<dyn Future<Output = Prose> + Send + 'a>>;
+
 /// Runs the side-car until it plays the film or declines (design 01 §1.4-§1.8).
 ///
 /// A side-car that can't start, never answers or dies before its first frame is a decline.
@@ -86,7 +90,7 @@ pub enum DriverError {
 pub async fn play<'a, T: Send + 'a, E: Send + 'a>(
     launch: Launch<'a, T, E>,
     scenes: &(dyn Fn(&T) -> FilmScenes + Sync + 'a),
-    perform: &mut (dyn FnMut(ActionId) -> Prose + Send + 'a),
+    perform: &mut (dyn FnMut(ActionId) -> Performing<'a> + Send + 'a),
 ) -> Result<Outcome<'a, T, E>, DriverError> {
     let mut terminal = StdoutTerminal::save();
     let backstops = match launch.terminals {
@@ -477,7 +481,7 @@ async fn read_messages(mut stdout: ChildStdout, messages: mpsc::UnboundedSender<
 async fn drive<'a, T: Send + 'a, E: Send + 'a>(
     launch: Launch<'a, T, E>,
     scenes: &(dyn Fn(&T) -> FilmScenes + Sync + 'a),
-    perform: &mut (dyn FnMut(ActionId) -> Prose + Send + 'a),
+    perform: &mut (dyn FnMut(ActionId) -> Performing<'a> + Send + 'a),
     backstops: &Backstops,
     terminal: &mut (dyn Terminal + Send),
 ) -> Result<Outcome<'a, T, E>, DriverError> {
@@ -543,9 +547,14 @@ async fn drive<'a, T: Send + 'a, E: Send + 'a>(
                     FromSidecar::Ready(_) => forward = listen(),
                     FromSidecar::Act(act) => {
                         let prose = if copy == Some(act.id) {
-                            perform(act.id)
+                            perform(act.id).await
                         } else {
-                            reports.entry(act.id).or_insert_with(|| perform(act.id)).clone()
+                            match reports.entry(act.id) {
+                                Entry::Occupied(report) => report.get().clone(),
+                                Entry::Vacant(report) => {
+                                    report.insert(perform(act.id).await).clone()
+                                }
+                            }
                         };
                         send(&to_child, ToSidecar::Report(Report { id: act.id, prose }));
                     }

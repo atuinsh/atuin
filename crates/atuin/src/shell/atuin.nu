@@ -90,6 +90,25 @@ let _atuin_has_accept = (version).minor >= 107 or (version).major > 0
 # Commands run by the keybindings start with this prefix, which the pre-execution hook skips.
 let _atuin_search_prefix = $'_atuin_search "($ATUIN_KEYBINDING_TOKEN)"'
 
+# Moves the cursor to column 0 of the prompt's first row after a search.
+#
+# A search that scrolls the screen leaves reedline to start a new prompt at the cursor, which is on
+# the prompt's last row. Rows come from newlines in `PROMPT_COMMAND` and the command line, so a
+# wrapped line or a multi-line indicator errs low: the prompt lands a row down, not over output.
+def _atuin_cursor_to_prompt_start [
+    before_cursor: string # The command line up to the cursor when the search started.
+] {
+    let prompt = match ($env.PROMPT_COMMAND? | describe) {
+        "closure" => (try { do $env.PROMPT_COMMAND | into string } catch { "" }),
+        "string" => $env.PROMPT_COMMAND,
+        _ => "",
+    }
+    let rows = ($prompt + $before_cursor | split row "\n" | length) - 1
+    if $rows > 0 {
+        print -n $"(ansi --escape $'($rows)A')\r"
+    }
+}
+
 # The token argument only marks the command line for the pre-execution hook.
 def _atuin_search [_token: string, ...flags: string] {
     let search_env = if $_atuin_has_accept {
@@ -97,9 +116,12 @@ def _atuin_search [_token: string, ...flags: string] {
     } else {
         { ATUIN_QUERY: (commandline) }
     }
-    with-env $search_env {
+    let before_cursor = (commandline | split chars --grapheme-clusters | first (commandline get-cursor) | str join)
+    let output = (with-env $search_env {
         run-external atuin search ...$flags "--interactive" e>| str trim
-    }
+    })
+    _atuin_cursor_to_prompt_start $before_cursor
+    $output
 }
 
 def _atuin_search_cmd [...flags: string] {

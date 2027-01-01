@@ -61,7 +61,10 @@ impl DbError {
         }
         match self {
             // Values that Atuin didn't write.
-            Self::UnknownHarness(_) | Self::InvalidRecordId | Self::InvalidAtuinId => true,
+            Self::UnknownHarness(_)
+            | Self::InvalidRecordId
+            | Self::InvalidAtuinId
+            | Self::InvalidMetadata(_) => true,
             Self::Query(err)
             | Self::Migrate(MigrateError::Execute(err) | MigrateError::ExecuteMigration(err, _)) => {
                 matches!(

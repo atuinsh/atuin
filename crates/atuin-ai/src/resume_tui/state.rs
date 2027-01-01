@@ -13,6 +13,7 @@ use atuin_client::theme::Meaning;
 use atuin_client::tui::cursor::Cursor;
 use atuin_client::tui::key::{KeyCodeValue, KeyInput, SingleKey};
 use atuin_common::harnesstools::continuation::Flattened;
+use atuin_common::os::clipboard::Clipboard;
 use atuin_common::time::TimestampExt as _;
 use atuin_domain::record::HostId;
 use crossterm::event::{Event, KeyEvent, KeyEventKind, MouseButton, MouseEvent, MouseEventKind};
@@ -343,8 +344,9 @@ pub struct State {
     /// status row while it has nothing else to say.
     pub rebuilding: Option<Rebuilding>,
     pub now: Box<dyn Fn() -> Timestamp + Send>,
-    /// Puts text on the clipboard.
-    pub copy_to_clipboard: fn(&str) -> Result<(), atuin_common::clipboard::CopyError>,
+    pub clipboard: Clipboard,
+    /// A line to put on the clipboard before the next frame.
+    pub copying: Option<String>,
 }
 
 /// Drawn bottom-up (index 0 at the bottom), each root's forks go before it, last first, so they
@@ -425,7 +427,8 @@ impl State {
             } else {
                 Box::new(Timestamp::now)
             },
-            copy_to_clipboard: atuin_common::clipboard::copy,
+            clipboard: Clipboard::from_env(),
+            copying: None,
         };
         state.set_initial_mode(sessions.filter_mode);
         state

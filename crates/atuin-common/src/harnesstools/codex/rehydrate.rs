@@ -1091,6 +1091,27 @@ pub(crate) mod tests {
             .collect()
     }
 
+    #[rstest]
+    #[tokio::test]
+    async fn a_goal_objective_resumes_as_the_prompt() {
+        let goal: CodexMessage = serde_json::from_value(json!({
+            "timestamp": "2026-12-29T14:48:39Z",
+            "type": "response_item",
+            "payload": {"type": "function_call_output", "id": "fco_goal",
+                "namespace": "agent", "name": "goal_objective", "output": "Fix the build"}
+        }))
+        .unwrap();
+        let messages = captured(ID, &[goal]);
+        let root = tempfile::tempdir().unwrap();
+        let path = write(root.path(), &session(ID, messages)).unwrap();
+        assert_the_api_takes(&path);
+
+        let again = captured(ID, &read(ID, path).await);
+        let prompt = again.iter().find(|row| row.source_id == "fco_goal").unwrap();
+        assert_eq!(prompt.role, Role::User);
+        assert_eq!(prompt.content, [Content::Text("Fix the build".into())]);
+    }
+
     /// Usage rows come back as the lines they were captured from, counted the same.
     #[rstest]
     #[tokio::test]

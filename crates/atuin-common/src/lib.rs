@@ -4,8 +4,6 @@
 pub mod atuin_exe;
 #[cfg(feature = "cli-reference")]
 pub mod cli_reference;
-#[cfg(feature = "clipboard")]
-pub mod clipboard;
 pub mod collections;
 pub mod color;
 #[cfg(feature = "config")]
@@ -34,7 +32,6 @@ pub mod num;
 pub mod os;
 pub mod panic;
 pub mod path;
-pub mod process;
 pub mod quote;
 pub mod range;
 pub mod rmp;
@@ -43,6 +40,8 @@ pub mod shell;
 pub mod slice;
 pub mod string;
 pub mod sync;
+#[cfg(feature = "os")]
+pub mod termemu;
 #[cfg(feature = "terminal")]
 pub mod terminal;
 #[cfg(any(test, feature = "test-utils"))]

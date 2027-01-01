@@ -11,6 +11,7 @@ use atuin_client::settings::{
     CursorStyle, ExitMode, FilterMode, KeymapMode, PreviewStrategy, RequestedSearchMode,
     SearchMode, Settings, UiColumn,
 };
+use atuin_common::os::clipboard::Clipboard;
 use atuin_common::panic::OnPanicAbort;
 use atuin_common::shell::Shell;
 use atuin_common::string::EscapeNonPrintablePosixExt as _;
@@ -2197,7 +2198,7 @@ pub async fn history(
                             InputAction::Copy(_) if app.tab_index == 1
                                 && app.inspecting_state.browser.view == InspectorView::Output => {
                                 if let Some(text) = app.inspecting_state.browser.output_to_copy() {
-                                    copy_to_clipboard(&text);
+                                    copy_to_clipboard(&text).await;
                                 }
                             },
                             InputAction::DeleteInspecting => {
@@ -2445,7 +2446,7 @@ pub async fn history(
                 None
             };
             if let Some(cmd) = cmd {
-                copy_to_clipboard(&cmd);
+                copy_to_clipboard(&cmd).await;
             }
             Ok(String::new())
         }
@@ -2466,8 +2467,8 @@ pub async fn history(
     }
 }
 
-fn copy_to_clipboard(text: &str) {
-    if let Err(e) = atuin_common::clipboard::copy(text) {
+async fn copy_to_clipboard(text: &str) {
+    if let Err(e) = Clipboard::from_env().copy(text).await {
         tracing::warn!(?e, "failed to copy to clipboard");
     }
 }

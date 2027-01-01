@@ -822,8 +822,17 @@ fn resume_line(row: &SessionRow, resume: &Resume) -> String {
     format!("atuin resume {}", row.atuin_id)
 }
 
-/// Put `line` on the clipboard, saying so in the status row (its first line, when it has more).
+/// Have the event loop put `line` on the clipboard before the next frame (see [`finish_copy`]).
 fn copy(state: &mut State, line: &str) {
+    state.copying = Some(line.to_owned());
+}
+
+/// Put the line that [`copy`] was given on the clipboard, saying so in the status row (its first
+/// line, when it has more).
+async fn finish_copy(state: &mut State) {
+    let Some(line) = state.copying.take() else {
+        return;
+    };
     let mut lines = line.lines();
     let first = lines.next().unwrap_or_default();
     let more = if lines.next().is_some() {
@@ -831,7 +840,7 @@ fn copy(state: &mut State, line: &str) {
     } else {
         ""
     };
-    state.status = Some(match (state.copy_to_clipboard)(line) {
+    state.status = Some(match state.clipboard.copy(&line).await {
         Ok(()) => (format!("copied: {first}{more}"), Meaning::AlertInfo),
         Err(e) => (format!("copy failed: {e}"), Meaning::AlertError),
     });
@@ -908,6 +917,7 @@ impl Picker<'_> {
         // Frames left out in a row while input waits.
         let mut skipped = 0;
         let outcome = 'render: loop {
+            finish_copy(&mut state).await;
             state.settling =
                 state.selected().is_some_and(|row| !settle.ready(&row.handle, Instant::now()));
             // Keys come faster than frames on a slow terminal: catch up with them before

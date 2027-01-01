@@ -3,7 +3,9 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 #[cfg(windows)]
-use windows_sys::Win32::System::Threading::{PROCESS_SYNCHRONIZE, PROCESS_TERMINATE};
+use windows_sys::Win32::System::Threading::{
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+};
 
 use crate::futures::Backoff;
 #[cfg(unix)]
@@ -52,6 +54,21 @@ pub fn current_exe() -> std::io::Result<PathBuf> {
 pub fn current_exe_name() -> Option<String> {
     let exe = current_exe().ok()?;
     Some(exe.file_name()?.to_string_lossy().into_owned())
+}
+
+/// The path of the executable that a process is running.
+///
+/// Returns `None` when the process cannot be inspected.
+#[must_use]
+pub fn exe(pid: u32) -> Option<PathBuf> {
+    #[cfg(unix)]
+    {
+        unix::process::exe(unix::process::pid_from_u32(pid)?)
+    }
+    #[cfg(windows)]
+    {
+        windows::process::Handle::open(pid, PROCESS_QUERY_LIMITED_INFORMATION).ok()?.exe().ok()
+    }
 }
 
 /// The path of the executable that the parent of this process is running.
@@ -103,6 +120,15 @@ mod tests {
     fn the_running_executable_has_a_name() {
         let name = current_exe_name().expect("the test binary has a path");
         assert!(name.starts_with("atuin_common"), "{name}");
+    }
+
+    #[rstest]
+    fn a_process_has_an_executable() {
+        let exe = exe(std::process::id()).expect("this process has an executable");
+        assert_eq!(
+            AbsPathBuf::canonicalize(exe).unwrap(),
+            AbsPathBuf::canonicalize(current_exe().unwrap()).unwrap()
+        );
     }
 
     #[cfg(unix)]

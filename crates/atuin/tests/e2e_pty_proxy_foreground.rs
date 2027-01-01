@@ -15,10 +15,11 @@ use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use atuin_common::os::unix::process;
 use atuin_common::path::AbsPathBuf;
-use common::{FreshEnv, wait_until};
+use common::{FreshEnv, TIMEOUT, wait_until};
 use parking_lot::Mutex;
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 use rstest::rstest;
@@ -103,6 +104,21 @@ impl Proxy {
         self.output.lock().contains(needle)
     }
 
+    /// Wait for the terminal to show `needle`.
+    #[track_caller]
+    fn wait_for_output(&mut self, what: &str, needle: &str) {
+        let deadline = Instant::now() + TIMEOUT;
+        while !self.saw(needle) {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {what}; proxy exit status: {:?}, terminal output: {:?}",
+                self.child.try_wait(),
+                self.output.lock()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     fn send_line(&mut self, line: &str) {
         writeln!(self.writer, "{line}").expect("failed to write to pty");
         self.writer.flush().expect("failed to flush pty");
@@ -132,7 +148,7 @@ fn the_proxy_follows_its_shell_between_directories() {
     std::fs::create_dir(&elsewhere).unwrap();
 
     let mut proxy = Proxy::start(&env);
-    wait_until("a shell prompt inside the proxy", || proxy.saw(PROMPT));
+    proxy.wait_for_output("a shell prompt inside the proxy", PROMPT);
     assert_eq!(
         process::cwd(proxy.pid).as_deref(),
         Some(home.as_path()),
@@ -151,10 +167,10 @@ fn the_proxy_follows_its_shell_between_directories() {
 fn the_proxy_titles_the_terminal_after_the_program_in_the_foreground() {
     let env = FreshEnv::new();
     let mut proxy = Proxy::start(&env);
-    wait_until("a shell prompt inside the proxy", || proxy.saw(PROMPT));
+    proxy.wait_for_output("a shell prompt inside the proxy", PROMPT);
 
     proxy.send_line("sleep 30");
-    wait_until("the proxy to title the terminal after sleep", || proxy.saw("\x1b]0;sleep\x07"));
+    proxy.wait_for_output("the proxy to title the terminal after sleep", "\x1b]0;sleep\x07");
 }
 
 /// A directory whose permissions are restored on drop, so that its temporary home can be removed.
@@ -168,9 +184,9 @@ impl Drop for Restore {
 
 /// Wait for the shell in `proxy` to print the `here` file in its cwd.
 fn shell_reads_here(proxy: &mut Proxy, contents: &str) {
-    wait_until("a shell prompt inside the proxy", || proxy.saw(PROMPT));
+    proxy.wait_for_output("a shell prompt inside the proxy", PROMPT);
     proxy.send_line("cat here");
-    wait_until(&format!("the shell to read {contents:?}"), || proxy.saw(contents));
+    proxy.wait_for_output(&format!("the shell to read {contents:?}"), contents);
 }
 
 #[rstest]

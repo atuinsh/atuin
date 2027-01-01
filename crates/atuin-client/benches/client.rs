@@ -7,60 +7,27 @@
     reason = "criterion_group! expands to both"
 )]
 
-use std::hint::black_box;
-use std::num::NonZeroU64;
-use std::time::Duration;
+mod support;
 
-use atuin_client::database::{Context, DbSearchMode, OptFilters, Sqlite, ranking_terms};
+use std::cell::LazyCell;
+use std::hint::black_box;
+
+use atuin_client::database::{DbSearchMode, HISTORY_COLUMNS, OptFilters, ranking_terms};
 use atuin_client::history::store::HistoryRecord;
-use atuin_client::history::{History, HistoryId, Version, all_user_author_filter};
+use atuin_client::history::{Version, all_user_author_filter};
 use atuin_client::ordering::reorder_fuzzy;
 use atuin_client::settings::FilterMode;
-use atuin_common::encryption::paseto_v4;
+use atuin_common::filter::OrFilter;
 use atuin_common::test_utils::corpus::Corpus;
-use atuin_domain::record::{
-    CmdOrigin, DecryptedData, Host, HostId, Record, RecordId, RecordTag, RecordVersion,
-};
 use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
 use easy_cast::Conv;
-use jiff::{SignedDuration, Timestamp};
-use uuid::Uuid;
+use support::{HISTORY_LINES, RECORDS, SEED, history, serialize};
 
 /// The number of results that the interactive search asks for.
 const RESULTS: usize = 200;
 
-/// The number of commands in the database that a search reads.
-const HISTORY_LINES: usize = 10_000;
-
-/// The number of records in a page of a sync.
-const RECORDS: usize = 100;
-
-/// A different seed gives results that can't be compared to earlier ones.
-const SEED: NonZeroU64 = NonZeroU64::new(42).unwrap();
-
-/// The time of the newest command.
-const NEWEST: Timestamp = Timestamp::constant(1_767_225_600, 0);
-
-fn uuid(i: usize) -> Uuid {
-    Uuid::from_u128(u128::conv(i))
-}
-
-fn history(i: usize, command: String) -> History {
-    let mut history: History = History::import()
-        .timestamp(NEWEST - SignedDuration::from_mins(i64::conv(i)))
-        .command(command)
-        .cwd("/home/user/src/atuin")
-        .exit(0)
-        .duration(1_234_567_890)
-        .session("0198c1d2e3f47a5b8c6d7e8f9a0b1c2d")
-        .cmd_origin("bench-host:bench-user".parse::<CmdOrigin>().expect("the origin is valid"))
-        .author("bench-user")
-        .shell("zsh")
-        .build()
-        .into();
-    history.id = HistoryId::new(uuid(i));
-    history
-}
+/// A query that matches none of the commands, so that the search reads all of them.
+const NO_MATCH: &str = "zzznomatchzzz";
 
 /// Whether fuzzy search would return `command` for `terms`, which are in lowercase.
 fn matches(command: &str, terms: &[&str]) -> bool {
@@ -91,65 +58,124 @@ fn reorder(c: &mut Criterion) {
     }
 }
 
-/// A search of a directory that holds half of the history, and of the whole history.
+/// Searches of 10,000 commands, as the interactive search and the shell plugins run them.
 ///
-/// sqlx always runs SQLite on a thread of its own, so this is the only benchmark here that uses two
-/// threads. CodSpeed counts the work of both, and its counts differ by about 2% at most between
-/// runs.
+/// sqlx always runs SQLite on a thread of its own, so these benchmarks use two threads. CodSpeed
+/// counts the work of both. Its counts for `directory` differ by up to 8% between runs, and those of
+/// the others by less than 1%.
 fn search(c: &mut Criterion) {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("the runtime can start");
-    let entries: Vec<_> = Corpus::new(SEED)
-        .take(HISTORY_LINES)
-        .enumerate()
-        .map(|(i, command)| {
-            let mut entry = history(i, command);
-            if i % 2 == 1 {
-                entry.cwd = format!("/home/user/src/project-{}", i % 100);
-            }
-            entry
-        })
-        .collect();
-    let db = runtime.block_on(async {
-        let db = Sqlite::in_memory(Duration::from_secs(5)).await.expect("the database opens");
-        db.save_bulk(&entries).await.expect("the history is valid");
-        db
-    });
-    let context = Context {
-        session: entries[0].session.clone(),
-        cwd: entries[0].cwd.clone(),
-        cmd_origin: entries[0].cmd_origin.clone(),
-        host_id: String::new(),
-        vcs_root: None,
+    let runtime = support::runtime();
+    let entries = LazyCell::new(|| support::entries(HISTORY_LINES));
+    let db = LazyCell::new(|| runtime.block_on(support::database(&entries)));
+    let context = LazyCell::new(|| support::context(&entries[0]));
+    let search = |mode, filter, query: &str, filters: OptFilters<'_>| {
+        runtime
+            .block_on(db.search(mode, filter, &context, black_box(query), filters))
+            .expect("the search succeeds")
     };
 
+    // An empty query, for a directory that holds half of the history, and for all of it.
     for (name, filter, limit) in [
         ("directory", FilterMode::Directory, Some(RESULTS)),
         ("directory_no_limit", FilterMode::Directory, None),
         ("global", FilterMode::Global, Some(RESULTS)),
     ] {
-        let limit = limit.map(i64::conv);
+        let run = || {
+            search(DbSearchMode::Fuzzy, filter, "", OptFilters {
+                limit: limit.map(i64::conv),
+                authors: all_user_author_filter(),
+                ..OptFilters::default()
+            })
+        };
         c.bench_function(&format!("client_search/{HISTORY_LINES}_lines/{name}"), |b| {
-            b.iter(|| {
-                let filters = OptFilters {
-                    limit,
-                    authors: all_user_author_filter(),
-                    ..OptFilters::default()
-                };
-                runtime
-                    .block_on(db.search(
-                        DbSearchMode::Fuzzy,
-                        filter,
-                        &context,
-                        black_box(""),
-                        filters,
-                    ))
-                    .expect("the search succeeds")
-            });
+            assert!(!run().is_empty());
+            support::warm_up(run);
+            b.iter(run);
         });
     }
+
+    // The interactive search also returns commands that have no recorded shell.
+    let shells = ["".to_owned(), "zsh".to_owned()];
+    let shells = OrFilter::new_unchecked(shells.as_slice());
+
+    for (mode_name, mode, query) in [
+        ("fuzzy", DbSearchMode::Fuzzy, "git"),
+        ("fuzzy", DbSearchMode::Fuzzy, "git commit"),
+        ("fuzzy", DbSearchMode::Fuzzy, "HEAD"),
+        ("fuzzy", DbSearchMode::Fuzzy, NO_MATCH),
+        ("full_text", DbSearchMode::FullText, "git commit"),
+    ] {
+        let run = || {
+            search(mode, FilterMode::Global, query, OptFilters {
+                limit: Some(i64::conv(RESULTS)),
+                authors: all_user_author_filter(),
+                shells,
+                ..OptFilters::default()
+            })
+        };
+        let id = format!("client_search/{HISTORY_LINES}_lines/{mode_name}/{query}");
+        c.bench_function(&id, |b| {
+            // A broken query would otherwise look like a fast search.
+            assert_eq!(run().is_empty(), query == NO_MATCH, "{query:?}");
+            support::warm_up(run);
+            b.iter(run);
+        });
+    }
+
+    // zsh-autosuggestions and ble.sh ask for one command at each keystroke. A search that finds one
+    // stops early, and does so little work that its count changes by 11% between runs.
+    let run = || {
+        search(DbSearchMode::Prefix, FilterMode::Global, NO_MATCH, OptFilters {
+            limit: Some(1),
+            authors: all_user_author_filter(),
+            ..OptFilters::default()
+        })
+    };
+    c.bench_function(&format!("client_autosuggest/{HISTORY_LINES}_lines/{NO_MATCH}"), |b| {
+        assert!(run().is_empty());
+        support::warm_up(run);
+        b.iter(run);
+    });
+}
+
+/// The other reads of the history database.
+fn read(c: &mut Criterion) {
+    let runtime = support::runtime();
+    let entries = LazyCell::new(|| support::entries(HISTORY_LINES));
+    let db = LazyCell::new(|| runtime.block_on(support::database(&entries)));
+
+    // The daemon answers a search with ids, and the search UI reads those commands.
+    c.bench_function(&format!("client_read_ids/{RESULTS}_ids"), |b| {
+        let db = &*db;
+        let ids: Vec<_> = entries
+            .iter()
+            .step_by(HISTORY_LINES / RESULTS)
+            .map(|entry| format!("'{}'", entry.id))
+            .collect();
+        let query =
+            format!("select {HISTORY_COLUMNS} from history where id in ({})", ids.join(","));
+        let run = || {
+            let found =
+                runtime.block_on(db.query_history(black_box(&query))).expect("the query succeeds");
+            assert_eq!(found.len(), RESULTS);
+            found
+        };
+        support::warm_up(run);
+        b.iter(run);
+    });
+
+    // `atuin history list` and `atuin stats` read every command.
+    c.bench_function(&format!("client_list/{HISTORY_LINES}_lines"), |b| {
+        let db = &*db;
+        let context = support::context(&entries[0]);
+        b.iter(|| {
+            let found = runtime
+                .block_on(db.list([], &context, None, false, false, None))
+                .expect("the query succeeds");
+            assert_eq!(found.len(), HISTORY_LINES);
+            found
+        });
+    });
 }
 
 fn records() -> Vec<HistoryRecord> {
@@ -158,10 +184,6 @@ fn records() -> Vec<HistoryRecord> {
         .enumerate()
         .map(|(i, command)| HistoryRecord::Create(history(i, command)))
         .collect()
-}
-
-fn serialize(record: &HistoryRecord) -> DecryptedData {
-    record.serialize().expect("the record is valid")
 }
 
 fn serialization(c: &mut Criterion) {
@@ -188,22 +210,11 @@ fn serialization(c: &mut Criterion) {
 }
 
 fn encryption(c: &mut Criterion) {
-    let key = paseto_v4::Key::from([0x42; 32]);
-    let host = Host::new(HostId(uuid(0)));
-    let decrypted: Vec<_> = records()
-        .iter()
+    let key = support::key();
+    let decrypted: Vec<_> = Corpus::new(SEED)
+        .take(RECORDS)
         .enumerate()
-        .map(|(i, record)| {
-            Record::builder()
-                .id(RecordId(uuid(i)))
-                .timestamp(u64::conv(NEWEST.as_nanosecond()))
-                .host(host.clone())
-                .version(RecordVersion::from(Version::LATEST.name().to_string()))
-                .tag(RecordTag::History)
-                .idx(u64::conv(i))
-                .data(serialize(record))
-                .build()
-        })
+        .map(|(i, command)| support::record(i, history(i, command)))
         .collect();
     let encrypted: Vec<_> = decrypted.iter().map(|record| record.encrypt(&key)).collect();
 
@@ -223,5 +234,5 @@ fn encryption(c: &mut Criterion) {
     });
 }
 
-criterion_group!(benches, search, reorder, serialization, encryption);
+criterion_group!(benches, search, read, reorder, serialization, encryption);
 criterion_main!(benches);

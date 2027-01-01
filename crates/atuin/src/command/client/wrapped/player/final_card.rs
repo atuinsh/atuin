@@ -2,6 +2,7 @@
 
 use std::time::Duration;
 
+use async_trait::async_trait;
 use eyre::Result;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -15,14 +16,15 @@ use super::timing::{NOTICE, PROMPT_FADE};
 /// The card that the film draws on the last screen of a scene with
 /// [`Ending::Final`](super::script::Ending::Final). The viewer can copy the card.
 ///
-/// The card is [`Send`], so that the future that plays the film is `Send` too.
-pub trait FinalCard: Send {
+/// The card is [`Send`] and [`Sync`], so that the future that plays the film is `Send` too.
+#[async_trait]
+pub trait FinalCard: Send + Sync {
     /// Draws the card in the middle of `area`, with the logo image if the terminal can show
     /// images.
     fn draw(&self, logo: Option<&mut Logo>, palette: &Palette, area: Rect, buf: &mut Buffer);
 
     /// Puts the card on the clipboard as text.
-    fn copy(&self) -> Result<()>;
+    async fn copy(&self) -> Result<()>;
 }
 
 /// A line that shows in place of the prompt for [`NOTICE`], to tell the viewer how a copy went.
