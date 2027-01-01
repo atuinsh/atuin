@@ -380,6 +380,11 @@ __atuin_tmux_popup_cleanup() {
 }
 
 __atuin_search_cmd() {
+    local __atuin_query="${READLINE_LINE-}"
+    if [[ ${1-} == --shell-clear-query ]]; then
+        __atuin_query=""
+        shift
+    fi
     local -a search_args=("$@")
 
     if __atuin_tmux_popup_check; then
@@ -389,7 +394,7 @@ __atuin_search_cmd() {
         trap '__atuin_tmux_popup_cleanup' EXIT HUP INT TERM
 
         local escaped_query escaped_args
-        escaped_query=$(printf '%s' "$READLINE_LINE" | sed "s/'/'\\\\''/g")
+        escaped_query=$(printf '%s' "$__atuin_query" | sed "s/'/'\\\\''/g")
         escaped_args=""
         for arg in "${search_args[@]}"; do
             escaped_args+=" '$(printf '%s' "$arg" | sed "s/'/'\\\\''/g")'"
@@ -410,7 +415,7 @@ __atuin_search_cmd() {
         __atuin_tmux_popup_cleanup
         trap - EXIT HUP INT TERM
     else
-        ATUIN_SHELL=bash ATUIN_QUERY=$READLINE_LINE atuin search "${search_args[@]}" -i 3>&1 1>&2 2>&3 3>&-
+        ATUIN_SHELL=bash ATUIN_QUERY="$__atuin_query" atuin search "${search_args[@]}" -i 3>&1 1>&2 2>&3 3>&-
     fi
 }
 
@@ -787,6 +792,7 @@ atuin-bind() {
         atuin-search-emacs)    command=${2/#"$widget"/__atuin_history --keymap-mode=emacs} ;;
         atuin-search-viins)    command=${2/#"$widget"/__atuin_history --keymap-mode=vim-insert} ;;
         atuin-search-vicmd)    command=${2/#"$widget"/__atuin_history --keymap-mode=vim-normal} ;;
+        atuin-search-clear)    command=${2/#"$widget"/__atuin_history --shell-clear-query} ;;
         atuin-up-search)       command=${2/#"$widget"/__atuin_history --shell-up-key-binding} ;;
         atuin-up-search-emacs) command=${2/#"$widget"/__atuin_history --shell-up-key-binding --keymap-mode=emacs} ;;
         atuin-up-search-viins) command=${2/#"$widget"/__atuin_history --shell-up-key-binding --keymap-mode=vim-insert} ;;
@@ -810,7 +816,7 @@ if [[ $__atuin_bind_ctrl_r == true ]]; then
     # vi_nmap keymap in ble.sh.
     atuin-bind -m emacs      '\C-r' atuin-search-emacs
     atuin-bind -m vi-insert  '\C-r' atuin-search-viins
-    atuin-bind -m vi-command '/'    atuin-search-emacs
+    atuin-bind -m vi-command '/'    atuin-search-clear
 fi
 
 # shellcheck disable=SC2154

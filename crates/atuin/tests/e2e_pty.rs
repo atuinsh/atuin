@@ -144,6 +144,46 @@ fn empty_history_search_can_be_cancelled(#[files("tests/shells/*.toml")] setup: 
     run_echo_marker(pty, &marker());
 }
 
+/// `/` in vi command mode starts the search with an empty query instead of
+/// copying the current line into the search field. Cancelling the search
+/// leaves the current line on the prompt.
+#[rstest]
+fn vi_command_search_starts_with_an_empty_query(
+    #[values("zsh-vi.toml", "bash-preexec.toml")] setup_name: &str,
+) {
+    let setup = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/shells").join(setup_name);
+    let Some(shell) = Shell::start(&setup, None) else {
+        return;
+    };
+    let pty = &shell.pty;
+    if shell.config.shell == "bash" {
+        pty.send_line("set -o vi");
+    }
+
+    let marker = marker();
+    pty.send_str(&marker);
+    pty.wait_for(&format!("{PROMPT} {marker}"));
+    // Leave insert mode, then let the line editor settle before sending `/`:
+    // a terminal reads ESC followed immediately by another byte as a meta key.
+    pty.send(&[0x1b]);
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    pty.send(b"/");
+
+    pty.wait_for(": exit");
+    let screen = pty.screen();
+    let input = screen
+        .lines()
+        .find(|line| line.contains("GLOBAL"))
+        .unwrap_or_else(|| panic!("search input line missing from screen:\n{screen}"));
+    assert!(!input.contains(&marker), "vi-command `/` prefilled the query: {input:?}");
+
+    pty.send(&[0x1b]);
+    pty.wait_for_screen("search closed", |s| !s.contains(": exit"));
+    pty.wait_for_screen("current line restored", |s| {
+        s.lines().any(|line| line.contains(PROMPT) && line.contains(&marker))
+    });
+}
+
 #[rstest]
 fn selection_preserves_multiline_and_shell_quoting(
     #[files("tests/shells/*.toml")] setup: PathBuf,
