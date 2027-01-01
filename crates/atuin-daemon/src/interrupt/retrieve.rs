@@ -921,6 +921,7 @@ impl DaemonRetriever {
             cmd_origin: CmdOrigin::probe_current(),
             host_id: String::new(),
             vcs_root: None,
+            workspace: None,
         };
         let opts = OptFilters {
             limit: Some(i64::try_from(MAX_HISTORY * 3).unwrap_or(15)),

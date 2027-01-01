@@ -33,6 +33,9 @@ message StartHistoryRequest {
   // Caller's effective filter overrides; absent means use the daemon's own settings.
   optional bool secrets_filter = 10;
   optional bool strip_trailing_whitespace = 11;
+  // The repository that the command ran in, which the client resolved from cwd when it
+  // captured the command. Absent outside a repository.
+  optional string workspace = 12;
 }
 
 message EndHistoryRequest {

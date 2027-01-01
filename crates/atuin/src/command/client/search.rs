@@ -397,7 +397,7 @@ async fn run_non_interactive(
     // configured default when no explicit list is given.
     let modes = match filter_modes {
         Some(modes) if !modes.is_empty() => modes.to_vec(),
-        _ => vec![settings.default_filter_mode(context.vcs_root.is_some())],
+        _ => vec![settings.default_filter_mode(context.has_workspace())],
     };
 
     search_filter_modes(
@@ -562,6 +562,7 @@ mod tests {
             cmd_origin: CmdOrigin::try_from("H:u".to_owned()).unwrap(),
             host_id: "host".into(),
             vcs_root: None,
+            workspace: None,
         }
     }
 

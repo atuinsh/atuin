@@ -34,6 +34,7 @@ fn tame_request() -> StartHistoryRequest {
         author_kind: 0,
         secrets_filter: None,
         strip_trailing_whitespace: None,
+        workspace: None,
     }
 }
 
@@ -122,6 +123,7 @@ proptest! {
                 _ => None,
             };
             prop_assert_eq!(row.author_kind, expected_kind);
+            prop_assert_eq!(&row.workspace, &req.workspace);
             match duration.map(|d| Duration::try_from(d).unwrap()) {
                 Some(d) => prop_assert_eq!(row.duration, i64::try_from(d.as_nanos()).unwrap_or(i64::MAX)),
                 None => prop_assert!(row.duration >= 0),
