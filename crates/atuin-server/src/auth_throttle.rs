@@ -10,7 +10,7 @@ use parking_lot::Mutex;
 const ATTEMPT_WINDOW: Duration = Duration::from_secs(60);
 const IP_ATTEMPT_LIMIT: u32 = 30;
 const USERNAME_ATTEMPT_LIMIT: u32 = 10;
-const MAX_TRACKED_KEYS: usize = 4096;
+const BUCKET_COUNT: usize = 65_536;
 
 #[derive(Clone, Default)]
 pub struct AuthThrottle {
@@ -79,7 +79,7 @@ impl<K: Hash> FixedWindow<K> {
         }
 
         let bucket =
-            usize::try_from(self.hasher.hash_one(key)).unwrap_or(usize::MAX) % MAX_TRACKED_KEYS;
+            usize::try_from(self.hasher.hash_one(key)).unwrap_or(usize::MAX) % BUCKET_COUNT;
         self.attempts
             .entry(bucket)
             .or_insert(Attempts {
@@ -98,7 +98,7 @@ mod tests {
     use rstest::rstest;
 
     use super::{
-        ATTEMPT_WINDOW, AuthThrottle, FixedWindow, IP_ATTEMPT_LIMIT, MAX_TRACKED_KEYS,
+        ATTEMPT_WINDOW, AuthThrottle, BUCKET_COUNT, FixedWindow, IP_ATTEMPT_LIMIT,
         USERNAME_ATTEMPT_LIMIT,
     };
 
@@ -141,14 +141,14 @@ mod tests {
     fn hashed_buckets_stay_bounded_without_resetting_active_limits() {
         let mut limiter = FixedWindow::default();
         let start = limiter.last_pruned;
-        for key in 0..MAX_TRACKED_KEYS + 10 {
+        for key in 0..BUCKET_COUNT + 10 {
             let _ = limiter.check_at(key, 1, start);
         }
 
-        assert!(limiter.attempts.len() <= MAX_TRACKED_KEYS);
-        let _ = limiter.check_at(MAX_TRACKED_KEYS + 20, 1, start);
-        assert!(limiter.check_at(MAX_TRACKED_KEYS + 20, 1, start).is_err());
-        assert!(limiter.check_at(MAX_TRACKED_KEYS + 30, 1, start + ATTEMPT_WINDOW).is_ok());
+        assert!(limiter.attempts.len() <= BUCKET_COUNT);
+        let _ = limiter.check_at(BUCKET_COUNT + 20, 1, start);
+        assert!(limiter.check_at(BUCKET_COUNT + 20, 1, start).is_err());
+        assert!(limiter.check_at(BUCKET_COUNT + 30, 1, start + ATTEMPT_WINDOW).is_ok());
     }
 
     #[rstest]
