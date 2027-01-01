@@ -37,14 +37,20 @@ impl AuthThrottle {
 
 struct FixedWindow<K> {
     attempts: HashMap<K, Attempts>,
+    overflow: Attempts,
     last_pruned: Instant,
 }
 
 impl<K> Default for FixedWindow<K> {
     fn default() -> Self {
+        let now = Instant::now();
         Self {
             attempts: HashMap::new(),
-            last_pruned: Instant::now(),
+            overflow: Attempts {
+                window_start: now,
+                count: 0,
+            },
+            last_pruned: now,
         }
     }
 }
@@ -52,6 +58,22 @@ impl<K> Default for FixedWindow<K> {
 struct Attempts {
     window_start: Instant,
     count: u32,
+}
+
+impl Attempts {
+    fn check_at(&mut self, limit: u32, now: Instant) -> Result<(), Duration> {
+        let elapsed = now.saturating_duration_since(self.window_start);
+        if elapsed >= ATTEMPT_WINDOW {
+            self.window_start = now;
+            self.count = 0;
+        }
+
+        if self.count >= limit {
+            return Err(ATTEMPT_WINDOW.saturating_sub(elapsed));
+        }
+        self.count += 1;
+        Ok(())
+    }
 }
 
 impl<K: Eq + Hash> FixedWindow<K> {
@@ -64,25 +86,15 @@ impl<K: Eq + Hash> FixedWindow<K> {
         }
 
         if self.attempts.len() >= MAX_TRACKED_KEYS && !self.attempts.contains_key(&key) {
-            let until_prune =
-                ATTEMPT_WINDOW.saturating_sub(now.saturating_duration_since(self.last_pruned));
-            return Err(until_prune);
+            return self.overflow.check_at(limit, now);
         }
-        let attempts = self.attempts.entry(key).or_insert(Attempts {
-            window_start: now,
-            count: 0,
-        });
-        let elapsed = now.saturating_duration_since(attempts.window_start);
-        if elapsed >= ATTEMPT_WINDOW {
-            attempts.window_start = now;
-            attempts.count = 0;
-        }
-
-        if attempts.count >= limit {
-            return Err(ATTEMPT_WINDOW.saturating_sub(elapsed));
-        }
-        attempts.count += 1;
-        Ok(())
+        self.attempts
+            .entry(key)
+            .or_insert(Attempts {
+                window_start: now,
+                count: 0,
+            })
+            .check_at(limit, now)
     }
 }
 
@@ -134,16 +146,18 @@ mod tests {
     }
 
     #[rstest]
-    fn a_full_table_rejects_new_keys_without_growing() {
-        let start = Instant::now();
+    fn a_full_table_shares_an_overflow_bucket_without_growing() {
         let mut limiter = FixedWindow::default();
+        let start = limiter.last_pruned;
         for key in 0..MAX_TRACKED_KEYS {
             limiter.check_at(key, 1, start).unwrap();
         }
 
-        assert_eq!(limiter.check_at(MAX_TRACKED_KEYS, 1, start), Err(ATTEMPT_WINDOW));
+        limiter.check_at(MAX_TRACKED_KEYS, 1, start).unwrap();
         assert_eq!(limiter.check_at(MAX_TRACKED_KEYS + 1, 1, start), Err(ATTEMPT_WINDOW));
         assert_eq!(limiter.attempts.len(), MAX_TRACKED_KEYS);
+        assert!(limiter.check_at(MAX_TRACKED_KEYS + 2, 1, start + ATTEMPT_WINDOW).is_ok());
+        assert_eq!(limiter.attempts.len(), 1);
     }
 
     #[rstest]
