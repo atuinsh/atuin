@@ -221,8 +221,17 @@ impl Cmd {
         let history_store = HistoryStore::new(store.clone(), host_id, encryption_key);
 
         if self.interactive {
-            let item =
-                interactive::history(&query, &settings, db, &history_store, theme, held).await?;
+            let shell_query = atuin_common::env::var("ATUIN_CHAIN").ok().filter(|q| !q.is_empty());
+            let item = interactive::history(
+                &query,
+                shell_query.as_deref(),
+                &settings,
+                db,
+                &history_store,
+                theme,
+                held,
+            )
+            .await?;
 
             if let Some(result_file) = self.result_file {
                 let mut file = File::create(result_file)?;

@@ -170,8 +170,9 @@ used in combination with the config
 
 `atuin-search-clear` runs the search with an empty query instead of the text
 currently on the prompt.  The default `/` binding in vi command mode uses it;
-users who want `/` to keep passing the current line can bind `atuin-search`
-instead.
+the current line is still kept for `command_chaining` and is restored if the
+search is cancelled.  Users who want `/` to keep passing the current line can
+bind `atuin-search` instead.
 
 ## bash
 
