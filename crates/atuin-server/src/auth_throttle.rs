@@ -13,7 +13,7 @@ const USERNAME_ATTEMPT_LIMIT: u32 = 10;
 #[derive(Clone, Default)]
 pub struct AuthThrottle {
     by_ip: Arc<Mutex<FixedWindow<IpAddr>>>,
-    by_username: Arc<Mutex<FixedWindow<String>>>,
+    by_username: Arc<Mutex<FixedWindow<(IpAddr, String)>>>,
 }
 
 impl AuthThrottle {
@@ -24,7 +24,7 @@ impl AuthThrottle {
 
     fn check_at(&self, ip: IpAddr, username: &str, now: Instant) -> Result<(), Duration> {
         self.by_ip.lock().check_at(ip, IP_ATTEMPT_LIMIT, now)?;
-        self.by_username.lock().check_at(username.to_owned(), USERNAME_ATTEMPT_LIMIT, now)
+        self.by_username.lock().check_at((ip, username.to_owned()), USERNAME_ATTEMPT_LIMIT, now)
     }
 }
 
@@ -96,7 +96,7 @@ mod tests {
             throttle.check_at(ip, "alice", now).unwrap();
         }
         assert!(throttle.check_at(ip, "alice", now).is_err());
-        assert!(throttle.check_at(other_ip, "alice", now).is_err());
+        assert!(throttle.check_at(other_ip, "alice", now).is_ok());
         assert!(throttle.check_at(ip, "bob", now).is_ok());
 
         for i in 0..IP_ATTEMPT_LIMIT - USERNAME_ATTEMPT_LIMIT - 2 {
