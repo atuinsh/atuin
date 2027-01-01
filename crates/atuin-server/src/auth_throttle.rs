@@ -70,6 +70,11 @@ impl Attempts {
 }
 
 impl<K: Hash> FixedWindow<K> {
+    fn bucket(&self, key: &K) -> usize {
+        usize::try_from(self.hasher.hash_one(key) % BUCKET_COUNT as u64)
+            .expect("the bucket count fits in a usize")
+    }
+
     fn check_at(&mut self, key: K, limit: u32, now: Instant) -> Result<(), Duration> {
         if now.saturating_duration_since(self.last_pruned) >= ATTEMPT_WINDOW {
             self.attempts.retain(|_, attempts| {
@@ -78,8 +83,7 @@ impl<K: Hash> FixedWindow<K> {
             self.last_pruned = now;
         }
 
-        let bucket =
-            usize::try_from(self.hasher.hash_one(key)).unwrap_or(usize::MAX) % BUCKET_COUNT;
+        let bucket = self.bucket(&key);
         self.attempts
             .entry(bucket)
             .or_insert(Attempts {
@@ -102,6 +106,19 @@ mod tests {
         USERNAME_ATTEMPT_LIMIT,
     };
 
+    fn username_bucket(throttle: &AuthThrottle, ip: IpAddr, username: &str) -> usize {
+        throttle.by_username.lock().bucket(&(ip, username.to_owned()))
+    }
+
+    fn distinct_username(throttle: &AuthThrottle, ip: IpAddr, prefix: &str, other: &str) -> String {
+        (0..100)
+            .map(|i| format!("{prefix}{i}"))
+            .find(|username| {
+                username_bucket(throttle, ip, username) != username_bucket(throttle, ip, other)
+            })
+            .expect("one of the candidate names has a distinct bucket")
+    }
+
     #[rstest]
     fn limits_ips_and_usernames_independently() {
         let throttle = AuthThrottle::default();
@@ -114,13 +131,16 @@ mod tests {
         }
         assert!(throttle.check_at(ip, "alice", now).is_err());
         assert!(throttle.check_at(other_ip, "alice", now).is_ok());
-        assert!(throttle.check_at(ip, "bob", now).is_ok());
+        let bob = distinct_username(&throttle, ip, "bob", "alice");
+        assert!(throttle.check_at(ip, &bob, now).is_ok());
 
         for i in 0..IP_ATTEMPT_LIMIT - USERNAME_ATTEMPT_LIMIT - 2 {
-            throttle.check_at(ip, &format!("user-{i}"), now).unwrap();
+            let username = distinct_username(&throttle, ip, &format!("user-{i}"), "alice");
+            throttle.check_at(ip, &username, now).unwrap();
         }
-        assert!(throttle.check_at(ip, "carol", now).is_err());
-        assert!(throttle.check_at(other_ip, "carol", now).is_ok());
+        let carol = distinct_username(&throttle, other_ip, "carol", "alice");
+        assert!(throttle.check_at(ip, &carol, now).is_err());
+        assert!(throttle.check_at(other_ip, &carol, now).is_ok());
     }
 
     #[rstest]
@@ -131,8 +151,16 @@ mod tests {
         assert_eq!(limiter.check_at("alice", 1, start), Err(ATTEMPT_WINDOW));
 
         assert!(limiter.check_at("alice", 1, start + ATTEMPT_WINDOW).is_ok());
-        limiter.check_at("bob", 1, start + ATTEMPT_WINDOW + Duration::from_secs(1)).unwrap();
-        limiter.check_at("carol", 1, start + 2 * ATTEMPT_WINDOW).unwrap();
+        let bob = ["bob0", "bob1", "bob2"]
+            .into_iter()
+            .find(|name| limiter.bucket(name) != limiter.bucket(&"alice"))
+            .unwrap();
+        limiter.check_at(bob, 1, start + ATTEMPT_WINDOW + Duration::from_secs(1)).unwrap();
+        let carol = ["carol0", "carol1", "carol2"]
+            .into_iter()
+            .find(|name| limiter.bucket(name) != limiter.bucket(&bob))
+            .unwrap();
+        limiter.check_at(carol, 1, start + 2 * ATTEMPT_WINDOW).unwrap();
         assert_eq!(limiter.attempts.len(), 2);
         assert!(limiter.attempts.values().all(|attempts| attempts.window_start > start));
     }
