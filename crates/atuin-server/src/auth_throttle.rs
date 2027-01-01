@@ -64,7 +64,9 @@ impl<K: Eq + Hash> FixedWindow<K> {
         }
 
         if self.attempts.len() >= MAX_TRACKED_KEYS && !self.attempts.contains_key(&key) {
-            return Ok(());
+            let until_prune =
+                ATTEMPT_WINDOW.saturating_sub(now.saturating_duration_since(self.last_pruned));
+            return Err(until_prune);
         }
         let attempts = self.attempts.entry(key).or_insert(Attempts {
             window_start: now,
@@ -132,15 +134,15 @@ mod tests {
     }
 
     #[rstest]
-    fn a_full_table_accepts_new_keys_without_growing() {
+    fn a_full_table_rejects_new_keys_without_growing() {
         let start = Instant::now();
         let mut limiter = FixedWindow::default();
         for key in 0..MAX_TRACKED_KEYS {
             limiter.check_at(key, 1, start).unwrap();
         }
 
-        limiter.check_at(MAX_TRACKED_KEYS, 1, start).unwrap();
-        limiter.check_at(MAX_TRACKED_KEYS + 1, 1, start).unwrap();
+        assert_eq!(limiter.check_at(MAX_TRACKED_KEYS, 1, start), Err(ATTEMPT_WINDOW));
+        assert_eq!(limiter.check_at(MAX_TRACKED_KEYS + 1, 1, start), Err(ATTEMPT_WINDOW));
         assert_eq!(limiter.attempts.len(), MAX_TRACKED_KEYS);
     }
 
