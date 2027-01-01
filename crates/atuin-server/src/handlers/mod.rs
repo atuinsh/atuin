@@ -1,4 +1,5 @@
 use std::fmt;
+use std::time::Duration;
 
 use atuin_domain::api::{ErrorResponse, IndexResponse};
 use axum::extract::State;
@@ -34,13 +35,33 @@ impl fmt::Display for ErrorResponseStatus<'_> {
 
 impl IntoResponse for ErrorResponseStatus<'_> {
     fn into_response(self) -> axum::response::Response {
-        (self.status, Json(self.error)).into_response()
+        let mut response = (self.status, Json(self.error)).into_response();
+        if let Some(retry_after) = self.retry_after {
+            response.headers_mut().insert(
+                http::header::RETRY_AFTER,
+                retry_after
+                    .as_secs()
+                    .max(1)
+                    .to_string()
+                    .parse()
+                    .expect("seconds are a valid header"),
+            );
+        }
+        response
     }
 }
 
 pub struct ErrorResponseStatus<'a> {
     pub error: ErrorResponse<'a>,
     pub status: http::StatusCode,
+    pub retry_after: Option<Duration>,
+}
+
+impl ErrorResponseStatus<'_> {
+    pub fn with_retry_after(mut self, retry_after: Duration) -> Self {
+        self.retry_after = Some(retry_after);
+        self
+    }
 }
 
 pub trait RespExt<'a> {
@@ -53,6 +74,7 @@ impl<'a> RespExt<'a> for ErrorResponse<'a> {
         ErrorResponseStatus {
             error: self,
             status,
+            retry_after: None,
         }
     }
 

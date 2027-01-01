@@ -3,7 +3,9 @@ use std::time::Duration;
 use atuin_client::api_client;
 use atuin_client::auth::{AuthClient as _, AuthResponse, LegacyAuthClient};
 use atuin_common::utils::uuid_v7;
-use atuin_domain::api::LoginRequest;
+use atuin_domain::api::{LoginRequest, RegisterRequest};
+use reqwest::StatusCode;
+use reqwest::header::RETRY_AFTER;
 use rstest::{fixture, rstest};
 use secrecy::SecretString;
 
@@ -148,6 +150,72 @@ async fn multi_user_test(#[future] server: TestServer) {
 
     let status = client_two.me().await.unwrap();
     assert_eq!(status.username, user_two);
+
+    shutdown.send(()).unwrap();
+    server_task.await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn login_attempts_are_throttled(#[future] server: TestServer) {
+    let (address, shutdown, server_task) = server.await;
+    let username = uuid_v7().as_simple().to_string();
+    common::register_inner(&address, &username, "correct horse").await;
+    let client = reqwest::Client::new();
+
+    let mut statuses = Vec::new();
+    for _ in 0..20 {
+        let response = client
+            .post(format!("{address}/login"))
+            .json(&LoginRequest {
+                username: username.clone(),
+                password: "wrong horse".into(),
+                totp_code: None,
+            })
+            .send()
+            .await
+            .unwrap();
+        if response.status() == StatusCode::TOO_MANY_REQUESTS {
+            assert!(response.headers().contains_key(RETRY_AFTER));
+        }
+        statuses.push(response.status());
+    }
+
+    assert!(statuses.contains(&StatusCode::UNAUTHORIZED));
+    assert!(statuses.contains(&StatusCode::TOO_MANY_REQUESTS));
+
+    shutdown.send(()).unwrap();
+    server_task.await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn duplicate_registrations_are_throttled(#[future] server: TestServer) {
+    let (address, shutdown, server_task) = server.await;
+    let username = uuid_v7().as_simple().to_string();
+    common::register_inner(&address, &username, "correct horse").await;
+    let client = reqwest::Client::new();
+
+    let mut statuses = Vec::new();
+    for _ in 0..20 {
+        let response = client
+            .post(format!("{address}/register"))
+            .json(&RegisterRequest {
+                username: username.clone(),
+                email: format!("{username}@example.com"),
+                password: "another password".into(),
+            })
+            .send()
+            .await
+            .unwrap();
+        if response.status() == StatusCode::TOO_MANY_REQUESTS {
+            assert!(response.headers().contains_key(RETRY_AFTER));
+        }
+        statuses.push(response.status());
+    }
+
+    assert!(statuses.contains(&StatusCode::BAD_REQUEST));
+    assert!(statuses.contains(&StatusCode::TOO_MANY_REQUESTS));
 
     shutdown.send(()).unwrap();
     server_task.await.unwrap();

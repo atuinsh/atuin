@@ -16,6 +16,7 @@ use tower::ServiceBuilder;
 use tower_http::trace::TraceLayer;
 
 use super::handlers;
+use crate::auth_throttle::AuthThrottle;
 use crate::client_ip::{self, TrustedProxies};
 use crate::db::models::User;
 use crate::db::{DbError, DynDatabase};
@@ -102,6 +103,7 @@ async fn semver(request: Request, next: Next) -> Response {
 pub struct AppState {
     pub database: Arc<dyn DynDatabase>,
     pub settings: Settings,
+    pub auth_throttle: AuthThrottle,
 }
 
 fn capabilities() -> CapServer {
@@ -163,10 +165,17 @@ pub fn router(database: Arc<dyn DynDatabase>, settings: Settings) -> Router {
         Router::new().nest(path, routes)
     };
 
-    routes.fallback(teapot).with_state(AppState { database, settings }).layer(
-        ServiceBuilder::new()
-            .layer(axum::middleware::from_fn(clacks_overhead))
-            .layer(axum::middleware::from_fn(metrics::track_metrics))
-            .layer(axum::middleware::from_fn(semver)),
-    )
+    routes
+        .fallback(teapot)
+        .with_state(AppState {
+            database,
+            settings,
+            auth_throttle: AuthThrottle::default(),
+        })
+        .layer(
+            ServiceBuilder::new()
+                .layer(axum::middleware::from_fn(clacks_overhead))
+                .layer(axum::middleware::from_fn(metrics::track_metrics))
+                .layer(axum::middleware::from_fn(semver)),
+        )
 }

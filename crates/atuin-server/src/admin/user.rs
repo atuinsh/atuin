@@ -56,7 +56,7 @@ impl UserCmd {
 
 async fn create(db: &dyn DynDatabase, username: NewUsername, email: String) -> Result<()> {
     let user = NewUser {
-        password: HashedPassword::new(read_password()?).await,
+        password: HashedPassword::new(read_password()?).await?,
         username,
         email,
     };
@@ -72,7 +72,7 @@ async fn create(db: &dyn DynDatabase, username: NewUsername, email: String) -> R
 
 async fn set_password(db: &dyn DynDatabase, username: &str) -> Result<()> {
     let mut user = get_user(db, username).await?;
-    user.password = HashedPassword::new(read_password()?).await;
+    user.password = HashedPassword::new(read_password()?).await?;
     db.update_user_password(&user).await.wrap_err("failed to update the password")?;
 
     userio::log::info!("server-admin-password-changed", username = username);

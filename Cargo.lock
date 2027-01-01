@@ -902,6 +902,7 @@ dependencies = [
  "jiff 1.1.1",
  "metrics",
  "metrics-exporter-prometheus",
+ "parking_lot",
  "percent-encoding",
  "proptest",
  "reqwest",
