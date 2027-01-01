@@ -37,20 +37,14 @@ impl AuthThrottle {
 
 struct FixedWindow<K> {
     attempts: HashMap<K, Attempts>,
-    overflow: Attempts,
     last_pruned: Instant,
 }
 
 impl<K> Default for FixedWindow<K> {
     fn default() -> Self {
-        let now = Instant::now();
         Self {
             attempts: HashMap::new(),
-            overflow: Attempts {
-                window_start: now,
-                count: 0,
-            },
-            last_pruned: now,
+            last_pruned: Instant::now(),
         }
     }
 }
@@ -76,7 +70,7 @@ impl Attempts {
     }
 }
 
-impl<K: Eq + Hash> FixedWindow<K> {
+impl<K: Eq + Hash + Copy> FixedWindow<K> {
     fn check_at(&mut self, key: K, limit: u32, now: Instant) -> Result<(), Duration> {
         if now.saturating_duration_since(self.last_pruned) >= ATTEMPT_WINDOW {
             self.attempts.retain(|_, attempts| {
@@ -85,8 +79,15 @@ impl<K: Eq + Hash> FixedWindow<K> {
             self.last_pruned = now;
         }
 
-        if self.attempts.len() >= MAX_TRACKED_KEYS && !self.attempts.contains_key(&key) {
-            return self.overflow.check_at(limit, now);
+        if self.attempts.len() >= MAX_TRACKED_KEYS
+            && !self.attempts.contains_key(&key)
+            && let Some(oldest) = self
+                .attempts
+                .iter()
+                .min_by_key(|(_, attempts)| attempts.window_start)
+                .map(|(key, _)| *key)
+        {
+            self.attempts.remove(&oldest);
         }
         self.attempts
             .entry(key)
@@ -146,7 +147,7 @@ mod tests {
     }
 
     #[rstest]
-    fn a_full_table_shares_an_overflow_bucket_without_growing() {
+    fn a_full_table_evicts_old_keys_without_growing() {
         let mut limiter = FixedWindow::default();
         let start = limiter.last_pruned;
         for key in 0..MAX_TRACKED_KEYS {
@@ -154,7 +155,7 @@ mod tests {
         }
 
         limiter.check_at(MAX_TRACKED_KEYS, 1, start).unwrap();
-        assert_eq!(limiter.check_at(MAX_TRACKED_KEYS + 1, 1, start), Err(ATTEMPT_WINDOW));
+        limiter.check_at(MAX_TRACKED_KEYS + 1, 1, start).unwrap();
         assert_eq!(limiter.attempts.len(), MAX_TRACKED_KEYS);
         assert!(limiter.check_at(MAX_TRACKED_KEYS + 2, 1, start + ATTEMPT_WINDOW).is_ok());
         assert_eq!(limiter.attempts.len(), 1);
