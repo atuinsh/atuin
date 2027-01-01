@@ -683,6 +683,7 @@ async fn resuming_from_sidecar_checkpoint_skips_sidecar_and_reads_new_lines() {
     std::fs::create_dir_all(&dir).unwrap();
     let sidecar = Sidecar {
         title: Some("Restored".into()),
+        cwd: None,
         git_branch: None,
         steps: vec!["u1".into()],
         rows: vec![WrittenRow {
@@ -693,7 +694,7 @@ async fn resuming_from_sidecar_checkpoint_skips_sidecar_and_reads_new_lines() {
             content: vec![Content::Text("hi".into())],
             model: None,
             stop: None,
-            cwd: None,
+            cwd: Some(PathBuf::from("/work/project")),
             git_branch: None,
         }],
     };
@@ -719,4 +720,5 @@ async fn resuming_from_sidecar_checkpoint_skips_sidecar_and_reads_new_lines() {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].0.generation, 0);
     assert_eq!(parent(&rows[0].1), Some("u1".to_owned()));
+    assert_eq!(rows[0].1.cwd().as_deref(), Some(Path::new("/work/project")));
 }

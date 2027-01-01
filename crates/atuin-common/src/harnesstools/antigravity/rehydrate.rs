@@ -248,6 +248,7 @@ pub(super) mod pb {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(crate) struct Sidecar {
     pub title: Option<String>,
+    pub cwd: Option<PathBuf>,
     #[serde(default)]
     pub git_branch: Option<String>,
     /// The row each step was written from, by step index.
@@ -318,6 +319,7 @@ pub(crate) async fn rehydrate(
     }
     let sidecar = Sidecar {
         title: session.title.clone(),
+        cwd: Some(session.cwd.clone()),
         git_branch: session.git_branch.clone(),
         steps: steps.iter().map(|(row, _)| row.clone()).collect(),
         rows: session.messages.iter().map(WrittenRow::from).collect(),

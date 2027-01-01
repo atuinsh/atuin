@@ -1030,6 +1030,10 @@ impl AntigravitySession {
                 None => None,
             };
             let fallback_branch = sidecar.as_ref().and_then(|s| s.git_branch.as_deref());
+            // Older sidecars only recorded the workspace on individual rows.
+            let fallback_cwd = sidecar.as_ref().and_then(|s| {
+                s.cwd.as_ref().or_else(|| s.rows.iter().rev().find_map(|row| row.cwd.as_ref()))
+            });
             reader.seed(sidecar.as_ref());
             loop {
                 let path = self.path.clone();
@@ -1054,10 +1058,11 @@ impl AntigravitySession {
                         break;
                     }
                 };
-                let meta = match self.app_dir() {
+                let mut meta = match self.app_dir() {
                     Some(app) => Meta::read(&app, self.id.as_ref()).await,
                     None => Meta::default(),
                 };
+                meta.cwd = meta.cwd.or_else(|| fallback_cwd.cloned());
                 let meta = Arc::new(meta);
                 let tail_bytes: Vec<u8> = match chunk {
                     ReadChunk::Appended(tail) => tail,
@@ -1135,6 +1140,11 @@ impl AntigravitySession {
                                 let at = Checkpoint { generation: starts, ..Checkpoint::new(0, b"") };
                                 last = last.or(Some(at));
                                 for row in &sidecar.rows {
+                                    // The title is emitted below. Replaying its empty row as a
+                                    // step would make it the tip instead of the last reply.
+                                    if matches!(&row.role, Role::Other(role) if role == TITLE_ROW) {
+                                        continue;
+                                    }
                                     yield Ok((
                                         at,
                                         AntigravityMessage::written(row, &meta, fallback_branch),
