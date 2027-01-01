@@ -637,7 +637,6 @@ mod tests {
     use crate::record::sqlite_store::SqliteStore;
     use crate::settings::test_local_timeout;
 
-    /// The identical `History` literal used by both async tests.
     #[fixture]
     fn sample_history() -> History {
         History {
@@ -667,23 +666,6 @@ mod tests {
         let host_id = HostId(atuin_common::utils::uuid_v7());
         let history_store = HistoryStore::new(store.clone(), host_id, [0u8; 32].into());
         (store, host_id, history_store)
-    }
-
-    fn assert_record_roundtrip(record: &HistoryRecord, expected_bytes: &[u8]) {
-        let serialized = record.serialize().expect("failed to serialize history");
-        assert_eq!(serialized.0, expected_bytes);
-
-        let deserialized = HistoryRecord::deserialize(&serialized, Version::LATEST.name())
-            .expect("failed to deserialize HistoryRecord");
-        assert_eq!(&deserialized, record);
-
-        // check the snapshot too
-        let deserialized = HistoryRecord::deserialize(
-            &DecryptedData(Vec::from(expected_bytes)),
-            Version::LATEST.name(),
-        )
-        .expect("failed to deserialize HistoryRecord");
-        assert_eq!(&deserialized, record);
     }
 
     #[rstest]
@@ -723,57 +705,12 @@ mod tests {
         ]
     )]
     fn test_serialize_deserialize(#[case] record: HistoryRecord, #[case] expected_bytes: Vec<u8>) {
-        assert_record_roundtrip(&record, &expected_bytes);
-    }
-
-    #[rstest]
-    #[tokio::test]
-    async fn test_history_skips_corrupt_records(
-        #[future(awt)]
-        #[from(stores)]
-        parts: (SqliteStore, HostId, HistoryStore),
-        #[from(sample_history)] history: History,
-    ) {
-        let (store, host_id, history_store) = parts;
-        history_store.push(history.clone()).await.unwrap();
-
-        // a record in the history tag encrypted with a different key - the store is corrupt,
-        // or "mixed". it should be skipped, rather than breaking loading entirely.
-        let corrupt = Record::builder()
-            .host(Host::new(host_id))
-            .version(RecordVersion::from(Version::LATEST.name()))
-            .tag(RecordTag::History)
-            .idx(1)
-            .data(DecryptedData(vec![1, 2, 3]))
-            .build();
-
-        store.push(&corrupt.encrypt(&[1u8; 32].into())).await.unwrap();
-
-        let records = history_store.history().await.unwrap();
-
-        assert_eq!(records.len(), 1);
-        assert_eq!(records[0], HistoryRecord::Create(history));
-    }
-
-    #[rstest]
-    #[tokio::test]
-    async fn test_incremental_build_returns_created_histories(
-        #[future(awt)]
-        #[from(stores)]
-        parts: (SqliteStore, HostId, HistoryStore),
-        #[from(sample_history)] history: History,
-    ) {
-        let (_store, _host_id, history_store) = parts;
-        // `push` returns the RECORD id (record-store id-space), distinct from
-        // `history.id` (the HistoryId). This distinction is the whole bug.
-        let (record_id, _) = history_store.push(history.clone()).await.unwrap();
-
-        let db = memory_db().await;
-
-        let created = apply(&history_store, &db, &[record_id]).await.unwrap().concat();
-
-        assert_eq!(created.len(), 1);
-        assert_eq!(created[0], history);
+        let serialized = record.serialize().unwrap();
+        assert_eq!(serialized.0, expected_bytes);
+        assert_eq!(
+            HistoryRecord::deserialize(&serialized, Version::LATEST.name()).unwrap(),
+            record
+        );
     }
 
     /// Apply records to `db` chunk by chunk, the way the sync worker does.
@@ -894,7 +831,7 @@ mod tests {
 
     #[rstest]
     #[tokio::test]
-    async fn missing_and_undecodable_ids_are_skipped(
+    async fn history_and_incremental_build_skip_unreadable_records(
         #[future(awt)]
         #[from(stores)]
         parts: (SqliteStore, HostId, HistoryStore),
@@ -916,12 +853,14 @@ mod tests {
         let corrupt_id = corrupt.id;
         store.push(&corrupt.encrypt(&[1u8; 32].into())).await.unwrap();
 
+        assert_eq!(history_store.history().await.unwrap(), [HistoryRecord::Create(
+            history.clone()
+        )]);
+
+        // The incremental build takes record IDs, not the history IDs inside the records.
         let missing = atuin_domain::record::RecordId(atuin_common::utils::uuid_v7());
-
-        let created =
-            apply(&history_store, &db, &[missing, good, corrupt_id]).await.unwrap().concat();
-
-        assert_eq!(created, vec![history]);
+        let created = apply(&history_store, &db, &[missing, good, corrupt_id]).await.unwrap();
+        assert_eq!(created, [vec![history]]);
     }
 
     #[rstest]

@@ -368,7 +368,7 @@ mod tests {
             .build()
     }
 
-    #[test]
+    #[rstest]
     fn decrypts_frozen_record_blob() {
         // A record produced by atuin's envelope encryption (PASETO v4 payload + PIE-wrapped CEK),
         // frozen here as a golden fixture. Any change to the encryption format, the implicit
@@ -407,74 +407,44 @@ mod tests {
     }
 
     #[rstest]
-    fn record_index_single_diff(#[from(test_record)] record1: Record<DecryptedData>) {
-        // Here, they both have the same stores, but one is ahead by a single record
+    fn record_index_diff_reports_only_changed_series_in_both_directions() {
+        let host = HostId(uuid_v7());
+        let shared = RecordSeriesKey::new(host, RecordTag::History);
+        let behind = RecordSeriesKey::new(host, RecordTag::Kv);
+        let left_only = RecordSeriesKey::new(host, RecordTag::Script);
+        let right_only = RecordSeriesKey::new(HostId(uuid_v7()), RecordTag::History);
+        let left = RecordStatus::from_points([
+            (shared.clone(), 1),
+            (behind.clone(), 0),
+            (left_only.clone(), 3),
+        ]);
+        let right =
+            RecordStatus::from_points([(shared, 1), (behind.clone(), 2), (right_only.clone(), 0)]);
 
-        let mut index1 = RecordStatus::new();
-        let mut index2 = RecordStatus::new();
-
-        let record2 = record1.append(vec![1, 2, 3]);
-
-        index1.set(record1);
-        index2.set(record2.clone());
-
-        let diff = index1.diff(&index2);
-
-        assert_eq!(1, diff.len(), "expected single diff");
-        assert_eq!(diff[0], Diff {
-            series: record2.series_key(),
-            remote: Some(1),
-            local: Some(0)
-        });
-    }
-
-    #[rstest]
-    fn record_index_multi_diff() {
-        // A much more complex case, with a bunch more checks
-        let mut index1 = RecordStatus::new();
-        let mut index2 = RecordStatus::new();
-
-        let store1record1 = test_record();
-        let store1record2 = store1record1.append(vec![1, 2, 3]);
-
-        let store2record1 = test_record();
-        let store2record2 = store2record1.append(vec![1, 2, 3]);
-
-        let store3record1 = test_record();
-
-        let store4record1 = test_record();
-
-        // index1 only knows about the first two entries of the first two stores
-        index1.set(store1record1);
-        index1.set(store2record1);
-
-        // index2 is fully up to date with the first two stores, and knows of a third
-        index2.set(store1record2);
-        index2.set(store2record2);
-        index2.set(store3record1);
-
-        // index1 knows of a 4th store
-        index1.set(store4record1);
-
-        let diff1 = index1.diff(&index2);
-        let diff2 = index2.diff(&index1);
-
-        // both diffs the same length
-        assert_eq!(4, diff1.len());
-        assert_eq!(4, diff2.len());
-
-        // both diffs should be ALMOST the same. They will agree on which hosts and tags
-        // require updating, but the "other" value will not be the same.
-        let smol_diff_1: Vec<(HostId, RecordTag)> =
-            diff1.iter().map(|v| (v.series.host_id, v.series.tag.clone())).collect();
-        let smol_diff_2: Vec<(HostId, RecordTag)> =
-            diff1.iter().map(|v| (v.series.host_id, v.series.tag.clone())).collect();
-
-        assert_eq!(smol_diff_1, smol_diff_2);
-
-        // diffing with yourself = no diff
-        assert_eq!(index1.diff(&index1).len(), 0);
-        assert_eq!(index2.diff(&index2).len(), 0);
+        let mut expected = vec![
+            Diff {
+                series: behind,
+                local: Some(0),
+                remote: Some(2),
+            },
+            Diff {
+                series: left_only,
+                local: Some(3),
+                remote: None,
+            },
+            Diff {
+                series: right_only,
+                local: None,
+                remote: Some(0),
+            },
+        ];
+        expected.sort();
+        assert_eq!(left.diff(&right), expected);
+        for diff in &mut expected {
+            std::mem::swap(&mut diff.local, &mut diff.remote);
+        }
+        assert_eq!(right.diff(&left), expected);
+        assert!(left.diff(&left).is_empty());
     }
 
     #[rstest]
@@ -630,7 +600,7 @@ mod tests {
             enc2.decrypt(&key).expect_err("tampering with the id should result in auth failure");
     }
 
-    #[test]
+    #[rstest]
     fn record_status_serializes_with_bare_string_tag_keys() {
         let host = HostId(Uuid::from_u128(0xabc));
         let mut status = RecordStatus::new();

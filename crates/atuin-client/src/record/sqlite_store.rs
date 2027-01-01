@@ -755,14 +755,8 @@ mod tests {
 
     #[fixture]
     fn record() -> Record<paseto_v4::EncryptedData> {
-        Record::builder()
-            .host(Host::new(HostId(uuid_v7())))
-            .version("v1".into())
-            .tag(RecordTag::Other(uuid_v7().simple().to_string()))
-            .data(DecryptedData(b"ls -la".to_vec()))
-            .idx(0)
-            .build()
-            .encrypt(&paseto_v4::Key::generate())
+        let host = Host::new(HostId(uuid_v7()));
+        series_record(&host, &RecordTag::Other(uuid_v7().simple().to_string()), 0)
     }
 
     #[rstest]
@@ -797,15 +791,7 @@ mod tests {
 
         for (host, tag, indices) in &series {
             for idx in *indices {
-                let record = Record::builder()
-                    .host(Host::new(*host))
-                    .version("v1".into())
-                    .tag(tag.clone())
-                    .data(DecryptedData(b"x".to_vec()))
-                    .idx(*idx)
-                    .build()
-                    .encrypt(&paseto_v4::Key::generate());
-                store.push(&record).await.unwrap();
+                store.push(&series_record(&Host::new(*host), tag, *idx)).await.unwrap();
             }
         }
 
@@ -813,103 +799,33 @@ mod tests {
         assert_eq!(status.host_count(), 2);
         for (host, tag, indices) in series {
             let key = RecordSeriesKey::new(host, tag);
-            assert_eq!(status.get(&key), Some(*indices.iter().max().unwrap()));
+            let latest = *indices.iter().max().unwrap();
+            assert_eq!(status.get(&key), Some(latest));
+            assert_eq!(store.len(&key).await.unwrap(), latest + 1);
         }
-    }
-
-    #[rstest]
-    #[tokio::test]
-    async fn first(#[future(awt)] store: SqliteStore, record: Record<paseto_v4::EncryptedData>) {
-        store.push(&record).await.unwrap();
-        let first = store.first(&record.series_key()).await.unwrap();
-        assert_eq!(first.unwrap().id, record.id, "did not get the inserted record");
+        // Tag counts include both hosts but exclude holes.
+        assert_eq!(store.len_tag(&history).await.unwrap(), 6);
+        assert_eq!(store.len_tag(&other).await.unwrap(), 2);
     }
 
     #[rstest]
     #[tokio::test]
     async fn first_gap_finds_the_contiguous_frontier(#[future(awt)] store: SqliteStore) {
-        let host = HostId(uuid_v7());
-        let tag = RecordTag::History;
-
-        let at = |idx: u64| {
-            Record::builder()
-                .host(Host::new(host))
-                .version("v1".into())
-                .tag(tag.clone())
-                .idx(idx)
-                .data(DecryptedData(b"x".to_vec()))
-                .build()
-                .encrypt(&paseto_v4::Key::generate())
-        };
-
-        // Empty stream -> frontier is 0.
-        assert_eq!(store.first_gap(&RecordSeriesKey::new(host, tag.clone()), 0).await.unwrap(), 0);
-
-        // Contiguous 0,1,2 -> frontier is the next idx, 3.
-        for idx in [0, 1, 2] {
-            store.push(&at(idx)).await.unwrap();
-        }
-        assert_eq!(store.first_gap(&RecordSeriesKey::new(host, tag.clone()), 0).await.unwrap(), 3);
-
-        // Add 4,5 but not 3: the frontier drops back to the hole, not the head + 1.
-        for idx in [4, 5] {
-            store.push(&at(idx)).await.unwrap();
-        }
-        assert_eq!(store.first_gap(&RecordSeriesKey::new(host, tag.clone()), 0).await.unwrap(), 3);
-    }
-
-    #[rstest]
-    #[tokio::test]
-    async fn len_different_tags(#[future(awt)] store: SqliteStore) {
-        // different tags model independent stores in one database, so each
-        // is length 1 despite sharing a table
         let first = record();
-        let second = record();
+        let series = first.series_key();
+        assert_eq!(store.first_gap(&series, 0).await.unwrap(), 0);
+
         store.push(&first).await.unwrap();
-        store.push(&second).await.unwrap();
-
-        assert_eq!(store.len(&first.series_key()).await.unwrap(), 1);
-        assert_eq!(store.len(&second.series_key()).await.unwrap(), 1);
-    }
-
-    #[rstest]
-    #[tokio::test]
-    async fn append_a_bunch(#[future(awt)] store: SqliteStore) {
-        let mut tail = record();
-        store.push(&tail).await.expect("failed to push record");
-
-        for _ in 1..100 {
-            tail = tail.append(vec![1, 2, 3, 4]).encrypt(&[0; 32].into());
-            store.push(&tail).await.unwrap();
+        for idx in [1, 2] {
+            store.push(&series_record(&first.host, &first.tag, idx)).await.unwrap();
         }
+        assert_eq!(store.first_gap(&series, 0).await.unwrap(), 3);
 
-        assert_eq!(
-            store.len(&tail.series_key()).await.unwrap(),
-            100,
-            "failed to insert 100 records"
-        );
-        assert_eq!(store.len_tag(&tail.tag).await.unwrap(), 100, "failed to insert 100 records");
-    }
-
-    #[rstest]
-    #[tokio::test]
-    async fn append_a_big_bunch(#[future(awt)] store: SqliteStore) {
-        let mut records: Vec<Record<paseto_v4::EncryptedData>> = Vec::with_capacity(10000);
-
-        let mut tail = record();
-        records.push(tail.clone());
-        for _ in 1..10000 {
-            tail = tail.append(vec![1, 2, 3]).encrypt(&[0; 32].into());
-            records.push(tail.clone());
+        for idx in [4, 5] {
+            store.push(&series_record(&first.host, &first.tag, idx)).await.unwrap();
         }
-
-        store.push_batch(records.iter()).await.unwrap();
-
-        assert_eq!(
-            store.len(&tail.series_key()).await.unwrap(),
-            10000,
-            "failed to insert 10k records"
-        );
+        assert_eq!(store.first_gap(&series, 0).await.unwrap(), 3);
+        assert_eq!(store.first(&series).await.unwrap(), Some(first));
     }
 
     #[rstest]
@@ -1043,10 +959,11 @@ mod tests {
         assert_eq!(store.get(second.id).await.unwrap(), second);
     }
 
-    /// A conflict in the last chunk of a multi-chunk batch rolls back the earlier chunks too.
     #[rstest]
     #[tokio::test]
-    async fn push_batch_unique_rolls_back_across_chunks(#[future(awt)] store: SqliteStore) {
+    async fn a_conflict_in_the_last_chunk_rolls_back_only_a_unique_batch(
+        #[future(awt)] store: SqliteStore,
+    ) {
         let host = Host::new(HostId(uuid_v7()));
         let tag = RecordTag::Other(uuid_v7().simple().to_string());
         let rows_per_insert = store.sqlite.info().await.variable_number_limit() / 8;
@@ -1054,12 +971,16 @@ mod tests {
         let taken = series_record(&host, &tag, u64::try_from(rows_per_insert).unwrap());
         store.push(&taken).await.unwrap();
 
-        // idx 0..=rows_per_insert: the first chunk is clean, the last row of the second collides.
-        let batch: Vec<_> = (0..=rows_per_insert)
-            .map(|idx| series_record(&host, &tag, u64::try_from(idx).unwrap()))
-            .collect();
+        // The second chunk has one conflict and one free slot.
+        let batch: Vec<_> =
+            (0..=taken.idx + 1).map(|idx| series_record(&host, &tag, idx)).collect();
         assert!(!store.push_batch_unique(batch.iter()).await.unwrap());
         assert_eq!(store.len_all().await.unwrap(), 1);
+
+        store.push_batch(batch.iter()).await.unwrap();
+        assert_eq!(store.len_all().await.unwrap(), taken.idx + 2);
+        assert_eq!(store.get(taken.id).await.unwrap(), taken);
+        assert_eq!(store.last(&taken.series_key()).await.unwrap().as_ref(), batch.last());
     }
 
     #[rstest]

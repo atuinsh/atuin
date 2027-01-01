@@ -764,243 +764,73 @@ impl Keyed<'_> {
 
 #[cfg(test)]
 mod tests {
-    use atuin_common::encryption::paseto_v4;
-    use atuin_common::utils::uuid_v7;
-    use atuin_domain::record::{
-        DecryptedData, Diff, EncryptedData, HostId, Record, RecordIdx, RecordSeriesKey, RecordTag,
-    };
+    use atuin_domain::record::{Diff, HostId, RecordSeriesKey, RecordTag};
     use pretty_assertions::assert_eq;
     use rstest::rstest;
+    use uuid::Uuid;
 
-    use crate::record::sqlite_store::SqliteStore;
-    use crate::record::sync::{Operation, SyncSession};
-    use crate::settings::test_local_timeout;
-
-    enum Expect {
-        Upload {
-            local: RecordIdx,
-            remote: Option<RecordIdx>,
-        },
-        Download {
-            remote: RecordIdx,
-        },
-        Noop,
-        Err,
-    }
-
-    fn test_record() -> Record<EncryptedData> {
-        Record::builder()
-            .host(atuin_domain::record::Host::new(HostId(atuin_common::utils::uuid_v7())))
-            .version("v1".into())
-            .tag(RecordTag::Other(atuin_common::utils::uuid_v7().simple().to_string()))
-            .data(DecryptedData(Vec::new()))
-            .idx(0)
-            .build()
-            .encrypt(&paseto_v4::Key::generate())
-    }
-
-    // Take a list of local records, and a list of remote records.
-    // Return the local database, and a diff of local/remote, ready to build
-    // ops
-    async fn build_test_diff(
-        local_records: Vec<Record<EncryptedData>>,
-        remote_records: Vec<Record<EncryptedData>>,
-    ) -> (SqliteStore, Vec<Diff>) {
-        let local_store = SqliteStore::in_memory(test_local_timeout())
-            .await
-            .expect("failed to open in memory sqlite");
-        let remote_store = SqliteStore::in_memory(test_local_timeout())
-            .await
-            .expect("failed to open in memory sqlite"); // "remote"
-
-        for i in local_records {
-            local_store.push(&i).await.unwrap();
-        }
-
-        for i in remote_records {
-            remote_store.push(&i).await.unwrap();
-        }
-
-        let local_index = local_store.status().await.unwrap();
-        let remote_index = remote_store.status().await.unwrap();
-
-        let diff = local_index.diff(&remote_index);
-
-        (local_store, diff)
-    }
+    use super::{Operation, SyncError, SyncSession};
 
     #[rstest]
-    #[case::local_only(Some(0), None, Expect::Upload { local: 0, remote: None })]
-    #[case::local_ahead(Some(2), Some(0), Expect::Upload { local: 2, remote: Some(0) })]
-    #[case::remote_only(None, Some(3), Expect::Download { remote: 3 })]
-    #[case::remote_ahead(Some(0), Some(2), Expect::Download { remote: 2 })]
-    #[case::equal(Some(1), Some(1), Expect::Noop)]
-    #[case::neither(None, None, Expect::Err)]
-    fn operations_resolves_each_diff(
-        #[case] local: Option<RecordIdx>,
-        #[case] remote: Option<RecordIdx>,
-        #[case] expect: Expect,
-    ) {
-        let series = RecordSeriesKey::new(HostId(uuid_v7()), RecordTag::History);
-        let result = SyncSession::operations(vec![Diff {
-            series: series.clone(),
+    fn operations_order_uploads_before_downloads_and_manifests_before_history() {
+        let series = |host, tag| RecordSeriesKey::new(HostId(Uuid::from_u128(host)), tag);
+        let equal = series(1, RecordTag::Kv);
+        let local_only = series(1, RecordTag::Script);
+        let local_ahead = series(2, RecordTag::History);
+        let remote_only = series(1, RecordTag::Packfile);
+        let remote_ahead = series(1, RecordTag::History);
+        let other_host = series(2, RecordTag::Kv);
+        let diff = |series, local, remote| Diff {
+            series,
             local,
             remote,
-        }]);
-
-        let expected = match expect {
-            Expect::Err => {
-                assert!(result.is_err());
-                return;
-            }
-            Expect::Upload { local, remote } => Operation::Upload {
-                local,
-                remote,
-                series,
-            },
-            Expect::Download { remote } => Operation::Download { remote, series },
-            Expect::Noop => Operation::Noop { series },
         };
-        assert_eq!(result.unwrap(), vec![expected]);
+
+        let operations = SyncSession::operations(vec![
+            diff(other_host.clone(), None, Some(0)),
+            diff(remote_ahead.clone(), Some(1), Some(2)),
+            diff(local_ahead.clone(), Some(2), Some(0)),
+            diff(remote_only.clone(), None, Some(3)),
+            diff(local_only.clone(), Some(3), None),
+            diff(equal.clone(), Some(1), Some(1)),
+        ])
+        .unwrap();
+
+        assert_eq!(operations, vec![
+            Operation::Noop { series: equal },
+            Operation::Upload {
+                series: local_only,
+                local: 3,
+                remote: None
+            },
+            Operation::Upload {
+                series: local_ahead,
+                local: 2,
+                remote: Some(0)
+            },
+            Operation::Download {
+                series: remote_only,
+                remote: 3
+            },
+            Operation::Download {
+                series: remote_ahead,
+                remote: 2
+            },
+            Operation::Download {
+                series: other_host,
+                remote: 0
+            },
+        ]);
     }
 
     #[rstest]
-    #[tokio::test]
-    async fn build_complex_diff() {
-        // One shared, ahead but known only by remote
-        // One known only by local
-        // One known only by remote
-
-        let shared_record = test_record();
-        let local_only = test_record();
-
-        let local_only_20 = test_record();
-        let local_only_21 = local_only_20.append(vec![1, 2, 3]).encrypt(&[0; 32].into());
-        let local_only_22 = local_only_21.append(vec![1, 2, 3]).encrypt(&[0; 32].into());
-        let local_only_23 = local_only_22.append(vec![1, 2, 3]).encrypt(&[0; 32].into());
-
-        let remote_only = test_record();
-
-        let remote_only_20 = test_record();
-        let remote_only_21 = remote_only_20.append(vec![2, 3, 2]).encrypt(&[0; 32].into());
-        let remote_only_22 = remote_only_21.append(vec![2, 3, 2]).encrypt(&[0; 32].into());
-        let remote_only_23 = remote_only_22.append(vec![2, 3, 2]).encrypt(&[0; 32].into());
-        let remote_only_24 = remote_only_23.append(vec![2, 3, 2]).encrypt(&[0; 32].into());
-
-        let second_shared = test_record();
-        let second_shared_remote_ahead =
-            second_shared.append(vec![1, 2, 3]).encrypt(&[0; 32].into());
-        let second_shared_remote_ahead2 =
-            second_shared_remote_ahead.append(vec![1, 2, 3]).encrypt(&[0; 32].into());
-
-        let third_shared = test_record();
-        let third_shared_local_ahead = third_shared.append(vec![1, 2, 3]).encrypt(&[0; 32].into());
-        let third_shared_local_ahead2 =
-            third_shared_local_ahead.append(vec![1, 2, 3]).encrypt(&[0; 32].into());
-
-        let fourth_shared = test_record();
-        let fourth_shared_remote_ahead =
-            fourth_shared.append(vec![1, 2, 3]).encrypt(&[0; 32].into());
-        let fourth_shared_remote_ahead2 =
-            fourth_shared_remote_ahead.append(vec![1, 2, 3]).encrypt(&[0; 32].into());
-
-        let local = vec![
-            shared_record.clone(),
-            second_shared.clone(),
-            third_shared.clone(),
-            fourth_shared.clone(),
-            fourth_shared_remote_ahead.clone(),
-            // single store, only local has it
-            local_only.clone(),
-            // bigger store, also only known by local
-            local_only_20.clone(),
-            local_only_21.clone(),
-            local_only_22.clone(),
-            local_only_23.clone(),
-            // another shared store, but local is ahead on this one
-            third_shared_local_ahead.clone(),
-            third_shared_local_ahead2.clone(),
-        ];
-
-        let remote = vec![
-            remote_only.clone(),
-            remote_only_20.clone(),
-            remote_only_21.clone(),
-            remote_only_22.clone(),
-            remote_only_23.clone(),
-            remote_only_24.clone(),
-            shared_record.clone(),
-            second_shared.clone(),
-            third_shared.clone(),
-            second_shared_remote_ahead.clone(),
-            second_shared_remote_ahead2.clone(),
-            fourth_shared.clone(),
-            fourth_shared_remote_ahead.clone(),
-            fourth_shared_remote_ahead2.clone(),
-        ]; // remote knows about the already-synced, and one new record in a new store
-
-        let (_store, diff) = build_test_diff(local, remote).await;
-        let operations = SyncSession::operations(diff).unwrap();
-
-        assert_eq!(operations.len(), 7);
-
-        let mut result_ops = vec![
-            // We started with a shared record, but the remote knows of two newer records in the
-            // same store
-            Operation::Download {
-                remote: 2,
-                series: RecordSeriesKey::new(
-                    second_shared_remote_ahead.host.id,
-                    second_shared_remote_ahead.tag.clone(),
-                ),
-            },
-            // We have a shared record, local knows of the first two but not the last
-            Operation::Download {
-                remote: 2,
-                series: RecordSeriesKey::new(
-                    fourth_shared_remote_ahead2.host.id,
-                    fourth_shared_remote_ahead2.tag.clone(),
-                ),
-            },
-            // Remote knows of a store with a single record that local does not have
-            Operation::Download {
-                remote: 0,
-                series: RecordSeriesKey::new(remote_only.host.id, remote_only.tag.clone()),
-            },
-            // Remote knows of a store with a bunch of records that local does not have
-            Operation::Download {
-                remote: 4,
-                series: RecordSeriesKey::new(remote_only_20.host.id, remote_only_20.tag.clone()),
-            },
-            // Local knows of a record in a store that remote does not have
-            Operation::Upload {
-                local: 0,
-                remote: None,
-                series: RecordSeriesKey::new(local_only.host.id, local_only.tag.clone()),
-            },
-            // Local knows of 4 records in a store that remote does not have
-            Operation::Upload {
-                local: 3,
-                remote: None,
-                series: RecordSeriesKey::new(local_only_20.host.id, local_only_20.tag.clone()),
-            },
-            // Local knows of 2 more records in a shared store that remote only has one of
-            Operation::Upload {
-                local: 2,
-                remote: Some(0),
-                series: RecordSeriesKey::new(third_shared.host.id, third_shared.tag.clone()),
-            },
-        ];
-
-        result_ops.sort_by_key(|op| match op {
-            Operation::Noop { series } => (0, series.host_id, series.tag.clone()),
-
-            Operation::Upload { series, .. } => (1, series.host_id, series.tag.clone()),
-
-            Operation::Download { series, .. } => (2, series.host_id, series.tag.clone()),
-        });
-
-        assert_eq!(result_ops, operations);
+    fn a_diff_without_either_head_is_invalid() {
+        let result = SyncSession::operations(vec![Diff {
+            series: RecordSeriesKey::new(HostId(Uuid::nil()), RecordTag::History),
+            local: None,
+            remote: None,
+        }]);
+        assert!(matches!(result, Err(SyncError::SyncLogicError { .. })));
     }
 
     /// reqwest's own message is only "error sending request for url (..)"; the reason it couldn't
@@ -1029,6 +859,7 @@ mod packfile_sync_tests {
 
     use atuin_common::encryption::paseto_v4;
     use atuin_common::utils::uuid_v7;
+    use atuin_domain::caps::{CapServer, CapabilitiesCap};
     use atuin_domain::record::{
         DecryptedData, EncryptedData, Host, HostId, Record, RecordId, RecordVersion,
     };
@@ -1085,7 +916,21 @@ mod packfile_sync_tests {
             .unwrap()
     }
 
-    /// Push a contiguous run of `count` encrypted HISTORY records (idx `0..count`).
+    pub(super) fn history_record(
+        host: HostId,
+        key: &paseto_v4::Key,
+        idx: u64,
+    ) -> Record<EncryptedData> {
+        Record::builder()
+            .host(Host::new(host))
+            .version("v1".into())
+            .tag(RecordTag::History)
+            .idx(idx)
+            .data(DecryptedData(format!("cmd {idx}").into_bytes()))
+            .build()
+            .encrypt(key)
+    }
+
     pub(super) async fn seed_history(
         store: &SqliteStore,
         host: HostId,
@@ -1093,114 +938,24 @@ mod packfile_sync_tests {
         count: u64,
     ) {
         for idx in 0..count {
-            let record = Record::builder()
-                .host(Host::new(host))
-                .version("v1".into())
-                .tag(RecordTag::History)
-                .idx(idx)
-                .data(DecryptedData(format!("cmd {idx}").into_bytes()))
-                .build()
-                .encrypt(key);
-            store.push(&record).await.unwrap();
+            store.push(&history_record(host, key, idx)).await.unwrap();
         }
     }
 
-    /// Uploader-side artifacts for a packed run of `count` history records: the manifest record and
-    /// the packed blob a server would serve.
-    pub(super) async fn packed_packfile(
-        host: HostId,
-        key: &paseto_v4::Key,
-        count: u64,
-    ) -> (Record<EncryptedData>, Vec<u8>) {
-        let (manifest, blob, _ids) = packed_packfile_with_ids(host, key, count).await;
-        (manifest, blob)
-    }
-
-    /// As [`packed_packfile`], but also returns the ids of the history records the packfile covers (in
-    /// idx order) for the re-indexing assertion.
-    async fn packed_packfile_with_ids(
-        host: HostId,
-        key: &paseto_v4::Key,
-        count: u64,
-    ) -> (Record<EncryptedData>, Vec<u8>, Vec<RecordId>) {
-        let up = memory_store().await;
-        seed_history(&up, host, key, count).await;
-        try_pack(
-            &up,
-            &RecordSeriesKey::new(host, RecordTag::History),
-            Some(PackfileCap {
-                version: 1,
-                record_count: count,
-            }),
-        )
-        .await
-        .unwrap();
-        let manifest =
-            up.last(&RecordSeriesKey::new(host, RecordTag::Packfile)).await.unwrap().unwrap();
-        let view = PackManifestRecordView::new(&manifest).unwrap();
-        let (blob, ids) = view.pack_records(&up, key.clone()).await.unwrap();
-        (manifest, blob, ids)
-    }
-
-    /// Mount the common packfile-download mock set: the manifest page (start=0), an empty follow-up
-    /// page that ends the loop, the packfile's download URL, and the blob bytes.
-    pub(super) async fn mount_packfile(
-        server: &MockServer,
-        manifest: &Record<EncryptedData>,
-        blob: Vec<u8>,
-    ) {
-        // First page: the manifest. Second page (start advanced): empty -> loop ends.
-        Mock::given(method("GET"))
-            .and(path("/api/v0/record/next"))
-            .and(query_param("start", "0"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(vec![manifest.clone()]))
-            .mount(server)
-            .await;
-        Mock::given(method("GET"))
-            .and(path("/api/v0/record/next"))
-            .respond_with(
-                ResponseTemplate::new(200).set_body_json(Vec::<Record<EncryptedData>>::new()),
-            )
-            .mount(server)
-            .await;
-        Mock::given(method("GET"))
-            .and(path(format!("/api/v0/packfiles/{}", manifest.id.0)))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "download_url": format!("{}/download/abc", server.uri()) })))
-            .mount(server)
-            .await;
-        Mock::given(method("GET"))
-            .and(path("/download/abc"))
-            .respond_with(ResponseTemplate::new(200).set_body_bytes(blob))
-            .mount(server)
-            .await;
-    }
-
-    /// REGRESSION: packfile manifests are stored plaintext (no `cek`), so `check_encryption_key`
-    /// must never sample one and mis-report `WrongKey`. Before the fix it sampled the first
-    /// `(host, tag)` from a HashMap; a `packfile` sample "failed" to decrypt the manifest and
-    /// logged the user out on login / aborted sync ~half the time. A remote index whose only tag
-    /// is the manifest makes the old sampler deterministically pick it.
+    /// With only plaintext manifests on the server, there is nothing to sample for a key check.
     #[rstest]
     #[tokio::test]
     async fn check_encryption_key_ignores_plaintext_packfile_manifests(
         key: paseto_v4::Key,
-        #[future] server: MockServer,
+        #[future(awt)] server: MockServer,
     ) {
-        let host = HostId(uuid_v7());
-        let (manifest, _blob) = packed_packfile(host, &key, 5).await;
+        let series = RecordSeriesKey::new(HostId(uuid_v7()), RecordTag::Packfile);
+        let remote_index = RecordStatus::from_points([(series, 0)]);
 
-        let mut tags = HashMap::new();
-        tags.insert(RecordTag::Packfile, manifest.idx);
-        let mut hosts = HashMap::new();
-        hosts.insert(host, tags);
-        let remote_index = RecordStatus { hosts };
-
-        // Serve the manifest if the sampler (wrongly) tries to fetch it.
-        let server = server.await;
         Mock::given(method("GET"))
             .and(path("/api/v0/record/next"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(vec![manifest.clone()]))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
             .mount(&server)
             .await;
         let addr: url::Url = server.uri().parse().unwrap();
@@ -1223,16 +978,8 @@ mod packfile_sync_tests {
     ) {
         let host = HostId(uuid_v7());
         let store = memory_store().await;
-        seed_history(&store, host, &key, 1).await;
-        let rec = store.next(&RecordSeriesKey::new(host, RecordTag::History), 0, 1).await.unwrap()
-            [0]
-        .clone();
-
-        let mut tags = HashMap::new();
-        tags.insert(RecordTag::History, rec.idx);
-        let mut hosts = HashMap::new();
-        hosts.insert(host, tags);
-        let remote_index = RecordStatus { hosts };
+        let rec = history_record(host, &key, 0);
+        let remote_index = RecordStatus::from_points([(rec.series_key(), rec.idx)]);
 
         let server = server.await;
         Mock::given(method("GET"))
@@ -1247,81 +994,6 @@ mod packfile_sync_tests {
         let wrong = paseto_v4::Key::from([9u8; 32]);
         let err = session.check_key_against_index(&wrong, &remote_index).await;
         assert!(matches!(err, Some(SyncError::WrongKey)), "expected WrongKey, got {err:?}");
-    }
-
-    #[rstest]
-    #[tokio::test]
-    async fn history_download_skips_the_range_a_packfile_covered(
-        key: paseto_v4::Key,
-        #[future] server: MockServer,
-    ) {
-        let host = HostId(uuid_v7());
-
-        let (manifest, blob) = packed_packfile(host, &key, 3).await;
-
-        let server = server.await;
-        Mock::given(method("GET"))
-            .and(path("/api/v0/record/next"))
-            .and(query_param("tag", RecordTag::Packfile.as_str()))
-            .and(query_param("start", "0"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(vec![manifest.clone()]))
-            .mount(&server)
-            .await;
-        Mock::given(method("GET"))
-            .and(path("/api/v0/record/next"))
-            .and(query_param("tag", RecordTag::Packfile.as_str()))
-            .respond_with(
-                ResponseTemplate::new(200).set_body_json(Vec::<Record<EncryptedData>>::new()),
-            )
-            .mount(&server)
-            .await;
-        Mock::given(method("GET"))
-            .and(path(format!("/api/v0/packfiles/{}", manifest.id.0)))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "download_url": format!("{}/download/abc", server.uri()) })))
-            .mount(&server)
-            .await;
-        Mock::given(method("GET"))
-            .and(path("/download/abc"))
-            .respond_with(ResponseTemplate::new(200).set_body_bytes(blob))
-            .mount(&server)
-            .await;
-        // Loose history endpoint: record any hit so we can assert the covered range is skipped.
-        Mock::given(method("GET"))
-            .and(path("/api/v0/record/next"))
-            .and(query_param("tag", RecordTag::History.as_str()))
-            .respond_with(
-                ResponseTemplate::new(200).set_body_json(Vec::<Record<EncryptedData>>::new()),
-            )
-            .mount(&server)
-            .await;
-
-        let down = memory_store().await;
-        let addr: url::Url = server.uri().parse().unwrap();
-        let client = mock_client(&addr);
-        let session = build_session(client, down).await;
-
-        // Packfile op first (populates history 0..=2), then the history op.
-        session
-            .keyed(&key)
-            .sync_download(&RecordSeriesKey::new(host, RecordTag::Packfile), 1)
-            .await
-            .unwrap();
-        session
-            .keyed(&key)
-            .sync_download(&RecordSeriesKey::new(host, RecordTag::History), 3)
-            .await
-            .unwrap();
-
-        // The history download must have started AFTER the packed prefix (idx 2), i.e. never
-        // requested start=0 for RecordTag::History.
-        let requests = server.received_requests().await.unwrap();
-        let requested_history_start_0 = requests.iter().any(|r| {
-            r.url.path() == "/api/v0/record/next"
-                && r.url.query_pairs().any(|(k, v)| k == "tag" && v == RecordTag::History.as_str())
-                && r.url.query_pairs().any(|(k, v)| k == "start" && v == "0")
-        });
-        assert!(!requested_history_start_0, "packed history range must not be re-requested loose");
     }
 
     #[rstest]
@@ -1395,15 +1067,7 @@ mod packfile_sync_tests {
         let down = memory_store().await;
         seed_history(&down, host, &key, 5).await;
 
-        // Server that returns empty for any record page (nothing new to fetch).
         let server = server.await;
-        Mock::given(method("GET"))
-            .and(path("/api/v0/record/next"))
-            .respond_with(
-                ResponseTemplate::new(200).set_body_json(Vec::<Record<EncryptedData>>::new()),
-            )
-            .mount(&server)
-            .await;
         let addr: url::Url = server.uri().parse().unwrap();
         let client = mock_client(&addr);
 
@@ -1450,7 +1114,9 @@ mod packfile_sync_tests {
 
     #[rstest]
     #[case::paginated(5, 2, 4)]
+    // The server clamps pages to two records. Resume from the true end of the first page.
     #[case::short_page_recovery(6, 4, 5)]
+    #[case::empty_server(0, 4, 9)]
     #[tokio::test]
     async fn sync_download_reassembles_loose_history(
         key: paseto_v4::Key,
@@ -1460,9 +1126,8 @@ mod packfile_sync_tests {
         #[case] remote: RecordIdx,
     ) {
         let host = HostId(uuid_v7());
-        let up = memory_store().await;
-        seed_history(&up, host, &key, count).await;
-        let all = up.next(&RecordSeriesKey::new(host, RecordTag::History), 0, count).await.unwrap();
+        let series = RecordSeriesKey::new(host, RecordTag::History);
+        let all: Vec<_> = (0..count).map(|idx| history_record(host, &key, idx)).collect();
 
         let server = server.await;
         mount_paged_history(&server, &all, 2).await;
@@ -1475,31 +1140,25 @@ mod packfile_sync_tests {
             .await
             .with_page_size(NonZeroU64::new(page_size).unwrap())
             .keyed(&key)
-            .sync_download(&RecordSeriesKey::new(host, RecordTag::History), remote)
+            .sync_download(&series, remote)
             .await
             .unwrap();
 
-        let len = down
-            .next(&RecordSeriesKey::new(host, RecordTag::History), 0, count)
-            .await
-            .unwrap()
-            .len();
-        assert_eq!(u64::conv(len), count, "every page must be reassembled, none skipped");
-        assert_eq!(u64::conv(returned.len()), count);
+        assert_eq!(returned, all.iter().map(|record| record.id).collect::<Vec<_>>());
+        assert_eq!(down.next(&series, 0, remote + 1).await.unwrap(), all);
     }
 
     /// Build `num_packs` contiguous packfiles of `per` history records each for a single host,
     /// returning every manifest paired with the blob a server would serve, plus all covered history
     /// ids in idx order.
-    #[fixture]
     async fn packed_packfiles(
-        key: paseto_v4::Key,
-        #[default(3)] per: u64,
-        #[default(2)] num_packs: u64,
+        key: &paseto_v4::Key,
+        per: u64,
+        num_packs: u64,
     ) -> (HostId, Vec<(Record<EncryptedData>, Vec<u8>)>, Vec<RecordId>) {
         let host = HostId(uuid_v7());
         let up = memory_store().await;
-        seed_history(&up, host, &key, per * num_packs).await;
+        seed_history(&up, host, key, per * num_packs).await;
         try_pack(
             &up,
             &RecordSeriesKey::new(host, RecordTag::History),
@@ -1557,17 +1216,16 @@ mod packfile_sync_tests {
     }
 
     #[rstest]
-    #[case::single(1, false)]
-    #[case::batch(2, false)]
-    #[case::batch_with_poison(2, true)]
+    #[case::batch(false)]
+    #[case::batch_with_poison(true)]
     #[tokio::test]
     async fn sync_download_expands_packfiles(
         key: paseto_v4::Key,
         #[future] server: MockServer,
-        #[case] num_packs: u64,
         #[case] poison: bool,
     ) {
-        let (host, packs, history_ids) = packed_packfiles(key.clone(), 3, num_packs).await;
+        let num_packs = 2;
+        let (host, packs, history_ids) = packed_packfiles(&key, 3, num_packs).await;
         let total = num_packs * 3;
 
         let mut page: Vec<Record<EncryptedData>> = packs.iter().map(|(m, _)| m.clone()).collect();
@@ -1577,7 +1235,7 @@ mod packfile_sync_tests {
                     .host(Host::new(host))
                     .version(RecordVersion::V1)
                     .tag(RecordTag::Packfile)
-                    .idx(total)
+                    .idx(num_packs)
                     .data(EncryptedData {
                         raw: "001{not json".into(),
                         cek: String::new(),
@@ -1587,17 +1245,12 @@ mod packfile_sync_tests {
         }
 
         let server = server.await;
+        let remote = page.last().unwrap().idx;
         Mock::given(method("GET"))
             .and(path("/api/v0/record/next"))
+            .and(query_param("tag", RecordTag::Packfile.as_str()))
             .and(query_param("start", "0"))
             .respond_with(ResponseTemplate::new(200).set_body_json(page))
-            .mount(&server)
-            .await;
-        Mock::given(method("GET"))
-            .and(path("/api/v0/record/next"))
-            .respond_with(
-                ResponseTemplate::new(200).set_body_json(Vec::<Record<EncryptedData>>::new()),
-            )
             .mount(&server)
             .await;
         mount_packfile_blobs(&server, &packs).await;
@@ -1609,13 +1262,13 @@ mod packfile_sync_tests {
         let returned = build_session(client, down.clone())
             .await
             .keyed(&key)
-            .sync_download(&RecordSeriesKey::new(host, RecordTag::Packfile), num_packs)
+            .sync_download(&RecordSeriesKey::new(host, RecordTag::Packfile), remote)
             .await
             .expect("a permanent per-manifest failure must not fail the tick");
 
-        assert!(
-            down.last(&RecordSeriesKey::new(host, RecordTag::Packfile)).await.unwrap().is_some()
-        );
+        for (manifest, _) in &packs {
+            assert!(down.contains(manifest.id).await.unwrap());
+        }
         let history =
             down.next(&RecordSeriesKey::new(host, RecordTag::History), 0, total).await.unwrap();
         assert_eq!(u64::conv(history.len()), total, "all covered history must be populated");
@@ -1688,6 +1341,7 @@ mod packfile_sync_tests {
         );
     }
 
+    #[rstest]
     #[tokio::test]
     async fn upload_packfiles_transfers_every_item() {
         // Two items each drive create -> put -> confirm exactly once (asserted via `.expect(2)`), so
@@ -1734,8 +1388,8 @@ mod packfile_sync_tests {
     #[rstest]
     #[tokio::test]
     async fn download_packed_returns_range_ids_when_already_local(key: paseto_v4::Key) {
-        let host = HostId(uuid_v7());
-        let (manifest, _blob) = packed_packfile(host, &key, 5).await;
+        let (host, packs, _) = packed_packfiles(&key, 5, 1).await;
+        let manifest = &packs[0].0;
 
         let down = memory_store().await;
         seed_history(&down, host, &key, 5).await;
@@ -1750,7 +1404,7 @@ mod packfile_sync_tests {
         let ids = build_session(dead_client(), down)
             .await
             .keyed(&key)
-            .download_packed(&manifest)
+            .download_packed(manifest)
             .await
             .unwrap();
         assert_eq!(ids, expected_ids, "range already local -> covered ids returned anyway");
@@ -1768,34 +1422,20 @@ mod packfile_sync_tests {
         key: paseto_v4::Key,
         #[future] server: MockServer,
     ) {
-        let host = HostId(uuid_v7());
-        // A manifest covering history 0..=2, plus the blob a server would serve and its covered ids.
-        let (manifest, blob, covered_ids) = packed_packfile_with_ids(host, &key, 3).await;
-
-        // The store already holds a *higher* range (idx 3,4,5) but not 0..=2 -- exactly the state a
-        // concurrently-expanded, higher manifest leaves behind. The head is now idx 5, past this
-        // manifest's range end (3), yet [0, 3) is still a hole.
+        let (host, packs, covered_ids) = packed_packfiles(&key, 3, 1).await;
         let down = memory_store().await;
         for idx in 3..6 {
-            let record = Record::builder()
-                .host(Host::new(host))
-                .version("v1".into())
-                .tag(RecordTag::History)
-                .idx(idx)
-                .data(DecryptedData(format!("cmd {idx}").into_bytes()))
-                .build()
-                .encrypt(&key);
-            down.push(&record).await.unwrap();
+            down.push(&history_record(host, &key, idx)).await.unwrap();
         }
 
         let server = server.await;
-        mount_packfile(&server, &manifest, blob).await;
+        mount_packfile_blobs(&server, &packs).await;
         let addr: url::Url = server.uri().parse().unwrap();
 
         let returned = build_session(mock_client(&addr), down.clone())
             .await
             .keyed(&key)
-            .download_packed(&manifest)
+            .download_packed(&packs[0].0)
             .await
             .unwrap();
 
@@ -1806,10 +1446,7 @@ mod packfile_sync_tests {
         assert_eq!(history[0].clone().decrypt(&key).unwrap().data.0, b"cmd 0");
     }
 
-    /// A malformed manifest (unknown version / bad JSON / inverted range) fails at parse before any
-    /// network I/O and classifies as PERMANENT, so `expand_manifests` skips it instead of failing
-    /// the tick. The skip-and-continue is exercised end-to-end by
-    /// `sync_download_skips_a_permanent_failure_within_a_batch`; this pins the classification.
+    /// A malformed manifest fails permanently, so a batch can skip it and keep going.
     #[rstest]
     #[case::unknown_version(|_| EncryptedData { raw: "999{}".into(), cek: String::new() })]
     #[case::malformed_body(|_| EncryptedData { raw: "001{not json".into(), cek: String::new() })]
@@ -1884,223 +1521,110 @@ mod packfile_sync_tests {
             "a transient transport fault must propagate, not be skipped"
         );
     }
-}
 
-#[cfg(test)]
-mod packfile_capability_tests {
-    use atuin_common::encryption::paseto_v4;
-    use atuin_common::utils::uuid_v7;
-    use atuin_domain::caps::{CapServer, CapabilitiesCap, PackfileCap};
-    use atuin_domain::record::{
-        EncryptedData, HostId, Record, RecordIdx, RecordSeriesKey, RecordTag,
-    };
-    use rstest::*;
-    use wiremock::matchers::{method, path, query_param};
-    use wiremock::{Mock, MockServer, ResponseTemplate};
-
-    use super::Operation;
-    use super::packfile_sync_tests::{
-        build_session, key, memory_store, mock_client, mount_packfile, packed_packfile,
-        seed_history, server,
-    };
-
-    /// Mount `/api/v0/capabilities` returning the given verbatim body string.
-    async fn mount_caps_body(server: &MockServer, body: String) {
-        Mock::given(method("GET"))
-            .and(path("/api/v0/capabilities"))
-            .respond_with(ResponseTemplate::new(200).set_body_string(body))
-            .mount(server)
-            .await;
-    }
-
-    /// Build `count` loose encrypted HISTORY records (idx `0..count`) as a server would serve them.
-    async fn loose_history(
-        host: HostId,
-        key: &paseto_v4::Key,
-        count: u64,
-    ) -> Vec<Record<EncryptedData>> {
-        let up = memory_store().await;
-        seed_history(&up, host, key, count).await;
-        up.next(&RecordSeriesKey::new(host, RecordTag::History), 0, count).await.unwrap()
-    }
-
-    /// A single PACKFILE download op covering `remote` manifests from `host`.
-    fn packfile_download_op(host: HostId, remote: RecordIdx) -> Operation {
-        Operation::Download {
-            remote,
-            series: RecordSeriesKey::new(host, RecordTag::Packfile),
+    fn caps_with_packfiles(records: Option<u64>) -> String {
+        let mut caps = CapServer::new().add(CapabilitiesCap { version: 1 }).unwrap();
+        if let Some(record_count) = records {
+            caps = caps
+                .add(PackfileCap {
+                    version: 1,
+                    record_count,
+                })
+                .unwrap();
         }
+        caps.body().to_owned()
     }
 
     #[rstest]
+    #[case::advertised(Some(caps_with_packfiles(Some(500))), true)]
+    #[case::disabled(Some(caps_with_packfiles(Some(0))), false)]
+    #[case::absent(Some(caps_with_packfiles(None)), false)]
+    #[case::not_fetched(None, false)]
+    #[case::malformed(Some(serde_json::json!({
+        "version": "x",
+        "capabilities": { "sh.atuin.server/records.packfile": { "unexpected": true } }
+    }).to_string()), false)]
     #[tokio::test]
-    async fn packfile_op_runs_when_server_advertises_cap(
+    async fn loose_history_starts_after_any_records_downloaded_as_a_packfile(
         key: paseto_v4::Key,
-        #[future] server: MockServer,
+        #[future(awt)] server: MockServer,
+        #[case] caps: Option<String>,
+        #[case] enabled: bool,
     ) {
-        let host = HostId(uuid_v7());
-        let (manifest, blob) = packed_packfile(host, &key, 3).await;
+        if let Some(body) = caps {
+            Mock::given(method("GET"))
+                .and(path("/api/v0/capabilities"))
+                .respond_with(ResponseTemplate::new(200).set_body_string(body))
+                .mount(&server)
+                .await;
+        }
 
-        let server = server.await;
-        let caps = CapServer::new()
-            .add(CapabilitiesCap { version: 1 })
-            .unwrap()
-            .add(PackfileCap {
-                version: 1,
-                record_count: 500,
-            })
-            .unwrap();
-        mount_caps_body(&server, caps.body().to_owned()).await;
-        mount_packfile(&server, &manifest, blob).await;
-
-        let down = memory_store().await;
-        let addr: url::Url = server.uri().parse().unwrap();
-        let client = mock_client(&addr);
-
-        build_session(client, down.clone())
-            .await
-            .keyed(&key)
-            .sync_remote(vec![packfile_download_op(host, 3)])
-            .await
-            .unwrap();
-
-        // Cap advertised -> the whole packfile op ran: the manifest was persisted and its history
-        // was expanded into the store.
-        assert!(
-            down.last(&RecordSeriesKey::new(host, RecordTag::Packfile)).await.unwrap().is_some()
-        );
-        assert_eq!(
-            down.next(&RecordSeriesKey::new(host, RecordTag::History), 0, 3).await.unwrap().len(),
-            3
-        );
-    }
-
-    #[rstest]
-    #[tokio::test]
-    async fn absent_cap_skips_packfile_but_loose_history_still_syncs(
-        key: paseto_v4::Key,
-        #[future] server: MockServer,
-    ) {
-        let host = HostId(uuid_v7());
-        let (manifest, blob) = packed_packfile(host, &key, 3).await;
-
-        let server = server.await;
-        // Caps advertised, but NO PackfileCap -> get_server::<PackfileCap>() == Ok(None).
-        let caps = CapServer::new().add(CapabilitiesCap { version: 1 }).unwrap();
-        mount_caps_body(&server, caps.body().to_owned()).await;
-        // Tag-scoped packfile mocks (not `mount_packfile`, whose start=0 matcher is tag-agnostic and
-        // would collide with the history op). They exist so that, were the gate broken, the
-        // packfile op would succeed and persist the manifest -- making the negative assertion
-        // meaningful.
+        let (host, packs, packed_ids) = packed_packfiles(&key, 3, 1).await;
+        let manifest = &packs[0].0;
         Mock::given(method("GET"))
             .and(path("/api/v0/record/next"))
             .and(query_param("tag", RecordTag::Packfile.as_str()))
             .and(query_param("start", "0"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(vec![manifest.clone()]))
+            .respond_with(ResponseTemplate::new(200).set_body_json([manifest]))
+            .expect(u64::from(enabled))
             .mount(&server)
             .await;
-        Mock::given(method("GET"))
-            .and(path("/api/v0/record/next"))
-            .and(query_param("tag", RecordTag::Packfile.as_str()))
-            .respond_with(
-                ResponseTemplate::new(200).set_body_json(Vec::<Record<EncryptedData>>::new()),
-            )
-            .mount(&server)
-            .await;
-        Mock::given(method("GET"))
-            .and(path(format!("/api/v0/packfiles/{}", manifest.id.0)))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "download_url": format!("{}/download/abc", server.uri()) })))
-            .mount(&server)
-            .await;
-        Mock::given(method("GET"))
-            .and(path("/download/abc"))
-            .respond_with(ResponseTemplate::new(200).set_body_bytes(blob))
-            .mount(&server)
-            .await;
-        // A parallel loose-history op that the server does serve.
-        let loose = loose_history(host, &key, 3).await;
+        if enabled {
+            mount_packfile_blobs(&server, &packs).await;
+        } else {
+            Mock::given(path_regex(r"^/api/v0/packfiles"))
+                .respond_with(ResponseTemplate::new(404))
+                .expect(0)
+                .mount(&server)
+                .await;
+        }
+
+        // The pack covers 0..3. Record 3 must arrive loose even when packs are enabled.
+        let start = if enabled {
+            3
+        } else {
+            0
+        };
+        let loose: Vec<_> = (start..4).map(|idx| history_record(host, &key, idx)).collect();
         Mock::given(method("GET"))
             .and(path("/api/v0/record/next"))
             .and(query_param("tag", RecordTag::History.as_str()))
-            .respond_with(ResponseTemplate::new(200).set_body_json(loose))
+            .and(query_param("start", start.to_string()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(&loose))
+            .expect(1)
             .mount(&server)
             .await;
 
+        let history = RecordSeriesKey::new(host, RecordTag::History);
         let down = memory_store().await;
-        let addr: url::Url = server.uri().parse().unwrap();
-        let client = mock_client(&addr);
-
-        build_session(client, down.clone())
-            .await
+        let addr = server.uri().parse().unwrap();
+        let session = build_session(mock_client(&addr), down.clone()).await;
+        let (_, returned) = session
             .keyed(&key)
-            .sync_remote(vec![packfile_download_op(host, 3), Operation::Download {
-                remote: 3,
-                series: RecordSeriesKey::new(host, RecordTag::History),
-            }])
+            .sync_remote(vec![
+                Operation::Download {
+                    series: manifest.series_key(),
+                    remote: manifest.idx,
+                },
+                Operation::Download {
+                    series: history.clone(),
+                    remote: 3,
+                },
+            ])
             .await
             .unwrap();
 
-        // Packfile op skipped: manifest not persisted. Loose history still synced (no data loss).
-        assert!(
-            down.last(&RecordSeriesKey::new(host, RecordTag::Packfile)).await.unwrap().is_none()
-        );
-        assert_eq!(
-            down.next(&RecordSeriesKey::new(host, RecordTag::History), 0, 3).await.unwrap().len(),
-            3
-        );
-    }
-
-    fn caps_without_packfile() -> String {
-        CapServer::new().add(CapabilitiesCap { version: 1 }).unwrap().body().to_owned()
-    }
-
-    fn malformed_caps_body() -> String {
-        serde_json::json!({
-            "version": "x",
-            "capabilities": { "sh.atuin.server/records.packfile": { "unexpected": true } }
-        })
-        .to_string()
-    }
-
-    #[rstest]
-    #[case::not_fetched(None)]
-    #[case::no_packfile_cap(Some(caps_without_packfile()))]
-    #[case::malformed(Some(malformed_caps_body()))]
-    #[tokio::test]
-    async fn bad_cap_skips_packfile_op(
-        key: paseto_v4::Key,
-        #[future] server: MockServer,
-        #[case] caps_body: Option<String>,
-    ) {
-        let host = HostId(uuid_v7());
-        let (manifest, blob) = packed_packfile(host, &key, 3).await;
-
-        let server = server.await;
-        if let Some(body) = caps_body {
-            mount_caps_body(&server, body).await;
-        }
-        mount_packfile(&server, &manifest, blob).await;
-
-        let down = memory_store().await;
-        let addr: url::Url = server.uri().parse().unwrap();
-        let client = mock_client(&addr);
-
-        build_session(client, down.clone())
-            .await
-            .keyed(&key)
-            .sync_remote(vec![packfile_download_op(host, 3)])
-            .await
-            .unwrap();
-
-        assert!(
-            down.last(&RecordSeriesKey::new(host, RecordTag::Packfile)).await.unwrap().is_none()
-        );
-        let requests = server.received_requests().await.unwrap();
-        assert!(
-            !requests.iter().any(|r| r.url.path().starts_with("/api/v0/packfiles")),
-            "no /api/v0/packfiles request must be made when packfiles are gated off"
-        );
+        assert_eq!(down.contains(manifest.id).await.unwrap(), enabled);
+        let mut expected = if enabled {
+            packed_ids
+        } else {
+            Vec::new()
+        };
+        expected.extend(loose.iter().map(|record| record.id));
+        let stored = down.next(&history, 0, 4).await.unwrap();
+        assert_eq!(stored.iter().map(|record| record.id).collect::<Vec<_>>(), expected);
+        assert!(expected.iter().all(|id| returned.contains(id)));
+        assert_eq!(stored[0].clone().decrypt(&key).unwrap().data.0, b"cmd 0");
     }
 }
 
@@ -2169,18 +1693,16 @@ mod page_size_tests {
 
 #[cfg(test)]
 mod sync_mode_tests {
-    use std::collections::HashMap;
-
     use atuin_common::encryption::paseto_v4;
     use atuin_common::utils::uuid_v7;
-    use atuin_domain::record::{
-        DecryptedData, Host, HostId, Record, RecordSeriesKey, RecordStatus, RecordTag,
-    };
+    use atuin_domain::record::{HostId, RecordSeriesKey, RecordStatus, RecordTag};
     use rstest::rstest;
     use wiremock::matchers::{method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
-    use super::packfile_sync_tests::{build_session, key, memory_store, mock_client, seed_history};
+    use super::packfile_sync_tests::{
+        build_session, history_record, key, memory_store, mock_client, seed_history,
+    };
     use super::{SyncError, SyncMode};
 
     #[rstest]
@@ -2200,28 +1722,9 @@ mod sync_mode_tests {
         let local_store = memory_store().await;
         seed_history(&local_store, local_host, &key, 2).await;
 
-        let remote_0 = Record::builder()
-            .host(Host::new(remote_host))
-            .version("v1".into())
-            .tag(RecordTag::History)
-            .idx(0)
-            .data(DecryptedData(b"remote cmd 0".to_vec()))
-            .build()
-            .encrypt(&key);
-        let remote_1 = Record::builder()
-            .host(Host::new(remote_host))
-            .version("v1".into())
-            .tag(RecordTag::History)
-            .idx(1)
-            .data(DecryptedData(b"remote cmd 1".to_vec()))
-            .build()
-            .encrypt(&key);
-
-        let mut remote_tags = HashMap::new();
-        remote_tags.insert(RecordTag::History, 1);
-        let mut hosts = HashMap::new();
-        hosts.insert(remote_host, remote_tags);
-        let remote_status = RecordStatus { hosts };
+        let remote_0 = history_record(remote_host, &key, 0);
+        let remote_1 = history_record(remote_host, &key, 1);
+        let remote_status = RecordStatus::from_points([(remote_1.series_key(), remote_1.idx)]);
 
         let server = MockServer::start().await;
         Mock::given(method("GET"))

@@ -3206,151 +3206,72 @@ mod test {
         assert_eq!(found[0].cwd, workspace_cwd.to_string_lossy().into_owned());
     }
 
-    /// An author_kind value this version doesn't recognise (written by a newer one) must fall
-    /// through to the name heuristic in SQL, exactly like [`AuthorKind::from_repr`] returning `None`
-    /// does in [`History::is_agent`] — otherwise the two classifiers disagree on the same row.
-    #[tokio::test(flavor = "multi_thread")]
+    /// Write the raw columns because current clients cannot produce a colonless hostname
+    /// or an author kind from a newer client.
     #[rstest]
-    async fn author_filter_treats_an_unknown_kind_as_unstated() {
-        let db = Sqlite::in_memory(test_local_timeout()).await.unwrap();
-
-        let history: History = History::import()
-            .timestamp(Timestamp::now())
-            .command("echo hello")
-            .cwd("/tmp")
-            .cmd_origin(CmdOrigin::try_from("mac:ellie".to_owned()).unwrap())
-            .author("claude-code")
-            .build()
-            .into();
-        db.save(&history).await.unwrap();
-
-        // A kind from the future: one past the largest value any AuthorKind variant maps to, so
-        // it stays unknown even if more variants are added.
-        let unknown = AuthorKind::VARIANTS.iter().map(|kind| kind.as_u8()).max().unwrap() + 1;
-        db::query("update history set author_kind = ?1")
-            .bind(i64::from(unknown))
-            .execute(db.sqlite.pool())
+    #[case::legacy_host("pi", "pi", None, false)]
+    #[case::placeholder_user("pi:unknown-user", "pi", None, false)]
+    #[case::future_kind(
+        "mac:ellie",
+        "claude-code",
+        Some(i64::from(AuthorKind::VARIANTS.iter().map(|kind| kind.as_u8()).max().unwrap()) + 1),
+        true
+    )]
+    #[tokio::test]
+    async fn author_filters_agree_with_the_loaded_row(
+        #[future(awt)] empty_db: Sqlite,
+        #[case] hostname: &str,
+        #[case] author: &str,
+        #[case] kind: Option<i64>,
+        #[case] agent: bool,
+    ) {
+        let history = save_history_item(&empty_db, "echo hello").await;
+        db::query("update history set hostname = ?1, author = ?2, author_kind = ?3")
+            .bind(hostname)
+            .bind(author)
+            .bind(kind)
+            .execute(empty_db.sqlite.pool())
             .await
             .unwrap();
+        let loaded = empty_db.load(history.id).await.unwrap().unwrap();
+        assert_eq!(loaded.is_agent(), agent);
 
-        let context = Context {
-            cmd_origin: CmdOrigin::try_from("mac:ellie".to_owned()).unwrap(),
-            session: "session".into(),
-            cwd: "/tmp".into(),
-            host_id: "host".into(),
-            vcs_root: None,
-        };
-
-        for (pattern, expected) in [(AuthorPattern::AllAgent, 1), (AuthorPattern::AllUser, 0)] {
+        for (pattern, matches) in
+            [(AuthorPattern::AllAgent, agent), (AuthorPattern::AllUser, !agent)]
+        {
             let authors = OrFilter::from_list(vec![pattern]).unwrap();
             let filters = OptFilters {
                 authors: authors.as_slice_filter(),
                 ..Default::default()
             };
-            let results = db
-                .search(DbSearchMode::FullText, FilterMode::Global, &context, "echo", filters)
+            let results = empty_db
+                .search(DbSearchMode::FullText, FilterMode::Global, &new_context(), "echo", filters)
                 .await
                 .unwrap();
-            assert_eq!(results.len(), expected, "{authors:?}");
+            assert_eq!(results.len(), usize::from(matches), "{authors:?}");
         }
     }
 
-    /// A legacy row whose colonless hostname IS a known agent name (e.g. a machine hostnamed
-    /// `pi`, imported before hostnames were `host:user`): the author defaulted to the whole
-    /// hostname, so it tells us nothing — human on both the SQL and [`History::is_agent`] sides.
-    #[tokio::test(flavor = "multi_thread")]
+    /// The user and the agent named `pi` match the same name filter. Only an explicit kind
+    /// distinguishes the agent on this machine.
     #[rstest]
-    async fn author_filter_treats_a_colonless_agent_hostname_as_human() {
-        let db = Sqlite::in_memory(test_local_timeout()).await.unwrap();
-
-        let history: History = History::import()
-            .timestamp(Timestamp::now())
-            .command("echo hello")
-            .cwd("/tmp")
-            .author("pi")
-            .build()
-            .into();
-        db.save(&history).await.unwrap();
-        // `CmdOrigin` cannot represent a colonless hostname (parse_lenient rewrites it), so plant
-        // the legacy shape directly.
-        db::query("update history set hostname = 'pi'").execute(db.sqlite.pool()).await.unwrap();
-
-        let loaded = db.load(history.id).await.unwrap().unwrap();
-        assert!(!loaded.is_agent());
-
-        let context = Context {
-            cmd_origin: CmdOrigin::try_from("pi:unknown-user".to_owned()).unwrap(),
-            session: "session".into(),
-            cwd: "/tmp".into(),
-            host_id: "host".into(),
-            vcs_root: None,
-        };
-        for (pattern, expected) in [(AuthorPattern::AllUser, 1), (AuthorPattern::AllAgent, 0)] {
-            let authors = OrFilter::from_list(vec![pattern]).unwrap();
-            let filters = OptFilters {
-                authors: authors.as_slice_filter(),
-                ..Default::default()
-            };
-            let results = db
-                .search(DbSearchMode::FullText, FilterMode::Global, &context, "echo", filters)
-                .await
-                .unwrap();
-            assert_eq!(results.len(), expected, "{authors:?}");
-        }
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    #[rstest]
-    async fn author_filter_treats_a_placeholder_user_agent_hostname_as_human() {
-        let db = Sqlite::in_memory(test_local_timeout()).await.unwrap();
-
-        let history: History = History::import()
-            .timestamp(Timestamp::now())
-            .command("echo hello")
-            .cwd("/tmp")
-            .cmd_origin(CmdOrigin::try_from("pi:unknown-user".to_owned()).unwrap())
-            .author("pi")
-            .build()
-            .into();
-        db.save(&history).await.unwrap();
-
-        let loaded = db.load(history.id).await.unwrap().unwrap();
-        assert!(!loaded.is_agent());
-
-        let context = Context {
-            cmd_origin: CmdOrigin::try_from("pi:unknown-user".to_owned()).unwrap(),
-            session: "session".into(),
-            cwd: "/tmp".into(),
-            host_id: "host".into(),
-            vcs_root: None,
-        };
-        for (pattern, expected) in [(AuthorPattern::AllUser, 1), (AuthorPattern::AllAgent, 0)] {
-            let authors = OrFilter::from_list(vec![pattern]).unwrap();
-            let filters = OptFilters {
-                authors: authors.as_slice_filter(),
-                ..Default::default()
-            };
-            let results = db
-                .search(DbSearchMode::FullText, FilterMode::Global, &context, "echo", filters)
-                .await
-                .unwrap();
-            assert_eq!(results.len(), expected, "{authors:?}");
-        }
-    }
-
-    /// A user called `pi` shares a name with the `pi` agent, so on their machine the author name
-    /// alone cannot say who ran a command: only an entry that states its kind is an agent's.
-    #[tokio::test(flavor = "multi_thread")]
-    #[rstest]
-    #[case::all_user(["$all-user"], &["echo pi-human"])]
-    #[case::all_agent(["$all-agent"], &["echo pi-agent", "echo claude"])]
+    #[case::all(
+        [],
+        &["echo alice", "echo bob", "echo claude", "echo codex", "echo pi-agent", "echo pi-human"],
+    )]
+    #[case::all_user(["$all-user"], &["echo alice", "echo bob", "echo pi-human"])]
+    #[case::all_agent(["$all-agent"], &["echo claude", "echo codex", "echo pi-agent"])]
     #[case::by_name(["pi"], &["echo pi-agent", "echo pi-human"])]
-    async fn test_search_authors_when_the_user_is_named_after_an_agent<const N: usize>(
+    #[case::claude_code(["claude-code"], &["echo claude"])]
+    #[case::multiple_names(["claude-code", "codex"], &["echo claude", "echo codex"])]
+    #[case::unknown_author(["nobody"], &[])]
+    #[tokio::test]
+    async fn test_search_authors<const N: usize>(
+        #[future(awt)] empty_db: Sqlite,
         #[case] authors: [&str; N],
         #[case] expected: &[&str],
     ) {
-        let db = Sqlite::in_memory(test_local_timeout()).await.unwrap();
-
+        let origin: CmdOrigin = "raspberry:pi".parse().unwrap();
         for (command, author, author_kind) in [
             ("echo pi-agent", "pi", Some(AuthorKind::Agent)),
             ("echo pi-human", "pi", None),
@@ -3360,79 +3281,26 @@ mod test {
                 .timestamp(Timestamp::now())
                 .command(command)
                 .cwd("/tmp")
-                .cmd_origin(CmdOrigin::try_from("raspberry:pi".to_owned()).unwrap())
+                .cmd_origin(origin.clone())
                 .author(author)
                 .author_kind(author_kind)
                 .build()
                 .into();
-            db.save(&history).await.unwrap();
+            empty_db.save(&history).await.unwrap();
         }
-
-        let context = Context {
-            cmd_origin: CmdOrigin::try_from("raspberry:pi".to_owned()).unwrap(),
-            session: "session".into(),
-            cwd: "/tmp".into(),
-            host_id: "host".into(),
-            vcs_root: None,
-        };
-
-        let authors =
-            OrFilter::from_list(authors.map(AuthorPattern::from).to_vec()).unwrap_or_default();
-        let filters = OptFilters {
-            authors: authors.as_slice_filter(),
-            ..Default::default()
-        };
-
-        let results = db
-            .search(DbSearchMode::FullText, FilterMode::Global, &context, "echo", filters)
-            .await
-            .unwrap();
-
-        let mut commands: Vec<&str> = results.iter().map(|h| h.command.as_str()).collect();
-        commands.sort_unstable();
-        let mut expected = expected.to_vec();
-        expected.sort_unstable();
-        assert_eq!(commands, expected);
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    #[rstest]
-    #[case::all([], 4)]
-    #[case::all_user(["$all-user"], 2)]
-    #[case::all_agent(["$all-agent"], 2)]
-    #[case::claude_code(["claude-code"], 1)]
-    #[case::claude_code_or_codex(["claude-code", "codex"], 2)]
-    #[case::unknown_author(["nobody"], 0)]
-    async fn test_search_authors<const N: usize>(
-        #[case] authors: [&str; N],
-        #[case] expected_count: usize,
-    ) {
-        let db = Sqlite::in_memory(test_local_timeout()).await.unwrap();
-
-        for (command, author) in [
-            ("echo alice1", "alice"),
-            ("echo claude1", "claude-code"),
-            ("echo codex1", "codex"),
-            ("echo bob1", "bob"),
-        ] {
+        for (command, author) in
+            [("echo alice", "alice"), ("echo bob", "bob"), ("echo codex", "codex"), ("ls", "codex")]
+        {
             let history = History::capture()
                 .timestamp(Timestamp::now())
                 .command(command)
                 .cwd("/tmp")
+                .cmd_origin(origin.clone())
                 .author(author)
                 .build()
                 .into();
-            db.save(&history).await.unwrap();
+            empty_db.save(&history).await.unwrap();
         }
-
-        let context = Context {
-            #[allow(deprecated)]
-            cmd_origin: CmdOrigin::parse_lenient("hostname"),
-            session: "session".into(),
-            cwd: "/tmp".into(),
-            host_id: "host".into(),
-            vcs_root: None,
-        };
 
         let authors =
             OrFilter::from_list(authors.map(AuthorPattern::from).to_vec()).unwrap_or_default();
@@ -3440,13 +3308,13 @@ mod test {
             authors: authors.as_slice_filter(),
             ..Default::default()
         };
-
-        let results = db
-            .search(DbSearchMode::FullText, FilterMode::Global, &context, "echo", filters)
+        let results = empty_db
+            .search(DbSearchMode::FullText, FilterMode::Global, &new_context(), "echo", filters)
             .await
             .unwrap();
-
-        assert_eq!(results.len(), expected_count, "{results:?}");
+        let mut commands: Vec<_> = results.iter().map(|h| h.command.as_str()).collect();
+        commands.sort_unstable();
+        assert_eq!(commands, expected);
     }
 
     #[rstest]

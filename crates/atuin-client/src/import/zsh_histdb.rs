@@ -178,103 +178,52 @@ impl Importer for ZshHistDb {
 mod test {
     use atuin_common::env::MockEnv;
     use rstest::rstest;
-    use sqlx::sqlite::SqlitePoolOptions;
 
     use super::*;
+    use crate::import::tests::TestLoader;
 
     #[rstest]
-    #[tokio::test(flavor = "multi_thread")]
-    async fn test_env_vars() {
-        let test_env_db = "nonstd-zsh-history.db";
-        let key = "HISTDB_FILE";
+    fn histdb_file_overrides_the_default_path() {
         let env = MockEnv::install();
-        env.set(key, test_env_db);
-
-        // test the env got set
-        assert_eq!(atuin_common::env::var(key).unwrap(), test_env_db.to_string());
-
-        // test histdb returns the proper db from previous step
-        let histdb_path = ZshHistDb::histpath_candidate().unwrap();
-        assert_eq!(histdb_path.to_str().unwrap(), test_env_db);
+        env.set("HISTDB_FILE", "custom.db");
+        assert_eq!(ZshHistDb::histpath_candidate().unwrap(), PathBuf::from("custom.db"));
     }
 
     #[rstest]
     #[tokio::test]
-    async fn duration_saturates_instead_of_overflowing() {
-        use crate::import::tests::TestLoader;
+    async fn imports_joined_commands_in_time_order_and_saturates_duration() {
+        let pool = SqlitePool::connect(":memory:").await.unwrap();
+        db::query(
+            "CREATE TABLE commands (id INTEGER PRIMARY KEY, argv TEXT);
+             CREATE TABLE places (id INTEGER PRIMARY KEY, host TEXT, dir TEXT);
+             CREATE TABLE history (id INTEGER PRIMARY KEY, session INT, command_id INT,
+                                   place_id INT, exit_status INT, start_time INT, duration INT);
+             INSERT INTO commands VALUES (1, 'pwd'), (2, 'ls'), (3, 'bash');
+             INSERT INTO places VALUES (4, 'box', '/tmp');
+             INSERT INTO history VALUES (1, 0, 2, 4, 1, 20, 9223372036854775807),
+                                        (2, 0, 1, 4, 0, 10, 2),
+                                        (3, 0, 3, 4, NULL, 30, NULL);",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
 
-        // a corrupt duration column must not overflow when scaled to nanoseconds
         let histdb = ZshHistDb {
-            histdb: vec![HistDbEntry {
-                id: 1,
-                start_time: 1_639_162_832,
-                host: b"box".to_vec(),
-                dir: b"/tmp".to_vec(),
-                argv: b"echo hello".to_vec(),
-                duration: i64::MAX,
-                exit_status: 0,
-                session: 0,
-            }],
+            histdb: hist_from_db_conn(pool).await.unwrap(),
             username: "user".to_string().into(),
         };
-
         let mut loader = TestLoader::default();
-        histdb.load(&mut loader).await.expect("import must not fail");
+        histdb.load(&mut loader).await.unwrap();
 
-        assert_eq!(loader.buf.len(), 1);
-        assert_eq!(loader.buf[0].command, "echo hello");
-        assert_eq!(loader.buf[0].duration, i64::MAX);
-    }
-
-    #[rstest]
-    #[tokio::test(flavor = "multi_thread")]
-    async fn test_import() {
-        let pool: SqlitePool =
-            SqlitePoolOptions::new().min_connections(2).connect(":memory:").await.unwrap();
-
-        // sql dump directly from a test database.
-        let db_sql = r"
-        PRAGMA foreign_keys=OFF;
-        BEGIN TRANSACTION;
-        CREATE TABLE commands (id integer primary key autoincrement, argv text, unique(argv) on conflict ignore);
-        INSERT INTO commands VALUES(1,'pwd');
-        INSERT INTO commands VALUES(2,'curl google.com');
-        INSERT INTO commands VALUES(3,'bash');
-        CREATE TABLE places   (id integer primary key autoincrement, host text, dir text, unique(host, dir) on conflict ignore);
-        INSERT INTO places VALUES(1,'mbp16.local','/home/noyez');
-        CREATE TABLE history  (id integer primary key autoincrement,
-                               session int,
-                               command_id int references commands (id),
-                               place_id int references places (id),
-                               exit_status int,
-                               start_time int,
-                               duration int);
-        INSERT INTO history VALUES(1,0,1,1,0,1651497918,1);
-        INSERT INTO history VALUES(2,0,2,1,0,1651497923,1);
-        INSERT INTO history VALUES(3,0,3,1,NULL,1651497930,NULL);
-        DELETE FROM sqlite_sequence;
-        INSERT INTO sqlite_sequence VALUES('commands',3);
-        INSERT INTO sqlite_sequence VALUES('places',3);
-        INSERT INTO sqlite_sequence VALUES('history',3);
-        CREATE INDEX hist_time on history(start_time);
-        CREATE INDEX place_dir on places(dir);
-        CREATE INDEX place_host on places(host);
-        CREATE INDEX history_command_place on history(command_id, place_id);
-        COMMIT; ";
-
-        db::query(db_sql).execute(&pool).await.unwrap();
-
-        // test histdb iterator
-        let histdb_vec = hist_from_db_conn(pool).await.unwrap();
-        let histdb = ZshHistDb {
-            histdb: histdb_vec,
-            username: CmdUser::probe_current(),
-        };
-
-        println!("h: {:#?}", histdb.histdb);
-        println!("counter: {:?}", histdb.histdb.len());
-        for i in histdb.histdb {
-            println!("{i:?}");
-        }
+        let entries: Vec<_> = loader
+            .buf
+            .iter()
+            .map(|h| (h.command.as_str(), h.cwd.as_str(), h.exit, h.duration))
+            .collect();
+        assert_eq!(entries, [
+            ("pwd", "/tmp", 0, 2_000_000_000),
+            ("ls", "/tmp", 1, i64::MAX),
+            ("bash", "/tmp", 0, 0),
+        ]);
     }
 }

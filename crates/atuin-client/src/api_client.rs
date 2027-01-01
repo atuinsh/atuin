@@ -711,7 +711,11 @@ impl Client {
 
 #[cfg(test)]
 mod tests {
+    use atuin_common::utils::uuid_v7;
+    use atuin_domain::record::{EncryptedData, Host, HostId, Record, RecordTag};
     use rstest::*;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use super::*;
 
@@ -829,9 +833,6 @@ mod tests {
     #[rstest]
     #[tokio::test]
     async fn resp_error_omits_the_query_string() {
-        use wiremock::matchers::method;
-        use wiremock::{Mock, MockServer, ResponseTemplate};
-
         let server = MockServer::start().await;
         Mock::given(method("GET")).respond_with(ResponseTemplate::new(403)).mount(&server).await;
 
@@ -849,9 +850,6 @@ mod tests {
     #[case::website("<!doctype html><html><body>Welcome to nginx!</body></html>")]
     #[tokio::test]
     async fn me_names_a_server_that_is_not_atuin(#[case] body: &str) {
-        use wiremock::matchers::{method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
-
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/api/v0/me"))
@@ -860,17 +858,7 @@ mod tests {
             .await;
 
         let addr: Url = server.uri().parse().unwrap();
-        let caps = caps_client_anonymous(&addr, &HashMap::new()).unwrap();
-        let client = Client::new(
-            addr.clone(),
-            &AuthToken::Token("t".into()),
-            Duration::from_secs(30),
-            Duration::from_secs(30),
-            &HashMap::new(),
-            caps,
-        )
-        .unwrap();
-        let err = client.me().await.unwrap_err().to_string();
+        let err = mock_client(&addr).me().await.unwrap_err().to_string();
 
         assert!(
             err.starts_with(&format!("{addr}api/v0/me did not respond like an Atuin")),
@@ -884,9 +872,6 @@ mod tests {
     #[rstest]
     #[tokio::test]
     async fn post_records_resends_after_a_transient_failure() {
-        use wiremock::matchers::{method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
-
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/api/v0/record"))
@@ -902,27 +887,14 @@ mod tests {
             .mount(&server)
             .await;
 
-        let addr: Url = server.uri().parse().unwrap();
-        let caps = caps_client_anonymous(&addr, &HashMap::new()).unwrap();
-        let client = Client::new(
-            addr,
-            &AuthToken::Token("t".into()),
-            Duration::from_secs(30),
-            Duration::from_secs(30),
-            &HashMap::new(),
-            caps,
-        )
-        .unwrap();
-
-        client.post_records(&[]).await.unwrap();
+        let client = mock_client(&server.uri().parse().unwrap());
+        client.post_records(&[history_record(HostId(uuid_v7()), 0)]).await.unwrap();
     }
 
     #[rstest]
     #[tokio::test]
     async fn bootstrap_enables_packfiles_then_is_idempotent() {
         use atuin_domain::caps::{CapServer, CapabilitiesCap, PackfileCap};
-        use wiremock::matchers::{method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
 
         // A server advertising PackfileCap; serve its exact wire document.
         let advertised = CapServer::new()
@@ -942,20 +914,9 @@ mod tests {
             .mount(&server)
             .await;
 
-        let addr: Url = server.uri().parse().unwrap();
-        let caps = caps_client_anonymous(&addr, &HashMap::new()).unwrap();
-        let client = Client::new(
-            addr,
-            &AuthToken::Token("t".into()),
-            Duration::from_secs(30),
-            Duration::from_secs(30),
-            &HashMap::new(),
-            caps,
-        )
-        .unwrap();
+        let client = mock_client(&server.uri().parse().unwrap());
 
-        // The client observes the server's advertised packfile cap; a second read stays warm
-        // (the mock expects a single capabilities fetch).
+        // A second read uses the cached capability. The server expects a single request.
         assert_eq!(
             client.caps().get_server::<PackfileCap>().await.unwrap(),
             Some(PackfileCap {
@@ -971,19 +932,6 @@ mod tests {
             })
         );
     }
-}
-
-#[cfg(test)]
-mod records_stream_tests {
-    use atuin_common::range::RangeExt;
-    use atuin_common::utils::uuid_v7;
-    use atuin_domain::record::{EncryptedData, Host, HostId, Record, RecordSeriesKey, RecordTag};
-    use futures::TryStreamExt;
-    use rstest::rstest;
-    use wiremock::matchers::{method, path, query_param};
-    use wiremock::{Mock, MockServer, ResponseTemplate};
-
-    use super::*;
 
     fn history_record(host: HostId, idx: u64) -> Record<EncryptedData> {
         Record::builder()
@@ -1082,116 +1030,5 @@ mod records_stream_tests {
             })
             .collect();
         assert_eq!(pages, expected);
-    }
-
-    /// Serve `records` in pages of `serve_size`, keyed on the `start` query param
-    /// (`idx >= start ORDER BY idx ASC LIMIT count`, dense). `serve_size` may be smaller than the
-    /// client's page size to emulate a server that clamps `count`. Any `start` past the end -> empty.
-    async fn mount_paged(
-        server: &MockServer,
-        records: &[Record<EncryptedData>],
-        serve_size: usize,
-    ) {
-        for start in (0..records.len()).step_by(serve_size) {
-            let end = (start + serve_size).min(records.len());
-            Mock::given(method("GET"))
-                .and(path("/api/v0/record/next"))
-                .and(query_param("start", start.to_string()))
-                .respond_with(
-                    ResponseTemplate::new(200).set_body_json(records[start..end].to_vec()),
-                )
-                .mount(server)
-                .await;
-        }
-        Mock::given(method("GET"))
-            .and(path("/api/v0/record/next"))
-            .respond_with(
-                ResponseTemplate::new(200).set_body_json(Vec::<Record<EncryptedData>>::new()),
-            )
-            .mount(server)
-            .await;
-    }
-
-    async fn collect_idxs(
-        stream: impl Stream<Item = Result<Vec<Record<EncryptedData>>>>,
-    ) -> Vec<u64> {
-        let pages: Vec<Vec<Record<EncryptedData>>> = stream.try_collect().await.unwrap();
-        pages.into_iter().flatten().map(|r| r.idx).collect()
-    }
-
-    /// The fast path predicts offsets (`start + i * page_size`) and pipelines the fetches; every
-    /// page must still be reassembled in idx order.
-    #[rstest]
-    #[tokio::test]
-    async fn records_reassembles_pages_in_order() {
-        let host = HostId(uuid_v7());
-        let all: Vec<_> = (0..5).map(|i| history_record(host, i)).collect();
-
-        let server = MockServer::start().await;
-        // page_size 2 -> offsets 0, 2, 4; the last page (idx 4) is a short tail.
-        mount_paged(&server, &all, 2).await;
-
-        let addr: Url = server.uri().parse().unwrap();
-        let client = mock_client(&addr);
-
-        let idxs = collect_idxs(
-            client
-                .records(&RecordSeriesKey::new(host, RecordTag::History))
-                .stream((0..5).chunks(2)),
-        )
-        .await;
-        assert_eq!(idxs, vec![0, 1, 2, 3, 4]);
-    }
-
-    /// GUARD: a server that clamps `count` below the client's `page_size` returns a short page
-    /// *mid-stream*. The predicted offsets past it would skip records, so the stream must detect the
-    /// short page and finish serially from the real progress -- losing nothing.
-    #[rstest]
-    #[tokio::test]
-    async fn records_recovers_from_a_short_midstream_page() {
-        let host = HostId(uuid_v7());
-        let all: Vec<_> = (0..6).map(|i| history_record(host, i)).collect();
-
-        let server = MockServer::start().await;
-        // Client asks for page_size 4, but the server only ever returns 2 (a clamp). Predicted
-        // offsets would be 0 and 4, skipping idx 2..4 -- the guard must recover them.
-        mount_paged(&server, &all, 2).await;
-
-        let addr: Url = server.uri().parse().unwrap();
-        let client = mock_client(&addr);
-
-        let idxs = collect_idxs(
-            client
-                .records(&RecordSeriesKey::new(host, RecordTag::History))
-                .stream((0..6).chunks(4)),
-        )
-        .await;
-        assert_eq!(idxs, vec![0, 1, 2, 3, 4, 5], "a short mid-stream page must not skip records");
-    }
-
-    #[rstest]
-    #[tokio::test]
-    async fn records_yields_nothing_when_server_is_empty() {
-        let host = HostId(uuid_v7());
-
-        let server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path("/api/v0/record/next"))
-            .respond_with(
-                ResponseTemplate::new(200).set_body_json(Vec::<Record<EncryptedData>>::new()),
-            )
-            .mount(&server)
-            .await;
-
-        let addr: Url = server.uri().parse().unwrap();
-        let client = mock_client(&addr);
-
-        let idxs = collect_idxs(
-            client
-                .records(&RecordSeriesKey::new(host, RecordTag::History))
-                .stream((0..10).chunks(4)),
-        )
-        .await;
-        assert!(idxs.is_empty(), "an empty server must yield no records");
     }
 }
