@@ -15,8 +15,7 @@ const MAX_TRACKED_KEYS: usize = 4096;
 #[derive(Clone, Default)]
 pub struct AuthThrottle {
     by_ip: Arc<Mutex<FixedWindow<IpAddr>>>,
-    by_username: Arc<Mutex<FixedWindow<(IpAddr, u64)>>>,
-    username_hasher: RandomState,
+    by_username: Arc<Mutex<FixedWindow<(IpAddr, String)>>>,
 }
 
 impl AuthThrottle {
@@ -27,24 +26,24 @@ impl AuthThrottle {
 
     fn check_at(&self, ip: IpAddr, username: &str, now: Instant) -> Result<(), Duration> {
         self.by_ip.lock().check_at(ip, IP_ATTEMPT_LIMIT, now)?;
-        self.by_username.lock().check_at(
-            (ip, self.username_hasher.hash_one(username)),
-            USERNAME_ATTEMPT_LIMIT,
-            now,
-        )
+        self.by_username.lock().check_at((ip, username.to_owned()), USERNAME_ATTEMPT_LIMIT, now)
     }
 }
 
 struct FixedWindow<K> {
-    attempts: HashMap<K, Attempts>,
+    attempts: HashMap<usize, Attempts>,
+    hasher: RandomState,
     last_pruned: Instant,
+    key: std::marker::PhantomData<K>,
 }
 
 impl<K> Default for FixedWindow<K> {
     fn default() -> Self {
         Self {
             attempts: HashMap::new(),
+            hasher: RandomState::new(),
             last_pruned: Instant::now(),
+            key: std::marker::PhantomData,
         }
     }
 }
@@ -70,7 +69,7 @@ impl Attempts {
     }
 }
 
-impl<K: Eq + Hash + Copy> FixedWindow<K> {
+impl<K: Hash> FixedWindow<K> {
     fn check_at(&mut self, key: K, limit: u32, now: Instant) -> Result<(), Duration> {
         if now.saturating_duration_since(self.last_pruned) >= ATTEMPT_WINDOW {
             self.attempts.retain(|_, attempts| {
@@ -79,18 +78,10 @@ impl<K: Eq + Hash + Copy> FixedWindow<K> {
             self.last_pruned = now;
         }
 
-        if self.attempts.len() >= MAX_TRACKED_KEYS
-            && !self.attempts.contains_key(&key)
-            && let Some(oldest) = self
-                .attempts
-                .iter()
-                .min_by_key(|(_, attempts)| attempts.window_start)
-                .map(|(key, _)| *key)
-        {
-            self.attempts.remove(&oldest);
-        }
+        let bucket =
+            usize::try_from(self.hasher.hash_one(key)).unwrap_or(usize::MAX) % MAX_TRACKED_KEYS;
         self.attempts
-            .entry(key)
+            .entry(bucket)
             .or_insert(Attempts {
                 window_start: now,
                 count: 0,
@@ -143,22 +134,21 @@ mod tests {
         limiter.check_at("bob", 1, start + ATTEMPT_WINDOW + Duration::from_secs(1)).unwrap();
         limiter.check_at("carol", 1, start + 2 * ATTEMPT_WINDOW).unwrap();
         assert_eq!(limiter.attempts.len(), 2);
-        assert!(!limiter.attempts.contains_key("alice"));
+        assert!(limiter.attempts.values().all(|attempts| attempts.window_start > start));
     }
 
     #[rstest]
-    fn a_full_table_evicts_old_keys_without_growing() {
+    fn hashed_buckets_stay_bounded_without_resetting_active_limits() {
         let mut limiter = FixedWindow::default();
         let start = limiter.last_pruned;
-        for key in 0..MAX_TRACKED_KEYS {
-            limiter.check_at(key, 1, start).unwrap();
+        for key in 0..MAX_TRACKED_KEYS + 10 {
+            let _ = limiter.check_at(key, 1, start);
         }
 
-        limiter.check_at(MAX_TRACKED_KEYS, 1, start).unwrap();
-        limiter.check_at(MAX_TRACKED_KEYS + 1, 1, start).unwrap();
-        assert_eq!(limiter.attempts.len(), MAX_TRACKED_KEYS);
-        assert!(limiter.check_at(MAX_TRACKED_KEYS + 2, 1, start + ATTEMPT_WINDOW).is_ok());
-        assert_eq!(limiter.attempts.len(), 1);
+        assert!(limiter.attempts.len() <= MAX_TRACKED_KEYS);
+        let _ = limiter.check_at(MAX_TRACKED_KEYS + 20, 1, start);
+        assert!(limiter.check_at(MAX_TRACKED_KEYS + 20, 1, start).is_err());
+        assert!(limiter.check_at(MAX_TRACKED_KEYS + 30, 1, start + ATTEMPT_WINDOW).is_ok());
     }
 
     #[rstest]
