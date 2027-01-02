@@ -47,7 +47,21 @@ fn main() {
     let (target_os, target_env) =
         (env::var_os("CARGO_CFG_TARGET_OS"), env::var_os("CARGO_CFG_TARGET_ENV"));
     if target_os.is_some_and(|os| os == "macos") {
-        println!("cargo:rustc-link-arg-bins=-Wl,-no_exported_symbols");
+        // An empty symbol list hides every export on both older ld64 and Apple's newer `ld`.
+        // `-Xlinker` passes the path as its own argument so clang leaves commas in `OUT_DIR`
+        // intact.
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "a build script reads the environment that Cargo gives it, which no test mocks"
+        )]
+        let out = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo sets OUT_DIR"));
+        let list = out.join("exported_symbols.txt");
+        let list = list.to_str().expect("OUT_DIR is UTF-8");
+        std::fs::write(list, "").expect("OUT_DIR can be written to");
+        println!("cargo:rustc-link-arg-bins=-Xlinker");
+        println!("cargo:rustc-link-arg-bins=-exported_symbols_list");
+        println!("cargo:rustc-link-arg-bins=-Xlinker");
+        println!("cargo:rustc-link-arg-bins={list}");
     }
     // Windows gives the main thread 1 MiB of stack, which the search TUI can overflow. Linux gives
     // it 8 MiB. This is set here because a `RUSTFLAGS` variable, which release builds have,
