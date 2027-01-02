@@ -7,8 +7,10 @@ use futures::{Stream, StreamExt};
 use jiff::Timestamp;
 use serde::Deserialize;
 use tokio::sync::watch;
+use tokio_util::task::AbortOnDropHandle;
 use typed_builder::TypedBuilder;
 
+use super::session_index::{self, Name, Names};
 use crate::fs::tree_watcher::{FileStat, TreeWatcher};
 use crate::harnesstools::access::Access;
 use crate::harnesstools::codex::Codex;
@@ -114,8 +116,20 @@ impl Sessions for CodexSessions {
             let sessions_pool = pool.clone();
             let scan = pool
                 .run(move || {
+                    let names = session_index::path(&root).and_then(|path| match session_index::read(&path) {
+                        Ok(names) => Some(names),
+                        Err(err) => {
+                            tracing::warn!(%err, "could not read the Codex session index");
+                            None
+                        }
+                    });
                     let open = |path: &Path, is_file| {
-                        CodexListener::open_session(path, is_file, &sessions_pool)
+                        let mut session = CodexListener::open_session(path, is_file, &sessions_pool)?;
+                        session.imported_name = names
+                            .as_ref()
+                            .and_then(|names| names.get(thread_of(&session.id)))
+                            .cloned();
+                        Some(session)
                     };
                     let archive = archive_of(&root).filter(|archive| archive.is_dir());
                     let mut items = scan_sessions(root, open);
@@ -220,6 +234,7 @@ impl CodexListener {
         path: PathBuf,
         mut stat: watch::Receiver<FileStat>,
         pool: BlockingPool,
+        live_names: Option<watch::Receiver<Names>>,
     ) -> Option<CodexSession> {
         loop {
             let (first_path, first_id) = (path.clone(), id.clone());
@@ -237,6 +252,8 @@ impl CodexListener {
                         id,
                         path,
                         changes: Some(stat),
+                        live_names,
+                        imported_name: None,
                         pool,
                     });
                 }
@@ -264,6 +281,10 @@ impl Listener for CodexListener {
                     return;
                 }
             };
+            let (names_tx, names) = watch::channel(Names::new());
+            let index = session_index::path(&root).map(|path| {
+                AbortOnDropHandle::new(tokio::spawn(session_index::follow(path, pool.clone(), names_tx)))
+            });
             // A rollout is told apart from a guardian review by its first line, which may not be
             // written yet when the file is found. Each is decided on its own, so one waiting for
             // that line does not hold up the others.
@@ -282,6 +303,7 @@ impl Listener for CodexListener {
                                 path.to_path_buf(),
                                 stat,
                                 pool.clone(),
+                                index.as_ref().map(|_| names.clone()),
                             ));
                         }
                         None => files_done = true,
@@ -306,6 +328,8 @@ pub struct CodexSession {
     path: PathBuf,
     /// Wakes [`messages`](Session::messages) on each change to the file; `None` reads it once.
     changes: Option<watch::Receiver<FileStat>>,
+    live_names: Option<watch::Receiver<Names>>,
+    imported_name: Option<Name>,
     pool: BlockingPool,
 }
 
@@ -317,6 +341,8 @@ impl CodexSession {
             id,
             path,
             changes: None,
+            live_names: None,
+            imported_name: None,
             pool,
         }
     }
@@ -352,13 +378,14 @@ impl CodexSession {
     }
 
     /// The rollout's lines from byte `start`: followed on each change while `changes` lives, or
-    /// read once to the end without it or when compressed (never written to, see
-    /// [`is_compressed`]).
+    /// read once to the end without it or when compressed. For a watched compressed rollout,
+    /// the stream stays open until the file disappears so its indexed name can still change.
     fn lines(
         path: &Path,
         start: u64,
         changes: Option<watch::Receiver<FileStat>>,
         pool: BlockingPool,
+        mut idle: impl FnMut() + Send + 'static,
     ) -> impl Stream<Item = io::Result<Line>> + Send + 'static {
         if is_compressed(path) {
             let path = path.to_owned();
@@ -373,12 +400,16 @@ impl CodexSession {
                     }
                     Err(err) => yield Err(err),
                 }
+                idle();
+                if let Some(mut changes) = changes {
+                    let _ = changes.wait_for(|_| false).await;
+                }
             }
             .left_stream();
         }
         let lines = FollowLines::new(PooledReadLines::new(PathLineReader::at(path, start), pool));
         let lines = match changes {
-            Some(changes) => lines.follow(changes).left_stream(),
+            Some(changes) => lines.follow_with_idle(changes, idle).left_stream(),
             None => lines.read_to_end().right_stream(),
         };
         lines.right_stream()
@@ -428,38 +459,112 @@ impl Session for CodexSession {
                     MessageId::from(synthetic_id(content_hash(&self.id, &previous), 0))
                 }));
             }
-            let messages =
-                Self::lines(&self.path, start, self.changes, self.pool).json::<CodexMessage>();
-            for await item in messages {
-                yield match item {
-                    Ok((line, mut message)) => {
-                        stamper.stamp(&line, &mut message).await;
-                        Ok((Checkpoint::after(&line).started_over(over), message))
+            let mut checkpoint = from.filter(|_| start > 0).unwrap_or_else(|| {
+                Checkpoint::new(0, b"").started_over(over)
+            });
+            let (drained, mut idle) = watch::channel(());
+            let changes = self.changes.filter(|_| !is_compressed(&self.path) || self.live_names.is_some());
+            let messages = Self::lines(&self.path, start, changes, self.pool, move || {
+                let _ = drained.send(());
+            }).json::<CodexMessage>();
+            futures::pin_mut!(messages);
+            let mut live_names = self.live_names;
+            let mut last_name = None;
+            // Read each rollout to the end so its historical titles precede the indexed name.
+            let mut waiting_for_idle = true;
+            loop {
+                let name_changed = async {
+                    match &mut live_names {
+                        None => std::future::pending().await,
+                        Some(_) if waiting_for_idle => idle.changed().await,
+                        Some(names) => names.changed().await,
                     }
-                    Err(err) => Err(MessageError::from(err)),
                 };
+                tokio::select! {
+                    biased;
+                    item = messages.next() => match item {
+                        Some(Ok((line, mut message))) => {
+                            stamper.stamp(&line, &mut message).await;
+                            let next = Checkpoint::after(&line).started_over(over);
+                            if next.generation != checkpoint.generation {
+                                // Capture clears the title when the rollout starts over.
+                                idle.borrow_and_update();
+                                waiting_for_idle = true;
+                                last_name = None;
+                            }
+                            checkpoint = next;
+                            yield Ok((checkpoint, message));
+                        }
+                        Some(Err(err)) => yield Err(MessageError::from(err)),
+                        None => {
+                            if let Some(name) = self.imported_name {
+                                yield Ok((checkpoint, CodexMessage::from_index(&self.id, &name, checkpoint)));
+                            }
+                            break;
+                        }
+                    },
+                    changed = name_changed => {
+                        if changed.is_err() {
+                            live_names = None;
+                            continue;
+                        }
+                        waiting_for_idle = false;
+                        if let Some(names) = &mut live_names {
+                            let name = names.borrow_and_update().get(thread_of(&self.id)).cloned();
+                            if let Some(name) = name.filter(|name| Some(name) != last_name.as_ref()) {
+                                let message = CodexMessage::from_index(&self.id, &name, checkpoint);
+                                last_name = Some(name);
+                                yield Ok((checkpoint, message));
+                            }
+                        }
+                    }
+                }
             }
         }
     }
 
     fn read(&self) -> impl Stream<Item = Result<CodexMessage, MessageError>> + Send + 'static {
         let mut stamper = self.stamper(0);
-        let messages = Self::lines(&self.path, 0, None, self.pool.clone()).json::<CodexMessage>();
+        let messages =
+            Self::lines(&self.path, 0, None, self.pool.clone(), || ()).json::<CodexMessage>();
+        let id = self.id.clone();
+        let name = self.imported_name.clone();
         async_stream::stream! {
+            let mut checkpoint = Checkpoint::new(0, b"");
             for await item in messages {
                 yield match item {
                     Ok((line, mut message)) => {
+                        checkpoint = Checkpoint::after(&line);
                         stamper.stamp(&line, &mut message).await;
                         Ok(message)
                     }
                     Err(err) => Err(MessageError::from(err)),
                 };
             }
+            if let Some(name) = name {
+                yield Ok(CodexMessage::from_index(&id, &name, checkpoint));
+            }
         }
     }
 
     async fn changed_after(mut self, since: std::time::SystemTime) -> Option<Self> {
-        modified_after(self.changes.as_mut(), since).await?;
+        let rollout_changed = modified_after(self.changes.as_mut(), since);
+        if let Some(names) = self.live_names.as_mut() {
+            let since = Timestamp::try_from(since).ok()?;
+            futures::pin_mut!(rollout_changed);
+            tokio::select! {
+                changed = &mut rollout_changed => { changed?; }
+                named = async { names.wait_for(|names| {
+                    names.get(thread_of(&self.id)).is_some_and(|name| name.updated_at >= since)
+                }).await.is_ok() } => {
+                    if !named {
+                        rollout_changed.await?;
+                    }
+                }
+            }
+        } else {
+            rollout_changed.await?;
+        }
         Some(self)
     }
 }
@@ -937,6 +1042,7 @@ struct LineContext {
     /// For a call's output, whether a command the call ran failed (see
     /// [`Stamper::track_calls`]).
     failed: bool,
+    index_title_id: Option<MessageId>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1194,6 +1300,33 @@ fn usage_of(usage: &serde_json::Value) -> Option<Usage> {
 }
 
 impl CodexMessage {
+    fn from_index(session: &SessionId, name: &Name, checkpoint: Checkpoint) -> Self {
+        let mut message = Self {
+            kind: "event_msg".to_owned(),
+            timestamp: Some(name.updated_at.to_string()),
+            ordinal: None,
+            payload: Some(serde_json::json!({
+                "type": "thread_name_updated",
+                "thread_name": name.thread_name,
+            })),
+            context: LineContext::default(),
+        };
+        let hash = content_hash(session, &message);
+        // A full import replays titles from the start. Refresh the indexed title when the
+        // rollout advances so newly imported rows cannot replace it with an unnamed title.
+        message.context.index_title_id = Some(MessageId::from(format!(
+            "codex-title-{hash:016x}-{:016x}-{:016x}",
+            checkpoint.at, checkpoint.digest,
+        )));
+        message
+    }
+
+    /// Whether the name came from Codex's session index.
+    #[must_use]
+    pub fn is_index_title(&self) -> bool {
+        self.context.index_title_id.is_some()
+    }
+
     fn block(value: &serde_json::Value) -> Option<Content> {
         match value["type"].as_str() {
             Some("input_text" | "output_text" | "text") => {
@@ -1410,6 +1543,9 @@ impl CodexMessage {
 
 impl Message for CodexMessage {
     fn id(&self) -> Option<MessageId> {
+        if let Some(id) = &self.context.index_title_id {
+            return Some(id.clone());
+        }
         // Usage lines carry no id, but name the model call they account for; keyed on nothing,
         // two in one millisecond would share a synthetic id and one would be dropped.
         if self.kind == TOKEN_USAGE_RECORD || self.is_token_count() {
@@ -3086,15 +3222,22 @@ mod tests {
         // Signalled by hand: a watcher may instead end the stream of a file replaced at its
         // path and start a new one, which would not show this reader carrying on.
         let (changed, changes) = watch::channel(*watched.changes.as_ref().unwrap().borrow());
+        let name = Name {
+            thread_name: "Keep this name".to_owned(),
+            updated_at: Timestamp::UNIX_EPOCH,
+        };
+        let (_index, names) = watch::channel(Names::from([(sid.to_owned(), name)]));
         let session = CodexSession {
             changes: Some(changes),
+            live_names: Some(names),
             ..watched
         };
         let mut messages = std::pin::pin!(session.messages());
         let mut before = Vec::new();
-        for _ in 0..5 {
+        for _ in 0..6 {
             before.push(messages.next().await.unwrap().unwrap());
         }
+        assert!(before[5].is_index_title());
         assert_eq!(texts(&before), [(Role::User, "the subagent's own task".to_owned())]);
         assert_eq!(before[4].usage(), None, "the record already counted this call");
 
@@ -3109,7 +3252,7 @@ mod tests {
         }
         changed.send_modify(|_| {});
         let mut reread = Vec::new();
-        for _ in 0..2 {
+        for _ in 0..3 {
             let next = tokio::time::timeout(std::time::Duration::from_secs(10), messages.next())
                 .await
                 .expect("the rewritten rollout was not read again within 10s");
@@ -3117,6 +3260,7 @@ mod tests {
         }
         assert_eq!(texts(&reread), [(Role::User, "new".to_owned())]);
         assert_eq!(reread[1].usage().and_then(|u| u.output), Some(2));
+        assert_eq!(reread[2].title().unwrap().text.as_deref(), Some("Keep this name"));
     }
 
     /// Compaction as codex 0.156.1 writes it: the `compacted` line's `message` is the summary
