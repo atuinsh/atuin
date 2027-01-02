@@ -173,6 +173,13 @@ For TLS/HTTPS support, we recommend using a reverse proxy such as
 [nginx](https://nginx.org/), [Caddy](https://caddyserver.com/), or
 [Traefik](https://traefik.io/traefik) in front of the Atuin server.
 
+The server limits login, registration, password change, and account deletion to
+30 attempts per source address and 10 attempts per username from each source address every minute.
+Throttled requests receive HTTP 429 with a `Retry-After` header. These limits
+are local to each server process, so an Internet-facing deployment should also
+rate limit requests at its reverse proxy. Configure `trusted_proxies` so the
+server applies the per-address limit to real clients rather than to the proxy.
+
 ## Reverse proxies and client addresses
 
 Behind a reverse proxy, the server only sees the proxy's address, so request

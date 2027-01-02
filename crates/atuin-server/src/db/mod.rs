@@ -164,6 +164,7 @@ pub trait Dialect {
     const GET_SESSION_USER: &'static str;
     const ADD_SESSION: &'static str;
     const GET_USER: &'static str;
+    const GET_USER_BY_USERNAME_OR_EMAIL: &'static str;
     const GET_USER_SESSION: &'static str;
     const ADD_USER: &'static str;
     const UPDATE_USER_PASSWORD: &'static str;
@@ -189,6 +190,9 @@ impl Dialect for OrdinalBindingDialect {
     const ADD_SESSION: &'static str = "INSERT INTO sessions (user_id, token) VALUES ($1, $2)";
     const GET_USER: &'static str =
         "SELECT id, username, email, password FROM users WHERE username = $1";
+    const GET_USER_BY_USERNAME_OR_EMAIL: &'static str = "SELECT id, username, email, password \
+                                                         FROM users
+         WHERE LOWER(username) = LOWER($1) OR LOWER(email) = LOWER($2)";
     const GET_USER_SESSION: &'static str =
         "SELECT id, user_id, token FROM sessions WHERE user_id = $1";
     const ADD_USER: &'static str =
@@ -218,6 +222,9 @@ impl Dialect for PositionalBindingDialect {
     const ADD_SESSION: &'static str = "INSERT INTO sessions (user_id, token) VALUES (?, ?)";
     const GET_USER: &'static str =
         "SELECT id, username, email, password FROM users WHERE username = ?";
+    const GET_USER_BY_USERNAME_OR_EMAIL: &'static str = "SELECT id, username, email, password \
+                                                         FROM users
+         WHERE LOWER(username) = LOWER(?) OR LOWER(email) = LOWER(?)";
     const GET_USER_SESSION: &'static str =
         "SELECT id, user_id, token FROM sessions WHERE user_id = ?";
     const ADD_USER: &'static str = "INSERT INTO users (username, email, password) VALUES (?, ?, ?)";
@@ -289,6 +296,7 @@ pub trait DynDatabase: Send + Sync + 'static {
     async fn add_session(&self, session: &NewSession) -> DbResult<()>;
 
     async fn get_user(&self, username: &str) -> DbResult<User>;
+    async fn get_user_by_username_or_email(&self, username: &str, email: &str) -> DbResult<User>;
     async fn get_user_session(&self, u: &User) -> DbResult<Session>;
     async fn add_user(&self, user: &NewUser) -> DbResult<i64>;
     async fn add_user_with_session(&self, user: &NewUser, token: &SecretString) -> DbResult<i64>;
@@ -374,6 +382,16 @@ where
     async fn get_user(&self, username: &str) -> DbResult<User> {
         db::query_as(Self::Dialect::GET_USER)
             .bind(username)
+            .fetch_one(self.pool())
+            .await
+            .map_err(Into::into)
+    }
+
+    #[instrument(skip_all)]
+    async fn get_user_by_username_or_email(&self, username: &str, email: &str) -> DbResult<User> {
+        db::query_as(Self::Dialect::GET_USER_BY_USERNAME_OR_EMAIL)
+            .bind(username)
+            .bind(email)
             .fetch_one(self.pool())
             .await
             .map_err(Into::into)
@@ -547,6 +565,10 @@ where
 
     async fn get_user(&self, username: &str) -> DbResult<User> {
         Database::get_user(self, username).await
+    }
+
+    async fn get_user_by_username_or_email(&self, username: &str, email: &str) -> DbResult<User> {
+        Database::get_user_by_username_or_email(self, username, email).await
     }
 
     async fn get_user_session(&self, u: &User) -> DbResult<Session> {

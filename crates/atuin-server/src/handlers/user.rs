@@ -20,6 +20,24 @@ use crate::db::DbError;
 use crate::db::models::{HashedPassword, NewUser, NewUsername};
 use crate::router::{AppState, UserAuth};
 
+fn throttled(retry_after: Duration) -> ErrorResponseStatus<'static> {
+    ErrorResponse::reply("too many authentication attempts")
+        .with_status(StatusCode::TOO_MANY_REQUESTS)
+        .with_retry_after(retry_after)
+}
+
+fn check_attempts(
+    state: &AppState,
+    ip: std::net::IpAddr,
+    username: &str,
+) -> Result<(), ErrorResponseStatus<'static>> {
+    state.auth_throttle.check(ip, username).map_err(throttled)
+}
+
+fn argon2_busy() -> ErrorResponseStatus<'static> {
+    throttled(Duration::from_secs(1))
+}
+
 // Try to send a Discord webhook once - if it fails, we don't retry. "At most once", and best effort.
 // Don't return the status because if this fails, we don't really care.
 async fn send_register_hook(url: &url::Url, username: String, registered: String) {
@@ -70,6 +88,7 @@ pub async fn get(
 
 #[instrument(skip_all, err(level = "warn"), fields(user.username = register.username.as_str()))]
 pub async fn register(
+    ClientIp(ip): ClientIp,
     state: State<AppState>,
     Json(register): Json<RegisterRequest>,
 ) -> Result<Json<RegisterResponse>, ErrorResponseStatus<'static>> {
@@ -85,10 +104,26 @@ pub async fn register(
         .with_status(StatusCode::BAD_REQUEST));
     };
 
+    check_attempts(&state, ip, &username)?;
+
+    let db = &state.0.database;
+    match db.get_user_by_username_or_email(&username, &register.email).await {
+        Ok(_) => {
+            return Err(ErrorResponse::reply("failed to register user")
+                .with_status(StatusCode::BAD_REQUEST));
+        }
+        Err(DbError::NotFound) => {}
+        Err(DbError::Other(e)) => {
+            error!("failed to check for an existing user: {}", e);
+            return Err(ErrorResponse::reply("database error")
+                .with_status(StatusCode::INTERNAL_SERVER_ERROR));
+        }
+    }
+
     let new_user = NewUser {
         email: register.email.clone(),
         username,
-        password: HashedPassword::new(register.password).await,
+        password: HashedPassword::new(register.password).await.map_err(|_| argon2_busy())?,
     };
 
     // 24 bytes encoded as base64
@@ -96,7 +131,6 @@ pub async fn register(
 
     // Create the user and their initial session atomically, so a failure can't leave an
     // account that exists but can never be logged into (or a dangling session).
-    let db = &state.0.database;
     let user_id = match db.add_user_with_session(&new_user, &token).await {
         Ok(id) => id,
         Err(e) => {
@@ -129,13 +163,15 @@ pub async fn register(
 
 #[instrument(skip_all, err(level = "warn"), fields(user.id = user.id, user.username = user.username.as_str()))]
 pub async fn delete(
+    ClientIp(ip): ClientIp,
     UserAuth(user): UserAuth,
     state: State<AppState>,
     Json(delete): Json<DeleteUserRequest>,
 ) -> Result<Json<DeleteUserResponse>, ErrorResponseStatus<'static>> {
     debug!("request to delete user {}", user.id);
+    check_attempts(&state, ip, &user.username)?;
 
-    if !user.password.verify(delete.password).await {
+    if !user.password.verify(delete.password).await.map_err(|_| argon2_busy())? {
         return Err(
             ErrorResponse::reply("password is not correct").with_status(StatusCode::UNAUTHORIZED)
         );
@@ -158,19 +194,22 @@ pub async fn delete(
 
 #[instrument(skip_all, err(level = "warn"), fields(user.id = user.id))]
 pub async fn change_password(
+    ClientIp(ip): ClientIp,
     UserAuth(mut user): UserAuth,
     state: State<AppState>,
     Json(change_password): Json<ChangePasswordRequest>,
 ) -> Result<Json<ChangePasswordResponse>, ErrorResponseStatus<'static>> {
     let db = &state.0.database;
+    check_attempts(&state, ip, &user.username)?;
 
-    if !user.password.verify(change_password.current_password).await {
+    if !user.password.verify(change_password.current_password).await.map_err(|_| argon2_busy())? {
         return Err(
             ErrorResponse::reply("password is not correct").with_status(StatusCode::UNAUTHORIZED)
         );
     }
 
-    user.password = HashedPassword::new(change_password.new_password).await;
+    user.password =
+        HashedPassword::new(change_password.new_password).await.map_err(|_| argon2_busy())?;
 
     if let Err(e) = db.update_user_password(&user).await {
         error!("failed to change user password: {}", e);
@@ -190,6 +229,8 @@ pub async fn login(
     state: State<AppState>,
     Json(login): Json<LoginRequest>,
 ) -> Result<Json<LoginResponse>, ErrorResponseStatus<'static>> {
+    check_attempts(&state, ip, &login.username)?;
+
     let db = &state.0.database;
     let user = match db.get_user(login.username.borrow()).await {
         Ok(u) => u,
@@ -217,7 +258,7 @@ pub async fn login(
         }
     };
 
-    if !user.password.verify(login.password).await {
+    if !user.password.verify(login.password).await.map_err(|_| argon2_busy())? {
         warn!(user.id = user.id, "login failed: incorrect password");
         return Err(
             ErrorResponse::reply("password is not correct").with_status(StatusCode::UNAUTHORIZED)

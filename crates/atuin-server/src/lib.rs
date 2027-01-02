@@ -10,6 +10,7 @@ use eyre::{Context, Result};
 
 use crate::db::{Database, DbResult, DynDatabase, MySql, Postgres, Sqlite};
 
+mod auth_throttle;
 mod client_ip;
 mod handlers;
 mod i18n;
