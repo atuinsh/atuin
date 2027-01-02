@@ -230,6 +230,11 @@ impl Cmd {
         script_db: atuin_scripts::database::Database,
         history_db: &Sqlite,
     ) -> Result<()> {
+        // Checked before the editor opens, so that nobody writes a script that can't be saved.
+        if script_db.get_by_name(&new_script.name).await?.is_some() {
+            bail!("A script named '{}' already exists", new_script.name);
+        }
+
         let mut stdin = std::io::stdin();
         let script_content = if let Some(count_opt) = new_script.last {
             // Get the last N commands from history, plus 1 to exclude the command that runs this script
