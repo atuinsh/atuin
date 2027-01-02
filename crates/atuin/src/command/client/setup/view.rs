@@ -196,6 +196,15 @@ async fn drive(
     Ok(Some(outcome(&plan, running, &mut updates)))
 }
 
+/// Clear the sign-in link written outside the frame and invalidate the previous drawing.
+/// On the full screen, resizing to the current area does both without asking the terminal
+/// for the cursor position. That reply can collide with Esc or a key being pasted.
+fn clear_after_sign_in(terminal: &mut DefaultTerminal) -> Result<()> {
+    let area = terminal.get_frame().area();
+    terminal.resize(area)?;
+    Ok(())
+}
+
 /// Asks which offered sources to import on the import screen.
 async fn pick_imports(
     terminal: &mut DefaultTerminal,
@@ -204,7 +213,7 @@ async fn pick_imports(
 ) -> Result<Offer> {
     let mut import = Import::new(offer);
     // The screen doesn't know about the sign-in link, so wouldn't clear it.
-    terminal.clear()?;
+    clear_after_sign_in(terminal)?;
     loop {
         terminal.draw(|frame| import.draw(frame, offer, found))?;
         if let Some(key) = next_key().await?
@@ -1631,7 +1640,7 @@ impl Running {
         let at = link.as_ref().map(|&(x, y, _)| (x, y));
         // The screen doesn't know the link is there, so it wouldn't clear it once it moved or went.
         if self.link_at.is_some() && self.link_at != at {
-            terminal.clear()?;
+            clear_after_sign_in(terminal)?;
             terminal.draw(|frame| drop(self.draw(frame, tick)))?;
         }
         self.link_at = at;
@@ -2249,6 +2258,70 @@ mod tests {
     use super::super::widgets::WRAP_COLUMNS;
     use super::super::{DESKTOP_CAPTURE, SYNC, THREADS};
     use super::*;
+
+    fn sign_in_screen(running: &Running) -> (String, Option<Link>) {
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+        let mut link = None;
+        let screen = terminal.draw(|frame| link = running.draw(frame, 0)).unwrap();
+        (screen.buffer.content().iter().map(ratatui::buffer::Cell::symbol).collect(), link)
+    }
+
+    #[rstest]
+    #[case(true)]
+    #[case(false)]
+    fn browser_sign_in_clears_the_link_when_sync_finishes(#[case] opened: bool) {
+        let mut running = Running::default();
+        let url = "https://example.invalid/login";
+        running.update(Update::Step(Step::Sync, Status::Running("Signing in".into())));
+        running.update(Update::Browser {
+            url: url.into(),
+            code: "456789".into(),
+            opened,
+        });
+        let (screen, link) = sign_in_screen(&running);
+        assert!(screen.contains("456789"));
+        assert_eq!(screen.contains("open again"), opened);
+        assert_eq!(link.unwrap().2, url);
+        assert!(matches!(
+            running.handle(KeyCode::Char('o').into()),
+            Handled::Answer(Answer::OpenAgain)
+        ));
+        assert!(matches!(running.handle(KeyCode::Esc.into()), Handled::Answer(Answer::Skip)));
+        running.update(Update::Step(Step::Sync, Status::Done("Skipped".into())));
+        let (screen, link) = sign_in_screen(&running);
+        assert!(link.is_none());
+        assert!(!screen.contains("456789"));
+        assert!(matches!(running.handle(KeyCode::Esc.into()), Handled::Nothing));
+    }
+
+    #[rstest]
+    fn sync_key_is_masked_and_submitted_once() {
+        let mut running = Running::default();
+        running.update(Update::Step(Step::Sync, Status::Running("Signing in".into())));
+        running.update(Update::NeedKey(None));
+        running.handle(KeyCode::Char('x').into());
+        running.update(Update::NeedKey(Some("Try again".into())));
+        for code in [KeyCode::Char('z'), KeyCode::Char('λ'), KeyCode::Backspace, KeyCode::Char('y')]
+        {
+            assert!(matches!(running.handle(code.into()), Handled::Nothing));
+        }
+        let (screen, link) = sign_in_screen(&running);
+        assert!(link.is_none());
+        assert!(screen.contains("Try again"));
+        assert!(screen.contains("Key  •• "));
+        assert!(!screen.contains("zy"));
+        assert!(
+            matches!(running.handle(KeyCode::Enter.into()), Handled::Answer(Answer::Key(key)) if key == "zy")
+        );
+        assert!(matches!(running.handle(KeyCode::Enter.into()), Handled::Nothing));
+        running.update(Update::NeedKey(None));
+        assert!(matches!(running.handle(KeyCode::Esc.into()), Handled::Answer(Answer::Skip)));
+        assert!(matches!(
+            running.handle(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+            Handled::Abort
+        ));
+    }
 
     #[fixture]
     fn found() -> Found {
