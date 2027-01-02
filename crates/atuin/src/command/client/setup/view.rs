@@ -196,6 +196,15 @@ async fn drive(
     Ok(Some(outcome(&plan, running, &mut updates)))
 }
 
+/// Clear the sign-in link written outside the frame and invalidate the previous drawing.
+/// On the full screen, resizing to the current area does both without asking the terminal
+/// for the cursor position. That reply can collide with Esc or a key being pasted.
+fn clear_after_sign_in(terminal: &mut DefaultTerminal) -> Result<()> {
+    let area = terminal.get_frame().area();
+    terminal.resize(area)?;
+    Ok(())
+}
+
 /// Asks which offered sources to import on the import screen.
 async fn pick_imports(
     terminal: &mut DefaultTerminal,
@@ -204,7 +213,7 @@ async fn pick_imports(
 ) -> Result<Offer> {
     let mut import = Import::new(offer);
     // The screen doesn't know about the sign-in link, so wouldn't clear it.
-    terminal.clear()?;
+    clear_after_sign_in(terminal)?;
     loop {
         terminal.draw(|frame| import.draw(frame, offer, found))?;
         if let Some(key) = next_key().await?
@@ -1631,7 +1640,7 @@ impl Running {
         let at = link.as_ref().map(|&(x, y, _)| (x, y));
         // The screen doesn't know the link is there, so it wouldn't clear it once it moved or went.
         if self.link_at.is_some() && self.link_at != at {
-            terminal.clear()?;
+            clear_after_sign_in(terminal)?;
             terminal.draw(|frame| drop(self.draw(frame, tick)))?;
         }
         self.link_at = at;
@@ -2249,6 +2258,142 @@ mod tests {
     use super::super::widgets::WRAP_COLUMNS;
     use super::super::{DESKTOP_CAPTURE, SYNC, THREADS};
     use super::*;
+
+    // The URL is written straight to stdout, outside ratatui's buffer. Run the real
+    // backend in a private terminal so a cursor query cannot consume the user's input.
+    #[cfg(unix)]
+    #[rstest]
+    #[tokio::test]
+    async fn sign_in_link_clears_without_a_cursor_query(found: Found) {
+        use std::io::Read as _;
+
+        const CHILD: &str = "ATUIN_TEST_SIGN_IN_REDRAW";
+        const URL: &str = "https://example.invalid/auth/sign-in/abcdefghijklmnopqrstuvwxyz-END";
+        if let Some(next) = atuin_common::env::var_os(CHILD) {
+            let mut terminal =
+                DefaultTerminal::new(ratatui::backend::CrosstermBackend::new(io::stdout()))
+                    .unwrap();
+            let mut running = Running::default();
+            running.update(Update::Step(Step::Sync, Status::Running("Signing in".into())));
+            running.update(Update::Browser {
+                url: URL.into(),
+                code: "456789".into(),
+                opened: false,
+            });
+            running.show(&mut terminal, 0).unwrap();
+            if next == "key" {
+                running.update(Update::NeedKey(None));
+                running.show(&mut terminal, 1).unwrap();
+            } else {
+                let offer = Offer::default();
+                tokio::time::timeout(
+                    Duration::from_secs(5),
+                    pick_imports(&mut terminal, &offer, &found),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            }
+            return;
+        }
+
+        let test = concat!(module_path!(), "::sign_in_link_clears_without_a_cursor_query");
+        let (_, name) = test.split_once("::").unwrap();
+        for (next, prompt) in
+            [("key", "already has synced data"), ("import", "Import what's already here?")]
+        {
+            let pair = portable_pty::native_pty_system()
+                .openpty(portable_pty::PtySize::default())
+                .unwrap();
+            let mut cmd = portable_pty::CommandBuilder::new(std::env::current_exe().unwrap());
+            cmd.args(["--exact", name, "--nocapture"]);
+            cmd.env(CHILD, next);
+            let mut child = pair.slave.spawn_command(cmd).unwrap();
+            drop(pair.slave);
+            let mut input = pair.master.take_writer().unwrap();
+            if next == "import" {
+                input.write_all(b"q\n").unwrap();
+            }
+            let mut output = Vec::new();
+            pair.master.try_clone_reader().unwrap().read_to_end(&mut output).unwrap();
+            let status = child.wait().unwrap();
+            let raw = std::str::from_utf8(&output).unwrap();
+            assert!(!raw.contains("\x1b[6n"), "cursor query before {next}");
+            assert!(status.success(), "{raw}");
+            let mut screen = vt100::Parser::default();
+            let end = raw.find(URL).expect("the browser link") + URL.len();
+            screen.process(&output[..end]);
+            assert!(screen.screen().contents().contains(URL));
+            screen.process(&output[end..]);
+            let contents = screen.screen().contents();
+            assert!(contents.contains(prompt), "{contents}");
+            assert!(!contents.contains("-END"), "{contents}");
+        }
+    }
+
+    fn sign_in_screen(running: &Running) -> (String, Option<Link>) {
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+        let mut link = None;
+        let screen = terminal.draw(|frame| link = running.draw(frame, 0)).unwrap();
+        (screen.buffer.content().iter().map(ratatui::buffer::Cell::symbol).collect(), link)
+    }
+
+    #[rstest]
+    #[case(true)]
+    #[case(false)]
+    fn browser_sign_in_clears_the_link_when_sync_finishes(#[case] opened: bool) {
+        let mut running = Running::default();
+        let url = "https://example.invalid/login";
+        running.update(Update::Step(Step::Sync, Status::Running("Signing in".into())));
+        running.update(Update::Browser {
+            url: url.into(),
+            code: "456789".into(),
+            opened,
+        });
+        let (screen, link) = sign_in_screen(&running);
+        assert!(screen.contains("456789"));
+        assert_eq!(screen.contains("open again"), opened);
+        assert_eq!(link.unwrap().2, url);
+        assert!(matches!(
+            running.handle(KeyCode::Char('o').into()),
+            Handled::Answer(Answer::OpenAgain)
+        ));
+        assert!(matches!(running.handle(KeyCode::Esc.into()), Handled::Answer(Answer::Skip)));
+        running.update(Update::Step(Step::Sync, Status::Done("Skipped".into())));
+        let (screen, link) = sign_in_screen(&running);
+        assert!(link.is_none());
+        assert!(!screen.contains("456789"));
+        assert!(matches!(running.handle(KeyCode::Esc.into()), Handled::Nothing));
+    }
+
+    #[rstest]
+    fn sync_key_is_masked_and_submitted_once() {
+        let mut running = Running::default();
+        running.update(Update::Step(Step::Sync, Status::Running("Signing in".into())));
+        running.update(Update::NeedKey(None));
+        running.handle(KeyCode::Char('x').into());
+        running.update(Update::NeedKey(Some("Try again".into())));
+        for code in [KeyCode::Char('z'), KeyCode::Char('λ'), KeyCode::Backspace, KeyCode::Char('y')]
+        {
+            assert!(matches!(running.handle(code.into()), Handled::Nothing));
+        }
+        let (screen, link) = sign_in_screen(&running);
+        assert!(link.is_none());
+        assert!(screen.contains("Try again"));
+        assert!(screen.contains("Key  •• "));
+        assert!(!screen.contains("zy"));
+        assert!(
+            matches!(running.handle(KeyCode::Enter.into()), Handled::Answer(Answer::Key(key)) if key == "zy")
+        );
+        assert!(matches!(running.handle(KeyCode::Enter.into()), Handled::Nothing));
+        running.update(Update::NeedKey(None));
+        assert!(matches!(running.handle(KeyCode::Esc.into()), Handled::Answer(Answer::Skip)));
+        assert!(matches!(
+            running.handle(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+            Handled::Abort
+        ));
+    }
 
     #[fixture]
     fn found() -> Found {
