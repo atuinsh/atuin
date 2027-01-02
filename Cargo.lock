@@ -514,6 +514,7 @@ dependencies = [
 name = "atuin-common"
 version = "18.30.1"
 dependencies = [
+ "aho-corasick",
  "arboard",
  "async-stream",
  "async-trait",

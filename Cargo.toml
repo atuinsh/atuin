@@ -33,6 +33,7 @@ atuin-vte = "0.15"
 atuin-wrapped-film = { path = "crates/atuin-wrapped-gfx/film", version = "18.30.1" }
 atuin-wrapped-gfx = { path = "crates/atuin-wrapped-gfx", version = "18.30.1" }
 
+aho-corasick = "1"
 ansi-to-tui = { version = "9", default-features = false }
 arboard = { version = "3", default-features = false }
 # held at 0.5: rusty_paserk 0.5.0 pins argon2 0.5; bumping would add a 2nd copy

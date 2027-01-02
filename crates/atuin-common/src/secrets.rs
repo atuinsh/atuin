@@ -29,17 +29,19 @@
 //! defeat matching.)
 
 use std::borrow::Cow;
-use std::ops::Range;
+use std::ops::{ControlFlow, Range};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{LazyLock, OnceLock};
 use std::time::{Duration, Instant};
 
-use itertools::Either;
 use regex::{Regex, RegexSet};
 
+use self::prefilter::LiteralPrefilter;
 #[cfg(test)]
 use self::tests::Test;
 
 pub mod files;
+mod prefilter;
 mod structural;
 mod vendors;
 
@@ -527,24 +529,17 @@ impl TableRegexes {
         }
     }
 
-    fn match_for(&self, i: usize, haystack: &str) -> Option<&Regex> {
-        match self {
-            Self::Eager(regexes) => Some(&regexes[i]),
-            Self::Lazy { patterns, slots } => {
-                let pattern = &patterns[i];
-                pattern
-                    .literals
-                    .could_match(haystack)
-                    .then(|| slots[i].get_or_init(|| compile(pattern)))
-            }
-        }
-    }
-
-    #[cfg(test)]
     fn get_or_compile(&self, i: usize) -> &Regex {
         match self {
             Self::Eager(regexes) => &regexes[i],
             Self::Lazy { patterns, slots } => slots[i].get_or_init(|| compile(&patterns[i])),
+        }
+    }
+
+    fn pattern(&self, i: usize) -> Option<&'static Pattern> {
+        match self {
+            Self::Eager(_) => None,
+            Self::Lazy { patterns, .. } => Some(&patterns[i]),
         }
     }
 
@@ -557,14 +552,20 @@ impl TableRegexes {
     }
 }
 
+/// Strategy a [`Table`] uses to select which patterns to run on an input.
+enum TableFilter {
+    /// Finds candidate patterns in one pass with a `RegexSet`. Best for small tables where a
+    /// combined DFA stays within the regex engine's cache.
+    RegexSet(RegexSet),
+    /// Multi-literal SIMD prefilter for lazy tables with many literal-guarded patterns.
+    Literals(LiteralPrefilter),
+    /// Runs every pattern directly without a prefilter.
+    All,
+}
+
 /// Patterns compiled to find what [`redact`] takes out.
 struct Table {
-    /// Finds which of `regexes` can match, in one pass, where that is fast: for a handful of
-    /// patterns. A set of many is a state machine big enough that a long hostile line overflows
-    /// the regex engine's cache, and it falls back to an engine many times slower; each of those
-    /// is run on its own instead, which, for the many that begin with a literal (`glpat-`), is a
-    /// fast search for it.
-    set: Option<RegexSet>,
+    filter: TableFilter,
     regexes: TableRegexes,
     spare: Vec<Spare>,
 }
@@ -572,12 +573,18 @@ struct Table {
 impl Table {
     fn new<'p>(patterns: impl IntoIterator<Item = (&'p Pattern, Spare)>, set: bool) -> Self {
         let (patterns, spare): (Vec<_>, Vec<_>) = patterns.into_iter().unzip();
-        let set = set.then(|| {
-            RegexSet::new(patterns.iter().map(|pattern| pattern.prefilter.unwrap_or(pattern.regex)))
-                .expect("failed to build the redaction regex set")
-        });
+        let filter = if set {
+            TableFilter::RegexSet(
+                RegexSet::new(
+                    patterns.iter().map(|pattern| pattern.prefilter.unwrap_or(pattern.regex)),
+                )
+                .expect("failed to build the redaction regex set"),
+            )
+        } else {
+            TableFilter::All
+        };
         Self {
-            set,
+            filter,
             regexes: TableRegexes::Eager(patterns.iter().map(|pattern| compile(pattern)).collect()),
             spare,
         }
@@ -586,7 +593,7 @@ impl Table {
     /// The vendor formats.
     fn vendors() -> Self {
         Self {
-            set: None,
+            filter: TableFilter::Literals(LiteralPrefilter::new(vendors::VENDOR_PATTERNS)),
             regexes: TableRegexes::Lazy {
                 patterns: vendors::VENDOR_PATTERNS,
                 slots: &VENDOR_REGEXES,
@@ -597,19 +604,15 @@ impl Table {
 
     /// Where in `s` this table's `i`th pattern finds something to take out.
     fn spans<'s>(&'s self, i: usize, s: &'s str) -> impl Iterator<Item = Range<usize>> + 's {
-        self.regexes
-            .match_for(i, s)
-            .into_iter()
-            .flat_map(move |regex| regex.captures_iter(s))
-            .filter_map(move |caps| {
-                let secret = caps.name(SECRET_GROUP)?;
-                let spared = match self.spare[i] {
-                    Spare::Nothing => false,
-                    Spare::Placeholders => structural::is_placeholder(secret.as_str()),
-                    Spare::Words => structural::is_word(secret.as_str()),
-                };
-                (!spared).then(|| secret.range())
-            })
+        self.regexes.get_or_compile(i).captures_iter(s).filter_map(move |caps| {
+            let secret = caps.name(SECRET_GROUP)?;
+            let spared = match self.spare[i] {
+                Spare::Nothing => false,
+                Spare::Placeholders => structural::is_placeholder(secret.as_str()),
+                Spare::Words => structural::is_word(secret.as_str()),
+            };
+            (!spared).then(|| secret.range())
+        })
     }
 }
 
@@ -752,9 +755,50 @@ fn shell_scripts(command: &str) -> Vec<String> {
     scripts
 }
 
-/// Whether `s` contains anything that looks like it involves a credential.
-#[must_use]
-pub fn contains_secret(s: &str) -> bool {
+/// Minimum input length that justifies building [`HISTORY_PREFILTER`] on the first call.
+const PREFILTER_MIN_BYTES: usize = 16 * 1024;
+
+/// Short calls handled with the zero-setup scan before [`HISTORY_PREFILTER`] is initialized.
+///
+/// A short-lived CLI invocation checks a single command and exits, so deferring table setup avoids
+/// allocation and build work on that path.
+const PREFILTER_WARMUP_CALLS: usize = 4;
+
+static HISTORY_PREFILTER: OnceLock<LiteralPrefilter> = OnceLock::new();
+static PREFILTER_COLD_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+fn history_prefilter(haystack_len: usize) -> Option<&'static LiteralPrefilter> {
+    if let Some(prefilter) = HISTORY_PREFILTER.get() {
+        return Some(prefilter);
+    }
+    if haystack_len < PREFILTER_MIN_BYTES
+        && PREFILTER_COLD_CALLS.fetch_add(1, Ordering::Relaxed) < PREFILTER_WARMUP_CALLS
+    {
+        return None;
+    }
+    Some(HISTORY_PREFILTER.get_or_init(|| {
+        LiteralPrefilter::new(SECRET_PATTERNS.iter().chain(vendors::VENDOR_PATTERNS))
+    }))
+}
+
+fn history_pattern_matches(index: usize, verify_literal: bool, s: &str) -> bool {
+    if index < SECRET_PATTERNS.len() {
+        let pattern = &SECRET_PATTERNS[index];
+        (!verify_literal || pattern.literals.could_match(s))
+            && SECRET_MATCH_REGEXES[index]
+                .get_or_init(|| {
+                    compile_str(pattern.prefilter.unwrap_or(pattern.regex), pattern.name)
+                })
+                .is_match(s)
+    } else {
+        let vendor_idx = index - SECRET_PATTERNS.len();
+        let pattern = &vendors::VENDOR_PATTERNS[vendor_idx];
+        (!verify_literal || pattern.literals.could_match(s))
+            && VENDOR_REGEXES[vendor_idx].get_or_init(|| compile(pattern)).is_match(s)
+    }
+}
+
+fn contains_secret_linear(s: &str) -> bool {
     SECRET_PATTERNS.iter().zip(&SECRET_MATCH_REGEXES).any(|(pattern, slot)| {
         pattern.literals.could_match(s)
             && slot
@@ -765,6 +809,28 @@ pub fn contains_secret(s: &str) -> bool {
     }) || vendors::VENDOR_PATTERNS.iter().zip(&VENDOR_REGEXES).any(|(pattern, slot)| {
         pattern.literals.could_match(s) && slot.get_or_init(|| compile(pattern)).is_match(s)
     })
+}
+
+fn contains_secret_with_prefilter(prefilter: &LiteralPrefilter, s: &str) -> bool {
+    prefilter
+        .find_candidates(s, |index, verify_literal| {
+            if history_pattern_matches(index, verify_literal, s) {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        })
+        .is_break()
+}
+
+/// Whether `s` contains anything that looks like it involves a credential.
+#[must_use]
+pub fn contains_secret(s: &str) -> bool {
+    if let Some(prefilter) = history_prefilter(s.len()) {
+        contains_secret_with_prefilter(prefilter, s)
+    } else {
+        contains_secret_linear(s)
+    }
 }
 
 fn is_multiline_opener(value: &str) -> bool {
@@ -826,15 +892,49 @@ fn redact_once<'a>(
         &[]
     };
     for table in tables {
-        let candidates = match &table.set {
-            Some(set) => Either::Left(set.matches(s).into_iter()),
-            None => Either::Right(0..table.regexes.len()),
-        };
-        for i in candidates {
-            deadline.check()?;
-            // A YAML or shell block opener (`|`, `<<EOF`) is where a value starts, not the
-            // value.
-            spans.extend(table.spans(i, s).filter(|span| !is_multiline_opener(&s[span.clone()])));
+        match &table.filter {
+            TableFilter::RegexSet(set) => {
+                for i in set.matches(s) {
+                    deadline.check()?;
+                    // A YAML or shell block opener (`|`, `<<EOF`) is where a value starts, not the
+                    // value.
+                    spans.extend(
+                        table.spans(i, s).filter(|span| !is_multiline_opener(&s[span.clone()])),
+                    );
+                }
+            }
+            TableFilter::Literals(prefilter) => {
+                deadline.check()?;
+                if let ControlFlow::Break(err) =
+                    prefilter.find_candidates(s, |i, verify_literal| {
+                        if verify_literal
+                            && table
+                                .regexes
+                                .pattern(i)
+                                .is_some_and(|pattern| !pattern.literals.could_match(s))
+                        {
+                            return ControlFlow::Continue(());
+                        }
+                        if let Err(err) = deadline.check() {
+                            return ControlFlow::Break(err);
+                        }
+                        spans.extend(
+                            table.spans(i, s).filter(|span| !is_multiline_opener(&s[span.clone()])),
+                        );
+                        ControlFlow::Continue(())
+                    })
+                {
+                    return Err(err);
+                }
+            }
+            TableFilter::All => {
+                for i in 0..table.regexes.len() {
+                    deadline.check()?;
+                    spans.extend(
+                        table.spans(i, s).filter(|span| !is_multiline_opener(&s[span.clone()])),
+                    );
+                }
+            }
         }
     }
     // The user's own: the `secret` group where one names it, else the whole match.
@@ -1005,9 +1105,10 @@ mod tests {
     use rstest::rstest;
 
     use super::{
-        BuiltinSecrets, DEADLINE_STRIDE, Deadline, REDACTED, REDACTION, Redactor, SECRET_GROUP,
-        TooSlow, VENDOR_REGEXES, contains_secret, history_patterns, output_unsafe, redact,
-        redaction_patterns, vendors,
+        BuiltinSecrets, DEADLINE_STRIDE, Deadline, LiteralPrefilter, REDACTED, REDACTION, Redactor,
+        SECRET_GROUP, SECRET_PATTERNS, TooSlow, VENDOR_REGEXES, contains_secret,
+        contains_secret_linear, contains_secret_with_prefilter, history_patterns, output_unsafe,
+        redact, redaction_patterns, vendors,
     };
 
     pub(super) struct Test {
@@ -1532,7 +1633,9 @@ mod tests {
         /// would silently vanish from history.
         #[rstest]
         fn contains_secret_matches_the_old_pattern_set_exactly(s in credential_dense()) {
-            prop_assert_eq!(contains_secret(&s), OLD.is_match(&s), "{:?}", s);
+            let expected = OLD.is_match(&s);
+            prop_assert_eq!(contains_secret(&s), expected, "{:?}", s);
+            prop_assert_eq!(contains_secret_linear(&s), expected, "{:?}", s);
         }
 
         #[rstest]
@@ -2115,5 +2218,67 @@ mod tests {
     #[case::short_lowercase_aws("aws configure get aws_secret_access_key --profile prod")]
     fn stand_ins_are_kept(#[case] input: &str) {
         assert_eq!(redact(input), input);
+    }
+
+    #[rstest]
+    #[case::overlap_short_and_long(":AAKIAIOSFODNN7EXAMPLE", true)]
+    #[case::overlap_same_length(concat!("dap", "ico-", "4pj8YwmQ1P8hhcyacWj8fByFWR92QCYX"), true)]
+    #[case::overlap_xox_xai(
+        concat!(
+            "xox",
+            "ai-",
+            "VIJsOWIWe4FOyg0UBbhuou8lzOBndtt5tWl8x6f6NebeHzmXApp6JhkgwdQvfx7cuxEE6XbIJHc3Vfbh"
+        ),
+        true
+    )]
+    #[case::subsumed_anthropic_after_near_miss(
+        &format!("pip install flask-restful && export K=sk-ant-api03-{}", "a".repeat(70)),
+        true
+    )]
+    #[case::subsumed_openrouter_after_near_miss(
+        &format!("pip install flask-restful && export K=sk-or-v1-{}", "a".repeat(64)),
+        true
+    )]
+    #[case::subsumed_slack_after_xox_near_miss(
+        &format!("xox_miss xoxb-17653672481-19874698323-{}", "a".repeat(24)),
+        true
+    )]
+    #[case::mixed_case_ci_header("curl -H 'X-VaUlT-tOkEn: s.Kq3vX9ZbT2mLwR8yNc4pHd7J' :8200", true)]
+    #[case::near_miss_flask("pip install flask-restful-swagger", false)]
+    #[case::ordinary_command("git status", false)]
+    fn prefilter_and_linear_paths_agree_on_edge_cases(#[case] input: &str, #[case] expected: bool) {
+        let prefilter =
+            LiteralPrefilter::new(SECRET_PATTERNS.iter().chain(vendors::VENDOR_PATTERNS));
+        assert_eq!(contains_secret_linear(input), expected, "linear on {input:?}");
+        assert_eq!(
+            contains_secret_with_prefilter(&prefilter, input),
+            expected,
+            "prefilter on {input:?}"
+        );
+        assert_eq!(OLD.is_match(input), expected, "OLD on {input:?}");
+    }
+
+    #[rstest]
+    #[case::overlap_vendor_needles(
+        concat!("dap", "ico-", "4pj8YwmQ1P8hhcyacWj8fByFWR92QCYX"),
+        "dap****"
+    )]
+    #[case::subsumed_vendor_after_near_miss(
+        &format!("flask-restful sk-or-v1-{}", "a".repeat(64)),
+        "flask-restful ****"
+    )]
+    #[case::subsumed_vendor_without_word_boundary(
+        &format!("prefix_sk-or-v1-{}", "a".repeat(64)),
+        "prefix_****"
+    )]
+    #[case::mixed_case_vendor_header(
+        "curl -H 'X-VaUlT-tOkEn: s.Kq3vX9ZbT2mLwR8yNc4pHd7J' :8200",
+        "curl -H 'X-VaUlT-tOkEn: ****' :8200"
+    )]
+    fn vendor_prefilter_redacts_overlaps_and_subsumed_matches(
+        #[case] input: &str,
+        #[case] expected: &str,
+    ) {
+        assert_eq!(&*redact(input), expected);
     }
 }
