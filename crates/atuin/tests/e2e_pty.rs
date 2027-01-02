@@ -333,6 +333,31 @@ fn history_lines(env: &FreshEnv) -> String {
 }
 
 #[rstest]
+fn deleting_the_only_search_result_keeps_the_session_open() {
+    let env = FreshEnv::new();
+    let keymap = bind_ctrl_t("delete");
+    env.write_config(&format!("inline_height = 0\n{keymap}"));
+    let query = marker();
+    let target = format!("echo {query}");
+    env.record("echo keep-me", SESSION, env.home());
+    env.record(&target, SESSION, env.home());
+
+    let vars = BTreeMap::from([("ATUIN_SESSION".into(), SESSION.into())]);
+    let mut term = PtyShell::spawn(
+        Path::new(env!("CARGO_BIN_EXE_atuin")),
+        &["search".into(), "--interactive".into(), query],
+        &env,
+        &vars,
+    );
+    term.wait_for(&target);
+    term.send(CTRL_T);
+    wait_until("the selected entry to be removed", || !history_lines(&env).contains(&target));
+    term.send(b"\x1b");
+    assert!(term.wait_for_exit().success());
+    assert!(history_lines(&env).contains("echo keep-me"));
+}
+
+#[rstest]
 #[case::accept("accept-cd", false)]
 #[case::return_from_inspector("return-cd", true)]
 fn cd_action_changes_to_entry_directory(

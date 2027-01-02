@@ -627,6 +627,19 @@ impl State {
         }
     }
 
+    fn remove_result(&mut self, results: &mut Vec<History>, index: usize) -> Option<History> {
+        if index >= results.len() {
+            return None;
+        }
+        let entry = results.remove(index);
+        self.results_len = results.len();
+        if self.results_state.selected() >= self.results_len {
+            self.inspecting_state.reset();
+            self.results_state.select(self.results_len.saturating_sub(1));
+        }
+        Some(entry)
+    }
+
     /// Execute a resolved action, performing all side effects and returning the
     /// appropriate `InputAction` for the event loop.
     ///
@@ -2208,17 +2221,9 @@ pub async fn history(
                                 }
                             },
                             InputAction::Delete(index) => {
-                                if results.is_empty() {
+                                let Some(entry) = app.remove_result(&mut results, index) else {
                                     break;
-                                }
-                                app.results_len -= 1;
-                                let selected = app.results_state.selected();
-                                if selected == app.results_len {
-                                    app.inspecting_state.reset();
-                                    app.results_state.select(selected - 1);
-                                }
-
-                                let entry = results.remove(index);
+                                };
 
                                 crate::command::client::history::delete_history_entries(
                                     settings,
@@ -2228,7 +2233,7 @@ pub async fn history(
                                 )
                                 .await?;
 
-                                app.tab_index  = 0;
+                                app.tab_index = 0;
                             },
                             InputAction::DeleteAllMatching(index) => {
                                 if results.is_empty() {
@@ -2239,7 +2244,8 @@ pub async fn history(
                                     let Some(entry) = inspecting.as_ref() else { break; };
                                     entry.command.clone()
                                 } else {
-                                    results[index].command.clone()
+                                    let Some(entry) = results.get(index) else { break; };
+                                    entry.command.clone()
                                 };
 
                                 // Remove matching entries from the visible results
@@ -2621,6 +2627,38 @@ mod tests {
         };
         state.results_state.select(selected);
         state
+    }
+
+    #[rstest]
+    fn deleting_the_only_result_keeps_selection_at_zero(
+        #[with(KeymapMode::Emacs, 1)] mut state: State,
+    ) {
+        let mut results: Vec<History> = vec![
+            History::import().timestamp(Timestamp::UNIX_EPOCH).command("echo test").build().into(),
+        ];
+        assert!(state.remove_result(&mut results, 1).is_none());
+        assert_eq!(state.remove_result(&mut results, 0).unwrap().command, "echo test");
+        assert!(results.is_empty());
+        assert_eq!(state.results_len, 0);
+        assert_eq!(state.results_state.selected(), 0);
+        assert!(state.remove_result(&mut results, 0).is_none());
+    }
+
+    #[rstest]
+    fn deleting_the_last_row_selects_the_previous_result(
+        #[with(KeymapMode::Emacs, 2, 1)] mut state: State,
+    ) {
+        let mut results: Vec<History> = ["first", "second"]
+            .into_iter()
+            .map(|command| {
+                History::import().timestamp(Timestamp::UNIX_EPOCH).command(command).build().into()
+            })
+            .collect();
+        assert_eq!(state.remove_result(&mut results, 1).unwrap().command, "second");
+        assert_eq!(state.results_len, 1);
+        assert_eq!(state.results_state.selected(), 0);
+        assert!(state.remove_result(&mut results, 1).is_none());
+        assert_eq!(results[0].command, "first");
     }
 
     #[rstest]
