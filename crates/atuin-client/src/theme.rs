@@ -181,29 +181,21 @@ impl Theme {
 }
 
 // Use palette to get a color from a string name, if possible
-fn from_string(name: &str) -> Result<Color, String> {
+pub(crate) fn from_string(name: &str) -> Result<Color, String> {
     if name.is_empty() {
         return Err("Empty string".into());
     }
     let first_char = name.chars().next().unwrap();
     match first_char {
         '#' => {
+            const INVALID_HEX: &str = "Could not parse 3 hex values from string";
             let hexcode = &name[1..];
-            let vec: Vec<u8> = hexcode
-                .chars()
-                .collect::<Vec<char>>()
-                .chunks(2)
-                .map(|pair| u8::from_str_radix(pair.iter().collect::<String>().as_str(), 16))
-                .filter_map(|n| n.ok())
-                .collect();
-            if vec.len() != 3 {
-                return Err("Could not parse 3 hex values from string".into());
+            if hexcode.len() != 6 || !hexcode.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                return Err(INVALID_HEX.into());
             }
-            Ok(Color::Rgb {
-                r: vec[0],
-                g: vec[1],
-                b: vec[2],
-            })
+            let rgb = u32::from_str_radix(hexcode, 16).map_err(|_| INVALID_HEX)?;
+            let [_, r, g, b] = rgb.to_be_bytes();
+            Ok(Color::Rgb { r, g, b })
         }
         '@' => {
             // For full flexibility, we need to use serde_json, given
@@ -791,6 +783,8 @@ mod theme_tests {
     #[case::not_in_palette_digits("123456", "No such color in palette")]
     #[case::hex_too_short("#1122", "Could not parse 3 hex values from string")]
     #[case::hex_too_long("#ffaa112", "Could not parse 3 hex values from string")]
+    #[case::hex_missing_digit("#12345", "Could not parse 3 hex values from string")]
+    #[case::hex_invalid_pair("#ffxx1122", "Could not parse 3 hex values from string")]
     #[case::hex_not_hex("#brown", "Could not parse 3 hex values from string")]
     fn rejects_color_string(#[case] input: &str, #[case] expected_err: &str) {
         assert_eq!(from_string(input), Err(expected_err.into()));

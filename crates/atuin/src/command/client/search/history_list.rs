@@ -15,7 +15,7 @@ use ratatui::backend::FromCrossterm;
 use ratatui::buffer::Buffer;
 use ratatui::crossterm::style;
 use ratatui::layout::Rect;
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::widgets::{Block, StatefulWidget, Widget};
 
 use super::engines::{AnySearchEngine, SearchEngine};
@@ -43,8 +43,10 @@ pub struct HistoryList<'a> {
     history: &'a [History],
     block: Option<Block<'a>>,
     inverted: bool,
-    /// Apply an alternative highlighting to the selected row
+    /// Apply the Vim Normal reverse-video style to the selected row.
     alternate_highlight: bool,
+    /// Paint a configured background across the selected row without reversing its text colors.
+    selected_row_background: Option<Color>,
     now: &'a dyn Fn() -> Timestamp,
     /// Time zone absolute timestamps are rendered in
     tz: &'a TimeZone,
@@ -113,6 +115,7 @@ impl StatefulWidget for HistoryList<'_> {
                     state,
                     inverted: self.inverted,
                     alternate_highlight: self.alternate_highlight,
+                    selected_row_background: self.selected_row_background,
                     now: &self.now,
                     tz: self.tz,
                     indicator: self.indicator,
@@ -142,6 +145,7 @@ impl StatefulWidget for HistoryList<'_> {
             state,
             inverted: self.inverted,
             alternate_highlight: self.alternate_highlight,
+            selected_row_background: self.selected_row_background,
             now: &self.now,
             tz: self.tz,
             indicator: self.indicator,
@@ -153,6 +157,9 @@ impl StatefulWidget for HistoryList<'_> {
         };
 
         for item in self.history.iter().skip(state.offset).take(end - start) {
+            if s.is_selected_row() {
+                s.paint_selected_row_background();
+            }
             s.render_row(item);
 
             // reset line
@@ -168,6 +175,7 @@ impl<'a> HistoryList<'a> {
         history: &'a [History],
         inverted: bool,
         alternate_highlight: bool,
+        selected_row_background: Option<Color>,
         now: &'a dyn Fn() -> Timestamp,
         tz: &'a TimeZone,
         indicator: &'a str,
@@ -182,6 +190,7 @@ impl<'a> HistoryList<'a> {
             block: None,
             inverted,
             alternate_highlight,
+            selected_row_background,
             now,
             tz,
             indicator,
@@ -279,6 +288,7 @@ struct DrawState<'a> {
     state: &'a ListState,
     inverted: bool,
     alternate_highlight: bool,
+    selected_row_background: Option<Color>,
     now: &'a dyn Fn() -> Timestamp,
     /// Time zone absolute timestamps are rendered in
     tz: &'a TimeZone,
@@ -296,6 +306,7 @@ static SLICES: &str = " > 1 2 3 4 5 6 7 8 9   ";
 
 impl DrawState<'_> {
     fn render_empty_row(&mut self) {
+        self.paint_selected_row_background();
         self.index();
         self.draw(
             self.history_highlighter.search_input,
@@ -397,7 +408,8 @@ impl DrawState<'_> {
         let mut style = self.theme.as_style(Meaning::Base);
         let mut row_highlighted = false;
         if !self.alternate_highlight
-            && (usize::conv(self.y) + self.state.offset == self.state.selected)
+            && self.selected_row_background.is_none()
+            && self.is_selected_row()
         {
             row_highlighted = true;
             // if not applying alternative highlighting to the whole row, color the command
@@ -516,6 +528,27 @@ impl DrawState<'_> {
         self.draw(&display, Style::from_crossterm(style));
     }
 
+    fn is_selected_row(&self) -> bool {
+        usize::conv(self.y) + self.state.offset == self.state.selected
+    }
+
+    fn paint_selected_row_background(&mut self) {
+        let Some(background) = self.selected_row_background else {
+            return;
+        };
+        let y = if self.inverted {
+            self.list_area.top() + self.y
+        } else {
+            self.list_area.bottom() - self.y - 1
+        };
+
+        // Paint the full row first so the background also reaches empty cells after short commands.
+        self.buf.set_style(
+            Rect::new(self.list_area.left(), y, self.list_area.width, 1),
+            Style::default().bg(background),
+        );
+    }
+
     fn draw(&mut self, s: &str, mut style: Style) {
         let cx = self.list_area.left() + self.x;
 
@@ -525,13 +558,67 @@ impl DrawState<'_> {
             self.list_area.bottom() - self.y - 1
         };
 
-        if self.alternate_highlight
-            && (usize::conv(self.y) + self.state.offset == self.state.selected)
-        {
-            style = style.add_modifier(Modifier::REVERSED);
+        if self.is_selected_row() {
+            if let Some(background) = self.selected_row_background {
+                // An explicit background replaces reverse video, which would swap foregrounds too.
+                style = style.bg(background);
+            } else if self.alternate_highlight {
+                style = style.add_modifier(Modifier::REVERSED);
+            }
         }
 
         let w = usize::conv(self.list_area.width - self.x);
         self.x += self.buf.set_stringn(cx, cy, s, w, style).0 - cx;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use atuin_client::settings::{SearchMode, Settings};
+    use atuin_client::theme::ThemeManager;
+    use rstest::rstest;
+
+    use super::*;
+
+    #[rstest]
+    fn empty_ultracompact_prompt_has_a_full_background(#[values(false, true)] inverted: bool) {
+        let mut themes = ThemeManager::builtin_only();
+        let theme = themes.load_theme("default");
+        let engine = super::super::engines::engine(SearchMode::Fuzzy, &Arc::new(Settings::utc()));
+        let background = Color::Rgb(54, 58, 79);
+        let area = Rect::new(2, 2, 32, 2);
+        let mut buffer = Buffer::empty(Rect::new(0, 0, 40, 6));
+        HistoryList::new(
+            &[],
+            inverted,
+            false,
+            Some(background),
+            &|| Timestamp::UNIX_EPOCH,
+            &TimeZone::UTC,
+            " > ",
+            theme,
+            HistoryHighlighter {
+                engine: &engine,
+                search_input: "unmatched",
+            },
+            false,
+            true,
+            &[],
+        )
+        .ultracompact(true)
+        .render(area, &mut buffer, &mut ListState::default());
+
+        let y = if inverted {
+            area.top()
+        } else {
+            area.bottom() - 1
+        };
+        assert_eq!(buffer[(5, y)].symbol(), "u");
+        for x in area.left()..area.right() {
+            assert_eq!(buffer[(x, y)].bg, background);
+        }
+        assert_eq!(buffer[(area.right(), y)].bg, Color::Reset);
     }
 }
