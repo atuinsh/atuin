@@ -18,7 +18,6 @@ use std::num::NonZeroU64;
 
 use atuin_common::encryption::paseto_v4;
 use atuin_common::range::{Chunks, RangeExt};
-use atuin_common::sync::MutEagerFutureCell;
 use atuin_common::userio;
 use atuin_domain::caps::{PackfileCap, PageSizeCap};
 use atuin_domain::record::{
@@ -29,7 +28,7 @@ use eyre::Result;
 use futures::{StreamExt, TryStreamExt, stream};
 use indicatif::{ProgressBar, ProgressState, ProgressStyle};
 use thiserror::Error;
-use tokio::runtime::Handle;
+use tokio::sync::Mutex;
 use tracing::instrument;
 
 use super::sqlite_store::SqliteStore;
@@ -150,8 +149,8 @@ pub struct SyncSession {
 pub struct Keyed<'k> {
     session: &'k SyncSession,
     key: &'k paseto_v4::Key,
-    /// The result of verifying `key` against the remote.
-    key_check: MutEagerFutureCell<Option<SyncError>>,
+    /// Cached result of verifying `key` against the remote.
+    key_check: Mutex<Option<Option<SyncError>>>,
 }
 
 impl SyncSession {
@@ -187,18 +186,11 @@ impl SyncSession {
 
     /// Pair this session with an encryption `key` to run the crypto-touching sync operations.
     #[must_use]
-    pub fn keyed<'k>(&'k self, key: &'k paseto_v4::Key) -> Keyed<'k> {
-        let session = self.clone();
-        let key_for_check = key.clone();
-        let key_check = MutEagerFutureCell::new(
-            async move { session.check_encryption_key(&key_for_check).await },
-            &Handle::current(),
-        );
-
+    pub const fn keyed<'k>(&'k self, key: &'k paseto_v4::Key) -> Keyed<'k> {
         Keyed {
             session: self,
             key,
-            key_check,
+            key_check: Mutex::const_new(None),
         }
     }
 
@@ -724,7 +716,13 @@ impl Keyed<'_> {
 
     /// Check whether the key can decrypt the synced data.
     pub async fn key_valid(&self) -> Option<SyncError> {
-        self.key_check.get().await
+        let mut cached = self.key_check.lock().await;
+        if let Some(verdict) = cached.as_ref() {
+            return verdict.clone();
+        }
+        let verdict = self.session.check_encryption_key(self.key).await;
+        *cached = Some(verdict.clone());
+        verdict
     }
 
     /// Verify the key against an already-fetched `remote_index`.
@@ -733,7 +731,7 @@ impl Keyed<'_> {
     /// new `remote_index`.
     pub async fn key_valid_against(&self, remote_index: &RecordStatus) -> Option<SyncError> {
         let verdict = self.session.check_key_against_index(self.key, remote_index).await;
-        self.key_check.overwrite(verdict.clone());
+        *self.key_check.lock().await = Some(verdict.clone());
         verdict
     }
 
@@ -1734,6 +1732,7 @@ mod sync_mode_tests {
                     .insert_header("Atuin-Version", env!("CARGO_PKG_VERSION"))
                     .set_body_json(&remote_status),
             )
+            .expect(1)
             .mount(&server)
             .await;
         // Key check requests count=1; downloading the two remote records requests count=2.
@@ -1741,6 +1740,7 @@ mod sync_mode_tests {
             .and(path("/api/v0/record/next"))
             .and(query_param("count", "1"))
             .respond_with(ResponseTemplate::new(200).set_body_json(vec![remote_0.clone()]))
+            .expect(1)
             .mount(&server)
             .await;
         Mock::given(method("GET"))
@@ -1783,5 +1783,79 @@ mod sync_mode_tests {
 
         let err = session.keyed(&key).sync().await.unwrap_err();
         assert!(matches!(err, SyncError::Disabled), "expected Disabled, got {err:?}");
+    }
+
+    #[rstest]
+    #[case::matching_key(false)]
+    #[case::wrong_key(true)]
+    #[tokio::test]
+    async fn sync_fetches_status_and_key_sample_once(
+        key: paseto_v4::Key,
+        #[case] use_wrong_key: bool,
+    ) {
+        let host = HostId(uuid_v7());
+        let local_store = memory_store().await;
+        seed_history(&local_store, host, &key, 1).await;
+        let record =
+            local_store.next(&RecordSeriesKey::new(host, RecordTag::History), 0, 1).await.unwrap()
+                [0]
+            .clone();
+
+        let mut tags = HashMap::new();
+        tags.insert(RecordTag::History, 0);
+        let mut hosts = HashMap::new();
+        hosts.insert(host, tags);
+        let remote_status = RecordStatus { hosts };
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v0/record"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("Atuin-Version", env!("CARGO_PKG_VERSION"))
+                    .set_body_json(&remote_status),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v0/record/next"))
+            .and(query_param("count", "1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(vec![record]))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let addr: url::Url = server.uri().parse().unwrap();
+        let session = build_session(mock_client(&addr), local_store).await;
+        let sync_key = if use_wrong_key {
+            paseto_v4::Key::from([9u8; 32])
+        } else {
+            key
+        };
+
+        let result = session.keyed(&sync_key).sync().await;
+        if use_wrong_key {
+            assert!(
+                matches!(result, Err(SyncError::WrongKey)),
+                "expected WrongKey, got {result:?}"
+            );
+        } else {
+            let (uploaded, downloaded) = result.unwrap();
+            assert_eq!(uploaded, 0);
+            assert!(downloaded.is_empty());
+        }
+
+        let requests = server.received_requests().await.unwrap();
+        let status_hits = requests
+            .iter()
+            .filter(|r| r.method.as_str() == "GET" && r.url.path() == "/api/v0/record")
+            .count();
+        let next_hits = requests
+            .iter()
+            .filter(|r| r.method.as_str() == "GET" && r.url.path() == "/api/v0/record/next")
+            .count();
+        assert_eq!(status_hits, 1, "expected 1 GET /api/v0/record, got {status_hits}");
+        assert_eq!(next_hits, 1, "expected 1 GET /api/v0/record/next, got {next_hits}");
     }
 }
