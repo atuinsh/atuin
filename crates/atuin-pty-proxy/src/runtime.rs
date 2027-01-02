@@ -183,8 +183,9 @@ async fn run(options: RuntimeOptions) -> Result<i32, Error> {
         .ok();
 
     let (msg_tx, msg_rx) = mpsc::channel::<Msg>(64);
+    let (command_capture, forwarder) = (options.command_capture)();
     let _emulator_handle = screen::spawn_emulator(rows, cols, msg_rx, screen::EmulatorOptions {
-        command_capture: (options.command_capture)(),
+        command_capture,
         debug_markers: options.debug_markers,
     })?;
 
@@ -248,6 +249,7 @@ async fn run(options: RuntimeOptions) -> Result<i32, Error> {
     let raw_mode = RawModeGuard::enable()?;
 
     let debug_markers = options.debug_markers;
+    let finish_tx = msg_tx.clone();
     let output = tokio::spawn(async move {
         // The one parser of the child's output. Everything that follows the output takes what it
         // found from here.
@@ -294,7 +296,7 @@ async fn run(options: RuntimeOptions) -> Result<i32, Error> {
         }
     });
 
-    tokio::spawn(async move {
+    let input = tokio::spawn(async move {
         let mut buf = [0u8; 8192];
         loop {
             match stdin.read(&mut buf).await {
@@ -326,9 +328,11 @@ async fn run(options: RuntimeOptions) -> Result<i32, Error> {
         sigchld.recv().await;
     };
     let _ = output.await;
+    input.abort();
 
     drop(raw_mode);
     drop(socket_path); // delete the socket
+    screen::finish_capture(&finish_tx, forwarder).await;
     Ok(process_exit_code(status.exit_code()))
 }
 

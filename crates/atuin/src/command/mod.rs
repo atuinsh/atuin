@@ -125,7 +125,7 @@ impl AtuinCmd {
 #[cfg(all(feature = "pty-proxy", unix))]
 fn run_pty_proxy(proxy: atuin_pty_proxy::PtyProxy) {
     #[cfg(feature = "daemon")]
-    proxy.run(semantic_command_capture_config);
+    proxy.run_with_forwarder(semantic_command_capture_config);
 
     #[cfg(not(feature = "daemon"))]
     proxy.run(|| None);
@@ -135,7 +135,8 @@ fn run_pty_proxy(proxy: atuin_pty_proxy::PtyProxy) {
 ///
 /// Called on the proxy's runtime: the forwarder is a task there, not a thread of its own.
 #[cfg(all(feature = "daemon", feature = "pty-proxy", unix))]
-fn semantic_command_capture_config() -> Option<atuin_pty_proxy::CaptureConfig> {
+fn semantic_command_capture_config()
+-> Option<(atuin_pty_proxy::CaptureConfig, tokio::task::JoinHandle<()>)> {
     use std::sync::Arc;
 
     if is_truthy_env("ATUIN_TERMINAL") {
@@ -150,7 +151,7 @@ fn semantic_command_capture_config() -> Option<atuin_pty_proxy::CaptureConfig> {
         atuin_pty_proxy::CommandCapture,
     )>(128);
 
-    tokio::spawn(async move {
+    let forwarder = tokio::spawn(async move {
         // The daemon may start after this terminal does, so the first output opens the connection.
         let mut client = None;
 
@@ -204,10 +205,13 @@ fn semantic_command_capture_config() -> Option<atuin_pty_proxy::CaptureConfig> {
         let _ = tx.try_send((history_id, capture));
     });
 
-    Some(atuin_pty_proxy::CaptureConfig {
-        sink,
-        max_output_bytes,
-    })
+    Some((
+        atuin_pty_proxy::CaptureConfig {
+            sink,
+            max_output_bytes,
+        },
+        forwarder,
+    ))
 }
 
 #[cfg(all(feature = "daemon", feature = "pty-proxy", unix))]
