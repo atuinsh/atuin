@@ -10,7 +10,7 @@ use easy_cast::Conv;
 use eyre::Result;
 use tracing::{Level, debug, instrument, span};
 
-use super::{SearchEngine, SearchState};
+use super::{Highlighter, SearchEngine, SearchState};
 use crate::command::client::daemon;
 
 /// A lazily-initialized [`SearchClient`].
@@ -229,21 +229,29 @@ impl SearchEngine for Search {
         Ok(ordered_results)
     }
 
-    #[instrument(skip_all, level = Level::TRACE, name = "daemon_highlight")]
-    fn get_highlight_indices(&self, command: &str, search_input: &str) -> Vec<usize> {
+    fn highlighter<'q>(&self, search_input: &'q str) -> Highlighter<'q> {
         // Use fulltext highlighting for regex queries
         if Self::contains_regex_pattern(search_input) {
-            return super::db::get_highlight_indices_fulltext(command, search_input);
+            return Box::new(|command| {
+                super::db::get_highlight_indices_fulltext(command, search_input)
+            });
         }
 
         // Mirror the daemon's query handling: truncate before frizbee sees
         // the query (a long enough atom panics Matcher::from_query) and
         // normalize diacritics so highlighting agrees with matching
         let search_input = truncate_query(search_input).normalize_diacritics();
-        let matchable = command.normalize_diacritics();
 
         let config = frizbee::Config::default().casing(frizbee::CaseMatching::Smart);
         let mut matcher = frizbee::Matcher::from_query(&search_input, &config);
+        Box::new(move |command| Self::highlight_indices(&mut matcher, command))
+    }
+}
+
+impl Search {
+    #[instrument(skip_all, level = Level::TRACE, name = "daemon_highlight")]
+    fn highlight_indices(matcher: &mut frizbee::Matcher, command: &str) -> Vec<usize> {
+        let matchable = command.normalize_diacritics();
         let Some(result) = matcher.match_one_indices(&matchable, 0) else {
             return Vec::new();
         };
@@ -291,7 +299,7 @@ mod tests {
     fn long_query_does_not_panic_highlighting() {
         let engine = Search::new(Arc::new(Settings::default()));
         let long_query = "a".repeat(5000);
-        let indices = engine.get_highlight_indices("echo hello", &long_query);
+        let indices = engine.highlighter(&long_query)("echo hello");
         assert!(indices.is_empty());
     }
 
@@ -302,7 +310,7 @@ mod tests {
     #[rstest]
     fn accented_command_highlights_unaccented_query() {
         let engine = Search::new(Arc::new(Settings::default()));
-        let indices = engine.get_highlight_indices("echo déjà", "deja");
+        let indices = engine.highlighter("deja")("echo déjà");
         assert_eq!(indices, vec![5, 6, 8, 9]);
     }
 
@@ -312,7 +320,7 @@ mod tests {
     #[rstest]
     fn multibyte_char_before_match_does_not_shift_highlight() {
         let engine = Search::new(Arc::new(Settings::default()));
-        let indices = engine.get_highlight_indices("émacs test", "test");
+        let indices = engine.highlighter("test")("émacs test");
         assert_eq!(indices, vec![7, 8, 9, 10]);
     }
 
@@ -322,7 +330,7 @@ mod tests {
     #[rstest]
     fn cjk_prefix_highlights_at_correct_bytes() {
         let engine = Search::new(Arc::new(Settings::default()));
-        let indices = engine.get_highlight_indices("日本 git", "git");
+        let indices = engine.highlighter("git")("日本 git");
         assert_eq!(indices, vec![7, 8, 9]);
     }
 }

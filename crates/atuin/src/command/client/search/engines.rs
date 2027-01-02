@@ -83,6 +83,11 @@ impl SearchState {
     }
 }
 
+/// Returns the byte offsets in a command that a query matches.
+///
+/// It reuses one matcher for every command, so create it once for all the commands of a frame.
+pub type Highlighter<'q> = Box<dyn FnMut(&str) -> Vec<usize> + 'q>;
+
 #[enum_dispatch]
 pub trait SearchEngine: Send + Sync + 'static {
     async fn full_query(&mut self, state: &SearchState, db: &mut Sqlite) -> Result<Vec<History>>;
@@ -95,7 +100,7 @@ pub trait SearchEngine: Send + Sync + 'static {
         }
     }
 
-    fn get_highlight_indices(&self, command: &str, search_input: &str) -> Vec<usize>;
+    fn highlighter<'q>(&self, search_input: &'q str) -> Highlighter<'q>;
 }
 
 impl<T: SearchEngine> SearchEngine for Box<T> {
@@ -107,8 +112,8 @@ impl<T: SearchEngine> SearchEngine for Box<T> {
         T::query(self, state, db).await
     }
 
-    fn get_highlight_indices(&self, command: &str, search_input: &str) -> Vec<usize> {
-        T::get_highlight_indices(self, command, search_input)
+    fn highlighter<'q>(&self, search_input: &'q str) -> Highlighter<'q> {
+        T::highlighter(self, search_input)
     }
 }
 
@@ -118,4 +123,30 @@ pub enum AnySearchEngine {
     Db(db::Search),
     #[cfg(feature = "daemon")]
     Daemon(Box<daemon::Search>),
+}
+
+#[cfg(test)]
+mod tests {
+    use proptest::prelude::*;
+    use proptest::{collection, sample};
+    use rstest::rstest;
+
+    use super::*;
+
+    proptest! {
+        /// The matcher keeps its buffers between commands, and what an earlier command left in
+        /// them must not change the result of the next one.
+        #[rstest]
+        fn highlights_do_not_depend_on_the_commands_before(
+            mode in sample::select(vec![SearchMode::Fuzzy, SearchMode::DaemonFuzzy]),
+            query in "[abé日]{1,3}( [ab]{1,2})?",
+            commands in collection::vec("[abcAé日 /-]{0,80}", 2..8),
+        ) {
+            let engine = engine(mode, &Arc::new(Settings::utc()));
+            let mut highlighter = engine.highlighter(&query);
+            for command in &commands {
+                prop_assert_eq!(highlighter(command), engine.highlighter(&query)(command));
+            }
+        }
+    }
 }
