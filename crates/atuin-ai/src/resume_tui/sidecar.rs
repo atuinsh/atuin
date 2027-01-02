@@ -152,6 +152,7 @@ impl SessionSource for SidecarSource {
                 &filter.db,
                 limit,
                 PICKER_SNIPPET_LIMIT,
+                filter.reindexing,
             )
             .try_collect()
             .await?;

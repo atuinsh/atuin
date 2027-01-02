@@ -53,9 +53,16 @@ fn project() -> TempDir {
 
 /// Whether `query` finds session `id` in `machine`'s search.
 fn finds(machine: &Machine, query: &str, id: &str) -> bool {
-    let found = machine.run(&["threads", "search", query, "--style", "json"]);
-    let found: serde_json::Value = serde_json::from_str(&found).unwrap();
-    found.as_array().unwrap().iter().any(|m| m["session"]["session_id"] == id)
+    // A partial result can't establish either that a message survived or that it was deleted.
+    ai::wait_for("thread search to finish reindexing", || {
+        let cmd = machine.atuin(&["threads", "search", query, "--style", "json"]);
+        let (found, stderr) = succeeded(&common::Process::spawn(cmd).wait());
+        let found: serde_json::Value = serde_json::from_str(&found).unwrap();
+        if stderr.contains("Reindexing threads") {
+            return Err(stderr);
+        }
+        Ok(found.as_array().unwrap().iter().any(|m| m["session"]["session_id"] == id))
+    })
 }
 
 /// The last word of `text`: the one [`agents::word`] made, found nowhere else.

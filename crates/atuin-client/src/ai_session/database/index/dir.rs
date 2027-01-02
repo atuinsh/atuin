@@ -86,6 +86,7 @@ mod tests {
             directory: Uuid::now_v7(),
             generation: 1,
             through: 1,
+            reindexing: false,
         });
         let other = dir.join("index-other");
         for path in [&current.path(&dir), &old.path(&dir), &other] {

@@ -15,7 +15,7 @@ use atuin_common::string::StrExt as _;
 use atuin_common::string::highlighted::HighlightedString;
 use atuin_domain::record::{HostId, RecordId};
 use futures::{Stream, TryStreamExt};
-use itertools::Itertools as _;
+use itertools::{Either, Itertools as _};
 use jiff::Timestamp;
 use serde::de::DeserializeOwned;
 use sqlx::migrate::MigrateError;
@@ -830,6 +830,12 @@ impl AiSessionDatabase {
     /// Regroups every session and clears the replay queue (see [`Self::finish_replay`]).
     pub(super) async fn finish_harness_replay(&self) -> Result<(), DbError> {
         self.write(Self::finish_replay).await
+    }
+
+    /// Approximate percentage of the search index rebuilt by this daemon.
+    #[must_use]
+    pub fn reindex_progress(&self) -> Option<u8> {
+        self.indexer.as_ref()?.progress()
     }
 
     /// Whether the database holds any session.
@@ -1866,7 +1872,7 @@ impl AiSessionDatabase {
         filter: &SessionFilter,
         limit: u32,
     ) -> impl Stream<Item = Result<SessionMatch, DbError>> + Send + 'static + use<> {
-        self.search_with_detail_limit(terms, filter, limit, None)
+        self.search_for_display(terms, filter, limit, None, false)
     }
 
     /// [`Self::search`], hydrating match snippets and exact `message_index` only for the top
@@ -1879,16 +1885,20 @@ impl AiSessionDatabase {
         filter: &SessionFilter,
         limit: u32,
         detail_limit: usize,
+        reindexing: bool,
     ) -> impl Stream<Item = Result<SessionMatch, DbError>> + Send + 'static + use<> {
-        self.search_with_detail_limit(terms, filter, limit, Some(detail_limit))
+        self.search_for_display(terms, filter, limit, Some(detail_limit), reindexing)
     }
 
-    fn search_with_detail_limit(
+    /// Only allow partial results while the daemon reports an active rebuild and the client
+    /// warns about it. An interrupted build leaves the same partial commit on disk.
+    pub fn search_for_display(
         &self,
         terms: SearchTerms,
         filter: &SessionFilter,
         limit: u32,
         detail_limit: Option<usize>,
+        allow_partial: bool,
     ) -> impl Stream<Item = Result<SessionMatch, DbError>> + Send + 'static + use<> {
         let this = self.clone();
         let filter = filter.clone();
@@ -1922,7 +1932,7 @@ impl AiSessionDatabase {
             let index = this.reader.index.clone();
             let matches = this
                 .reader
-                .run(move |conn| Self::search_sync(conn, &index, &terms, &filter, limit, detail_limit))
+                .run(move |conn| Self::search_sync(conn, &index, &terms, &filter, limit, detail_limit, allow_partial))
                 .await?;
             for hit in matches {
                 yield hit;
@@ -1930,16 +1940,15 @@ impl AiSessionDatabase {
         }
     }
 
-    /// The index of the first whitespace word where a query term matches the way the FTS index
-    /// matched it (see [`QueryTerms`]). Streams folded tokens lazily with a tiny sliding window so
-    /// early matches never normalize or allocate the rest of a long message.
-    fn preview_hit(words: &[&str], terms: &QueryTerms) -> Option<usize> {
+    /// The word index and byte offset within that word of the first matching token.
+    /// The sliding window avoids folding the rest of a long message after an early match.
+    fn preview_hit(words: &[&str], terms: &QueryTerms) -> Option<(usize, usize)> {
         let max_len = terms.phrases.iter().map(|(p, _)| p.len()).max().unwrap_or(0);
         if max_len == 0 {
             return None;
         }
-        let mut window: VecDeque<(usize, String)> = VecDeque::with_capacity(max_len + 1);
-        let matches_head = |window: &VecDeque<(usize, String)>| -> bool {
+        let mut window = VecDeque::with_capacity(max_len + 1);
+        let matches_head = |window: &VecDeque<(_, String)>| -> bool {
             terms.phrases.iter().any(|(phrase, prefix)| {
                 window.len() >= phrase.len()
                     && phrase.iter().enumerate().all(|(i, p)| {
@@ -1954,8 +1963,8 @@ impl AiSessionDatabase {
         };
 
         for (word_idx, word) in words.iter().enumerate() {
-            for tok in fts_tokens(word) {
-                window.push_back((word_idx, tok));
+            for (span, tok) in fts_token_spans(word) {
+                window.push_back(((word_idx, span.start), tok));
                 if window.len() == max_len {
                     if matches_head(&window) {
                         return Some(window[0].0);
@@ -1973,15 +1982,6 @@ impl AiSessionDatabase {
         None
     }
 
-    /// `s` cut to at most `max` bytes on a char boundary.
-    fn truncate_chars(s: &str, max: usize) -> &str {
-        if s.len() <= max {
-            return s;
-        }
-        let end = s.char_indices().take_while(|(i, _)| *i <= max).last().map_or(0, |(i, _)| i);
-        &s[..end]
-    }
-
     /// A plain preview of the matched message: up to `max_tokens` whitespace-separated words,
     /// windowed around the first FTS-style term match so it is visible, with `…` marking
     /// truncation. Bounded by a char budget so whitespace-free blobs (minified output) cannot
@@ -1995,7 +1995,7 @@ impl AiSessionDatabase {
             return String::new();
         }
 
-        let hit = Self::preview_hit(&words, terms).unwrap_or(0);
+        let (hit, offset) = Self::preview_hit(&words, terms).unwrap_or_default();
 
         // Lead-in: a little context before the match, capped in words and chars so a giant
         // preceding blob cannot push the match itself out of the char budget.
@@ -2015,17 +2015,23 @@ impl AiSessionDatabase {
         }
         let mut end = start;
         let mut clipped = false;
-        for (i, word) in words.iter().enumerate().skip(start).take(max_tokens) {
+        for (i, &word) in words.iter().enumerate().skip(start).take(max_tokens) {
             if i > start {
-                if out.len() + 1 + word.len() > MAX_CHARS {
+                if i > hit && out.len() + 1 + word.len() > MAX_CHARS {
                     clipped = true;
                     break;
                 }
                 out.push(' ');
             }
-            // The first (match-bearing) word always appears, truncated if it alone overflows.
+            // A single unspaced paragraph can be longer than the entire preview.
+            let mut word = word;
+            if i == hit && out.len() + word.len() > MAX_CHARS && offset > LEAD_CHARS {
+                out.clear();
+                out.push('…');
+                word = &word[word.floor_char_boundary(offset - LEAD_CHARS)..];
+            }
             let room = MAX_CHARS.saturating_sub(out.len());
-            let cut = Self::truncate_chars(word, room);
+            let cut = &word[..word.floor_char_boundary(room)];
             clipped |= cut.len() < word.len();
             out.push_str(cut);
             end = i + 1;
@@ -2511,23 +2517,80 @@ fn prefix_successor(prefix: &str) -> Option<String> {
     None
 }
 
-/// Fold case and strip combining marks for indexing, matching and highlighting.
+/// Fold case and Latin accents, keeping voiced kana and Hangul syllables intact.
 fn fts_fold(text: &str) -> String {
     if text.is_ascii() {
         return text.to_ascii_lowercase();
     }
     use unicode_normalization::UnicodeNormalization as _;
-    use unicode_normalization::char::is_combining_mark;
-    text.nfd().filter(|c| !is_combining_mark(*c)).flat_map(char::to_lowercase).collect()
+    use unicode_normalization::char::{decompose_canonical, is_combining_mark};
+    let mut folded = String::with_capacity(text.len());
+    let chars = if unicode_normalization::is_nfc(text) {
+        Either::Left(text.chars())
+    } else {
+        Either::Right(text.nfc())
+    };
+    for c in chars {
+        if c.is_ascii() || is_cjk(c) {
+            folded.push(c.to_ascii_lowercase());
+        } else {
+            decompose_canonical(c, |c| {
+                if !is_combining_mark(c) {
+                    folded.extend(c.to_lowercase());
+                }
+            });
+        }
+    }
+    folded
 }
 
-/// The folded alphanumeric runs in the text. Cap individual tokens at a character
-/// boundary so Tantivy never discards an oversized term from a pasted blob.
+/// Index CJK characters individually so that a phrase can start inside a word.
+const fn is_cjk(c: char) -> bool {
+    matches!(c as u32,
+        // Hangul Jamo and syllables
+        0x1100..=0x11ff | 0x3130..=0x318f | 0xa960..=0xa97f | 0xac00..=0xd7ff | 0xffa0..=0xffdc |
+        // Kana and Bopomofo
+        0x3040..=0x312f | 0x31a0..=0x31bf | 0x31f0..=0x31ff | 0xff66..=0xff9f | 0x1aff0..=0x1b16f |
+        // Han, iteration marks and compatibility ideographs
+        0x3005..=0x3007 | 0x3031..=0x3035 | 0x3400..=0x4dbf | 0x4e00..=0x9fff |
+        0xf900..=0xfaff | 0x20000..=0x3347f)
+}
+
+/// Keep combining marks with their base character so highlights cover the original spelling.
+fn token_ranges(text: &str) -> impl Iterator<Item = std::ops::Range<usize>> {
+    use unicode_normalization::char::{compose, is_combining_mark};
+    let mut chars = text.char_indices().peekable();
+    std::iter::from_fn(move || {
+        let (start, mut first) = chars.find(|(_, c)| c.is_alphanumeric())?;
+        let single = is_cjk(first);
+        // NFC joins adjacent Hangul Jamo into one syllable. Keep its original bytes together.
+        while single
+            && let Some(&(_, c @ '\u{1100}'..='\u{11ff}')) = chars.peek()
+            && let Some(syllable) = compose(first, c)
+        {
+            first = syllable;
+            chars.next();
+        }
+        while let Some(&(end, c)) = chars.peek() {
+            if (single || !c.is_alphanumeric() || is_cjk(c))
+                && (c.is_ascii() || !is_combining_mark(c))
+            {
+                return Some(start..end);
+            }
+            chars.next();
+        }
+        Some(start..text.len())
+    })
+}
+
+/// Cap individual tokens at a character boundary so Tantivy never discards an oversized term.
 fn folded_tokens(folded: &str) -> impl Iterator<Item = &str> {
-    folded
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|t| !t.is_empty())
-        .map(|t| &t[..t.floor_char_boundary(tantivy::tokenizer::MAX_TOKEN_LEN)])
+    let tokens = if folded.is_ascii() {
+        Either::Left(folded.split(|c: char| !c.is_ascii_alphanumeric()).filter(|t| !t.is_empty()))
+    } else {
+        Either::Right(token_ranges(folded).map(|range| &folded[range]))
+    };
+    tokens.map(|t| &t[..t.floor_char_boundary(tantivy::tokenizer::MAX_TOKEN_LEN)])
 }
 
 fn fts_tokens(text: &str) -> impl Iterator<Item = String> + use<> {
@@ -2535,26 +2598,12 @@ fn fts_tokens(text: &str) -> impl Iterator<Item = String> + use<> {
 }
 
 /// The byte ranges of `text`'s tokens, each with its folded form.
-fn fts_token_spans(text: &str) -> Vec<(std::ops::Range<usize>, String)> {
-    use unicode_normalization::char::is_combining_mark;
-    let is_token = |c: char| c.is_alphanumeric() || is_combining_mark(c);
-    let mut spans = Vec::new();
-    let mut start = None;
-    for (i, c) in text.char_indices().chain(std::iter::once((text.len(), ' '))) {
-        match (start, is_token(c)) {
-            (None, true) => start = Some(i),
-            (Some(from), false) => {
-                start = None;
-                let mut folded = fts_fold(&text[from..i]);
-                folded.truncate(folded.floor_char_boundary(tantivy::tokenizer::MAX_TOKEN_LEN));
-                if !folded.is_empty() {
-                    spans.push((from..i, folded));
-                }
-            }
-            _ => {}
-        }
-    }
-    spans
+fn fts_token_spans(text: &str) -> impl Iterator<Item = (std::ops::Range<usize>, String)> {
+    token_ranges(text).map(|range| {
+        let mut folded = fts_fold(&text[range.clone()]);
+        folded.truncate(folded.floor_char_boundary(tantivy::tokenizer::MAX_TOKEN_LEN));
+        (range, folded)
+    })
 }
 
 /// Each term in [`SearchTerms`] is a phrase of consecutive folded tokens. For example,
@@ -2592,8 +2641,12 @@ impl QueryTerms {
     fn from_parts<'a>(parts: impl IntoIterator<Item = (&'a str, bool)>, any: bool) -> Self {
         let phrases = parts
             .into_iter()
-            .map(|(term, prefix)| (fts_tokens(term).collect::<Vec<_>>(), prefix))
-            .filter(|(phrase, _)| !phrase.is_empty())
+            .filter_map(|(term, prefix)| {
+                let phrase = fts_tokens(term).collect::<Vec<_>>();
+                let last = phrase.last()?;
+                let prefix = prefix && !last.starts_with(is_cjk);
+                Some((phrase, prefix))
+            })
             .collect();
         Self { phrases, any }
     }
@@ -2665,8 +2718,7 @@ impl QueryTerms {
     /// `text` with every token the query matches marked by `highlighter`.
     fn highlight(&self, highlighter: TextHighlighter, text: &str) -> HighlightedString {
         let text = highlighter.sanitize(text);
-        let spans = fts_token_spans(&text);
-        let tokens: Vec<String> = spans.iter().map(|(_, t)| t.clone()).collect();
+        let (spans, tokens): (Vec<_>, Vec<_>) = fts_token_spans(&text).unzip();
         let mut marked = vec![false; tokens.len()];
         for (at, len) in self.matches(&tokens) {
             marked[at..at + len].fill(true);
@@ -2675,7 +2727,7 @@ impl QueryTerms {
         let [open, close] = highlighter.markers();
         let mut out = String::with_capacity(text.len());
         let mut copied = 0;
-        for ((range, _), _) in spans.iter().zip(&marked).filter(|(_, m)| **m) {
+        for (range, _) in spans.iter().zip(&marked).filter(|(_, m)| **m) {
             out.push_str(&text[copied..range.start]);
             out.push(open);
             out.push_str(&text[range.clone()]);
@@ -4450,6 +4502,24 @@ mod tests {
     }
 
     #[rstest]
+    #[case::minified("x.", "needle")]
+    #[case::chinese("文", "登录")]
+    #[tokio::test]
+    async fn search_preview_keeps_a_match_inside_a_long_word(
+        #[case] pad: &str,
+        #[case] query: &str,
+    ) {
+        let db = AiSessionDatabase::in_memory().await.unwrap();
+        let pad = pad.repeat(500);
+        let body = format!("start {pad}{query}.{pad}");
+        db.append(&message_in(&sample_handle(), 0, &body)).await.unwrap();
+        let hits = search(&db, query).await;
+        let preview = &hits[0].preview;
+        assert!(preview.has_match());
+        assert!(preview.to_plain().text.len() <= 406);
+    }
+
+    #[rstest]
     #[tokio::test]
     async fn search_preview_windows_around_a_late_match() {
         let db = AiSessionDatabase::in_memory().await.unwrap();
@@ -4680,6 +4750,14 @@ mod tests {
         "An [Error] and an [error]."
     )]
     #[case::no_substring_matches(SearchTerms::All(words("app")), "apple app", "apple [app]")]
+    #[case::mixed_cjk(SearchTerms::Typed("login".into()), "修复login问题", "修复[login]问题")]
+    #[case::decomposed_kana(SearchTerms::All(words("が")), "か\u{3099}", "[か\u{3099}]")]
+    #[case::mixed_hangul(SearchTerms::Any(words("각")), "가\u{11a8}", "[가\u{11a8}]")]
+    #[case::decomposed_hangul(
+        SearchTerms::Typed("낙".into()),
+        "\u{1100}\u{1161}\u{1102}\u{1161}\u{11a8}",
+        "\u{1100}\u{1161}[\u{1102}\u{1161}\u{11a8}]"
+    )]
     #[case::folded_like_the_index(
         SearchTerms::All(words("cafe")),
         "the café opens",
@@ -6795,6 +6873,7 @@ mod tests {
                 &SessionFilter::default(),
                 10,
                 2,
+                false,
             )
             .try_collect()
             .await

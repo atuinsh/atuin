@@ -44,7 +44,7 @@ use super::{QueryTerms, prefix_successor};
 ///
 /// [`fts_fold`]: super::fts_fold
 /// [`folded_tokens`]: super::folded_tokens
-const FORMAT: &str = "1";
+const FORMAT: &str = "2";
 
 fn sort_order() -> IndexSortByField {
     IndexSortByField {
@@ -92,6 +92,8 @@ struct Commit {
     directory: Uuid,
     generation: i64,
     through: i64,
+    /// A partial build has a backlog, not just a few new messages to search directly.
+    reindexing: bool,
 }
 
 impl Commit {
@@ -111,12 +113,16 @@ impl Commit {
                 directory: Uuid::parse_str(&dir).ok()?,
                 generation,
                 through,
+                reindexing: through == 0,
             })
         }))
     }
 
     fn payload(&self) -> String {
-        format!("{FORMAT}/{}/{}/{}", self.directory, self.generation, self.through)
+        format!(
+            "{FORMAT}/{}/{}/{}/{}",
+            self.directory, self.generation, self.through, self.reindexing
+        )
     }
 
     /// What an index holds: this commit, or a later one of the same build that SQLite doesn't know
@@ -127,9 +133,12 @@ impl Commit {
             return None;
         }
         let build = format!("{FORMAT}/{}/{}/", self.directory, self.generation);
-        let through = metas.payload.as_deref()?.strip_prefix(&build)?.parse().ok()?;
+        let (through, reindexing) =
+            metas.payload.as_deref()?.strip_prefix(&build)?.split_once('/')?;
+        let through = through.parse().ok()?;
         (through >= self.through).then_some(Self {
             through,
+            reindexing: reindexing.parse().ok()?,
             ..self.clone()
         })
     }
@@ -197,10 +206,17 @@ impl Cache {
     fn published(&self, conn: &Connection) -> rusqlite::Result<Snapshot> {
         // A build that has just started has nothing to find, and opening its files would get in the
         // way of its first commit on Windows.
-        let Some(commit) = Commit::read(conn)?.filter(|commit| commit.through > 0) else {
+        let Some(commit) = Commit::read(conn)? else {
             self.clear();
             return Ok(Snapshot::default());
         };
+        if commit.through == 0 {
+            self.clear();
+            return Ok(Snapshot {
+                reindexing: true,
+                ..Snapshot::default()
+            });
+        }
         if let Some((current, snapshot)) = self.0.lock().as_ref()
             && *current == commit
         {
@@ -214,6 +230,7 @@ impl Cache {
             Ok(Some((held, segments))) => {
                 let snapshot = Snapshot {
                     through: held.through,
+                    reindexing: held.reindexing,
                     segments: Some(segments),
                     ahead: false,
                 };
@@ -240,6 +257,7 @@ pub(super) enum Scope {
 #[derive(Clone, Default)]
 pub(super) struct Snapshot {
     through: i64,
+    pub(super) reindexing: bool,
     segments: Option<Segments>,
     /// Whether the index holds changes that the search can't see in the database. A message stays
     /// the same once it is stored, but a rename replaces the title that the search should find.

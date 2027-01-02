@@ -12,6 +12,7 @@ use ratatui::buffer::Buffer;
 use rstest::rstest;
 
 use super::fake::{self, FakeResumer, FakeSource};
+use super::rebuild::Rebuilding;
 use super::resumer::Resumer;
 use super::source::SessionSource;
 use super::state::{Pane, State};
@@ -2594,25 +2595,41 @@ async fn an_accept_always_gets_its_plan() {
     assert!(plan.args.join(" ").ends_with(fork.handle.session.as_ref()), "{plan:?}");
 }
 
+/// Losing the daemon must repeat a partial search even when the index files haven't changed.
+#[rstest]
+#[tokio::test]
+async fn a_stopped_reindex_repeats_the_search_without_skipping_the_backlog() {
+    let mut state = loaded(&settings(), "picker", 0).await;
+    state.rebuilding = Some(Rebuilding::Reindexing(42));
+    assert!(state.next_search().unwrap().1.reindexing);
+    state.rebuilding = Some(Rebuilding::Reindexing(50));
+    assert!(state.next_search().is_none());
+    state.rebuilding = None;
+    assert!(!state.next_search().unwrap().1.reindexing);
+}
+
 /// While the daemon rebuilds the index, the status row says so (and how far it has got), the
 /// picker otherwise as usable as ever; a message of its own takes the row meanwhile.
 #[rstest]
+#[case::replay(
+    Rebuilding::Replay(1200, 5000),
+    "rebuilding the threads index: 1200 of 5000 records; results may be incomplete"
+)]
+#[case::search(Rebuilding::Reindexing(42), "Reindexing threads (42%); results may be incomplete.")]
 #[tokio::test]
-async fn a_rebuild_in_progress_is_said_in_the_status_row() {
+async fn a_rebuild_in_progress_is_said_in_the_status_row(
+    #[case] rebuilding: Rebuilding,
+    #[case] line: &str,
+) {
     use atuin_client::theme::Meaning;
-
-    use super::rebuild::Rebuilding;
 
     let s = settings();
     let mut state = loaded(&s, "", 0).await;
     let before = text(&render(&mut state, &s, 100, 30));
-    assert!(!before.contains("rebuilding"), "{before}");
+    assert!(!before.contains(line), "{before}");
 
-    state.rebuilding = Some(Rebuilding {
-        progress: (1200, 5000),
-    });
+    state.rebuilding = Some(rebuilding);
     let out = text(&render(&mut state, &s, 100, 30));
-    let line = "rebuilding the threads index: 1200 of 5000 records; results may be incomplete";
     assert!(out.lines().last().unwrap().contains(line), "{out}");
     assert!(out.contains("Add an interactive resume picker"), "the list still shows: {out}");
     let selected = state.list.selected;

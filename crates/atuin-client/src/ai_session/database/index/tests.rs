@@ -38,7 +38,7 @@ async fn try_refresh(home: &TempDir, validate: bool) -> Option<Commit> {
     let root = IndexDir::of(&path);
     atuin_common::fs::private::ensure_private_dir(&root).await.unwrap();
     let (_wake, stop) = tokio::sync::watch::channel(());
-    worker::refresh(&path, &root, validate, &stop).unwrap();
+    worker::refresh(&path, &root, validate, &stop, &Default::default()).unwrap();
     let conn = rusqlite::Connection::open(&path).unwrap();
     let commit = Commit::read(&conn).unwrap()?;
     let index = tantivy::Index::open_in_dir(commit.path(&root)).unwrap();
@@ -454,6 +454,41 @@ async fn a_rebuild_pages_past_sessions_with_the_same_revision(home: TempDir) {
     assert_eq!(results.len(), 7);
 }
 
+#[rstest]
+#[case::chinese("我们正在修复登录问题", "登录", true)]
+#[case::japanese("このバグを修正する", "修正", true)]
+#[case::mixed("修复login问题", "login", true)]
+#[case::single("このバグを修正する", "グ", true)]
+#[case::nonadjacent("登录问题", "登问", false)]
+#[case::voiced("バグ", "ハク", false)]
+#[case::semivoiced("ぱん", "ばん", false)]
+#[case::decomposed("ハ\u{3099}ク\u{3099}", "バグ", true)]
+#[case::uncomposed("あ\u{3099}", "あ", false)]
+#[case::hangul("가\u{11a8}나", "각", true)]
+#[case::jamo("ㄱㄴㄷ", "ㄴ", true)]
+#[case::bopomofo("ㄅㄆㄇ", "ㄆ", true)]
+#[tokio::test]
+async fn cjk_search(
+    home: TempDir,
+    #[case] body: &str,
+    #[case] query: &str,
+    #[case] expected: bool,
+    #[values(false, true)] indexed: bool,
+) {
+    let db = writer(&home).await;
+    db.append(&message_in(&sample_handle(), 1, body)).await.unwrap();
+    if indexed {
+        publish(&home).await;
+    }
+    for any in [false, true] {
+        let hits = search_in(&db, &[query], None, any).try_collect::<Vec<_>>().await.unwrap();
+        assert_eq!(hits.len(), usize::from(expected));
+        if expected {
+            assert!(hits[0].preview.has_match());
+        }
+    }
+}
+
 /// Older builds wrote indexes that this build keeps as long as [`FORMAT`] is the same. If this test
 /// fails, change [`FORMAT`] together with the expected values.
 #[rstest]
@@ -467,10 +502,11 @@ fn what_an_index_holds_is_tied_to_its_format() {
         (
             FORMAT,
             fields,
-            worker::normalize("Café\u{301}s: don't-STOP crates/Straße_42 北京").as_str()
+            worker::normalize("Café\u{301}s: don't-STOP crates/Straße_42 北京バグぱん한글")
+                .as_str()
         ),
         (
-            "1",
+            "2",
             vec![
                 ("id", false, true),
                 ("session", true, false),
@@ -479,7 +515,7 @@ fn what_an_index_holds_is_tied_to_its_format() {
                 ("title", true, false),
                 ("meta", true, false),
             ],
-            "cafes don t stop crates straße 42 北京",
+            "cafes don t stop crates straße 42 北 京 バ グ ぱ ん 한 글",
         )
     );
 }
@@ -701,6 +737,82 @@ async fn readers_find_the_index_through_a_link_and_without_write_access(home: Te
     assert_eq!(found.through, 1);
 }
 
+/// A paused build exposes only committed hits. Once it finishes, ordinary appends are
+/// searchable immediately, even before the next commit.
+#[rstest]
+#[tokio::test]
+async fn searches_skip_the_backlog_only_during_reindexing(home: TempDir) {
+    let db = writer(&home).await;
+    let path = home.path().join("threads.db");
+    let root = IndexDir::of(&path);
+    let reader = AiSessionDatabase::open_read_only(&path).await.unwrap();
+    db.append(&tree_row("first", None, 1, "woodland")).await.unwrap();
+    let (wake, stop) = tokio::sync::watch::channel(());
+    drop(wake);
+    let progress = parking_lot::Mutex::default();
+    atuin_common::fs::private::ensure_private_dir(&root).await.unwrap();
+    worker::refresh(&path, &root, false, &stop, &progress).unwrap();
+    assert_eq!(*progress.lock(), Some(0));
+    let picked = async |reindexing| {
+        reader
+            .search_for_picker(
+                SearchTerms::Typed("wood".into()),
+                &SessionFilter::default(),
+                10,
+                1,
+                reindexing,
+            )
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap()
+            .len()
+    };
+    assert_eq!(picked(true).await, 0);
+    assert_eq!(picked(false).await, 1);
+    let mut commit = publish(&home).await;
+
+    // Mark the first commit as part of a larger build without inserting 200,000 rows.
+    commit.reindexing = true;
+    let index = tantivy::Index::open_in_dir(commit.path(&root)).unwrap();
+    let mut writer =
+        index.writer_with_num_threads::<tantivy::TantivyDocument>(1, 32 * 1024 * 1024).unwrap();
+    let mut prepared = writer.prepare_commit().unwrap();
+    prepared.set_payload(&commit.payload());
+    prepared.commit().unwrap();
+    writer.wait_merging_threads().unwrap();
+
+    let mut pending = tree_row("second", None, 2, "meadow");
+    pending.session_title = Some("hilltop".into());
+    db.append(&pending).await.unwrap();
+    worker::refresh(&path, &root, false, &stop, &progress).unwrap();
+    assert_eq!(*progress.lock(), Some(50));
+    let displayed = async |word: &str, reindexing| {
+        reader
+            .search_for_display(
+                SearchTerms::All(vec![word.into()]),
+                &SessionFilter::default(),
+                10,
+                None,
+                reindexing,
+            )
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap()
+            .len()
+    };
+    assert_eq!(displayed("woodland", true).await, 1);
+    assert_eq!(displayed("meadow", true).await, 0);
+    assert_eq!(displayed("hilltop", true).await, 0);
+    // The daemon stopped or is waiting to retry. The cached commit is still partial.
+    assert_eq!(displayed("meadow", false).await, 1);
+    assert_eq!(displayed("hilltop", false).await, 1);
+
+    publish(&home).await;
+    assert_eq!(displayed("meadow", true).await, 1);
+    db.append(&tree_row("third", None, 3, "river")).await.unwrap();
+    assert_eq!(displayed("river", true).await, 1);
+}
+
 #[rstest]
 #[tokio::test]
 async fn a_failed_build_leaves_nothing_behind(home: TempDir) {
@@ -716,7 +828,7 @@ async fn a_failed_build_leaves_nothing_behind(home: TempDir) {
     )
     .unwrap();
     let (_wake, stop) = tokio::sync::watch::channel(());
-    worker::refresh(&path, &root, true, &stop).unwrap_err();
+    worker::refresh(&path, &root, true, &stop, &Default::default()).unwrap_err();
     let left = std::fs::read_dir(&root).unwrap().filter(|entry| {
         entry.as_ref().unwrap().file_name().to_string_lossy().starts_with("index-")
     });

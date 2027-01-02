@@ -88,6 +88,19 @@ impl Service {
 /// out.
 const REBUILDING_METADATA: &str = "atuin-ai-sessions-rebuilding";
 
+/// Unlike record replay, reindexing allows reads. Report it even on an empty result stream.
+pub(crate) const REINDEXING_METADATA: &str = "atuin-threads-reindexing";
+
+fn with_progress<T>(stream: T, progress: Option<u8>) -> Response<T> {
+    let mut response = Response::new(stream);
+    if let Some(percent) = progress {
+        response
+            .metadata_mut()
+            .insert(REINDEXING_METADATA, MetadataValue::from(u16::from(percent)));
+    }
+    response
+}
+
 fn starting_status() -> Status {
     let mut status =
         Status::unavailable("Atuin is migrating the threads database. Try again shortly.");
@@ -156,7 +169,7 @@ impl GrpcService for Service {
             sessions.into_iter().map(|session| Ok::<_, Status>(agent::Session::from(session))),
         );
 
-        Ok(Response::new(Box::pin(stream)))
+        Ok(with_progress(Box::pin(stream), capture.reindex_progress()))
     }
 
     async fn get_session(
@@ -267,11 +280,12 @@ impl GrpcService for Service {
             SearchTerms::All(terms)
         };
 
-        let stream = capture.search(terms, &filter, limit).map(|result| {
+        let progress = capture.reindex_progress();
+        let stream = capture.search(terms, &filter, limit, progress.is_some()).map(|result| {
             result.map(SearchSessionsMatch::from).map_err(|e| Status::internal(e.to_string()))
         });
 
-        Ok(Response::new(Box::pin(stream)))
+        Ok(with_progress(Box::pin(stream), progress))
     }
 
     async fn tail_sessions(

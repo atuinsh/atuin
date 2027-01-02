@@ -494,7 +494,7 @@ async fn search(
     style: Style,
 ) -> Result<()> {
     let query: Vec<&str> = query.into_iter().collect();
-    let matches: Vec<SessionMatch> = client
+    let matches = client
         .search_sessions(
             SearchTerms::All(query.iter().copied().map(str::to_owned).collect()),
             &SessionFilter {
@@ -503,10 +503,12 @@ async fn search(
             },
             limit,
         )
-        .await?
-        .map(|m| Ok::<_, eyre::Report>(SessionMatch::try_from(m?)?))
-        .try_collect()
         .await?;
+    if let Some(percent) = client.reindex_progress() {
+        userio::log::warn!("threads-reindexing", percent = percent);
+    }
+    let matches: Vec<SessionMatch> =
+        matches.map(|m| Ok::<_, eyre::Report>(SessionMatch::try_from(m?)?)).try_collect().await?;
 
     let stdout = io::stdout();
     let mut out = stdout.lock();

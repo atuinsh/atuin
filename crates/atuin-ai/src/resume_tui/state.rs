@@ -492,6 +492,7 @@ impl State {
         let ctx = &self.context;
         let mut filter = SessionFilter {
             text: q.text,
+            reindexing: matches!(self.rebuilding, Some(Rebuilding::Reindexing(_))),
             limit: SEARCH_LIMIT,
             ..SessionFilter::default()
         };

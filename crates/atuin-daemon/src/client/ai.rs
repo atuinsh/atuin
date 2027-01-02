@@ -29,6 +29,7 @@ const REBUILD_POLL_MAX: std::time::Duration = std::time::Duration::from_secs(5);
 /// returning the raw protobuf messages so callers can render them however they like.
 pub struct AiClient {
     client: AiSessionServiceClient<DaemonChannel>,
+    reindex_progress: Option<u8>,
 }
 
 impl AiClient {
@@ -43,6 +44,7 @@ impl AiClient {
     pub async fn new(address: impl Into<DaemonAddress>) -> Result<Self, ConnectError> {
         Ok(Self {
             client: Self::service(address.into().channel().await?),
+            reindex_progress: None,
         })
     }
 
@@ -66,6 +68,19 @@ impl AiClient {
         Ok(())
     }
 
+    /// Percentage reindexed at the last status probe or search. Reads need not wait for this.
+    #[must_use]
+    pub const fn reindex_progress(&self) -> Option<u8> {
+        self.reindex_progress
+    }
+
+    fn read_progress<T>(&mut self, response: &tonic::Response<T>) {
+        self.reindex_progress = response
+            .metadata()
+            .get(crate::grpc::ai::session::REINDEXING_METADATA)
+            .and_then(|value| value.to_str().ok()?.parse().ok());
+    }
+
     /// Whether the daemon is rebuilding AI sessions right now (see [`Self::wait_for_sessions`]),
     /// without waiting for it to finish: `Some` while it is, with how far it has got (records
     /// replayed, and roughly how many there are to replay); `None` when it serves reads.
@@ -82,7 +97,10 @@ impl AiClient {
             selector: None,
         };
         match self.client.list_sessions(probe).await {
-            Ok(_) => Ok(None),
+            Ok(response) => {
+                self.read_progress(&response);
+                Ok(None)
+            }
             Err(status) => match crate::grpc::ai::session::rebuild_progress(&status) {
                 Some(progress) => Ok(Some(progress)),
                 None => Err(status.into()),
@@ -205,7 +223,9 @@ impl AiClient {
             any_term,
             filter: Some(filter.into()),
         };
-        Ok(self.client.search_sessions(request).await?.into_inner())
+        let response = self.client.search_sessions(request).await?;
+        self.read_progress(&response);
+        Ok(response.into_inner())
     }
 
     /// Have the daemon rebuild its sessions from the record store, after records were deleted

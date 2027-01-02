@@ -24,6 +24,8 @@ pub struct SessionFilter {
     /// Full-text query. Empty lists sessions newest first; otherwise the last term matches as a
     /// prefix (search-as-you-type).
     pub text: String,
+    /// Skip the backlog only while the daemon reports progress and the picker warns about it.
+    pub reindexing: bool,
     /// Which sessions: the host (the host filter mode, with this host's unrecorded sessions),
     /// workspace or directory (those modes), branch (`b:`, or the branch mode), agent (`agent:`)
     /// and model (`m:`). With [`DbFilter::roots_only`], forks and subagents are grouped under

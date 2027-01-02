@@ -1558,13 +1558,18 @@ impl AiHarnessSessionCapture {
         self.sink.sidecar.messages(session)
     }
 
+    pub(crate) fn reindex_progress(&self) -> Option<u8> {
+        self.sink.sidecar.reindex_progress()
+    }
+
     pub fn search(
         &self,
         terms: SearchTerms,
         filter: &SessionFilter,
         limit: u32,
+        reindexing: bool,
     ) -> impl Stream<Item = Result<SessionMatch, DbError>> + Send + 'static {
-        self.sink.sidecar.search(terms, filter, limit)
+        self.sink.sidecar.search_for_display(terms, filter, limit, None, reindexing)
     }
 }
 

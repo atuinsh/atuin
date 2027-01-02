@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use atuin_common::fs::lock::{LockError, LockMode, LockOptions};
 use atuin_common::fs::private;
 use itertools::Itertools as _;
+use parking_lot::Mutex;
 use rusqlite::{Connection, OpenFlags, params};
 use tantivy::query::doc_predicate_query::{DocPredicateQuery, FunctionPredicate};
 use tantivy::query::{BooleanQuery, RangeQuery};
@@ -41,6 +42,7 @@ pub(super) enum Error {
 #[derive(Debug)]
 pub(in crate::ai_session::database) struct Indexer {
     wake: watch::Sender<()>,
+    progress: Arc<Mutex<Option<u8>>>,
     task: JoinHandle<()>,
 }
 
@@ -63,10 +65,16 @@ impl Indexer {
     /// this process.
     pub(in crate::ai_session::database) fn spawn(path: &Path, readers: Cache) -> Self {
         let (wake, pending) = watch::channel(());
+        let progress = Arc::default();
         Self {
             wake,
-            task: tokio::spawn(Self::run(path.to_owned(), readers, pending)),
+            task: tokio::spawn(Self::run(path.to_owned(), readers, pending, Arc::clone(&progress))),
+            progress,
         }
+    }
+
+    pub(in crate::ai_session::database) fn progress(&self) -> Option<u8> {
+        *self.progress.lock()
     }
 
     pub(in crate::ai_session::database) fn wake(&self) {
@@ -81,7 +89,12 @@ impl Indexer {
         }
     }
 
-    async fn run(path: PathBuf, readers: Cache, mut pending: watch::Receiver<()>) {
+    async fn run(
+        path: PathBuf,
+        readers: Cache,
+        mut pending: watch::Receiver<()>,
+        progress: Arc<Mutex<Option<u8>>>,
+    ) {
         let root = IndexDir::of(&path);
         let mut last_check = None;
         let mut retry = Self::FIRST_RETRY;
@@ -94,13 +107,17 @@ impl Indexer {
                     let path = path.clone();
                     let root = root.clone();
                     let stop = pending.clone();
-                    tokio::task::spawn_blocking(move || refresh(&path, &root, validate, &stop))
-                        .await
-                        .map_err(Error::Panicked)
-                        .flatten()
+                    let progress = Arc::clone(&progress);
+                    tokio::task::spawn_blocking(move || {
+                        refresh(&path, &root, validate, &stop, &progress)
+                    })
+                    .await
+                    .map_err(Error::Panicked)
+                    .flatten()
                 }
                 Err(err) => Err(err.into()),
             };
+            *progress.lock() = None;
             readers.clear();
             if let Err(err) = result {
                 // A build that can't succeed, such as one on a full disk, costs as much as one that
@@ -145,6 +162,7 @@ pub(super) fn refresh(
     root: &IndexDir,
     validate: bool,
     stop: &watch::Receiver<()>,
+    progress: &Mutex<Option<u8>>,
 ) -> Result<(), Error> {
     let lock = LockOptions {
         create: true,
@@ -161,11 +179,12 @@ pub(super) fn refresh(
     Writer::configure(&conn)?;
     conn.busy_timeout(BUSY_TIMEOUT)?;
     let on_abort = root.retire_on_abort();
-    let result = update(&conn, root, validate, stop);
+    let result = update(&conn, root, validate, stop, progress);
     drop(on_abort);
     if result.is_err() && Commit::read(&conn)?.is_none_or(|published| published.through == 0) {
         // Nobody can use what a failed build leaves behind, and the disk may be full of it.
         root.retire(None);
+        conn.execute("DELETE FROM search_commit WHERE through_seq = 0", [])?;
     }
     result
 }
@@ -175,6 +194,7 @@ fn update(
     root: &IndexDir,
     validate: bool,
     stop: &watch::Receiver<()>,
+    progress: &Mutex<Option<u8>>,
 ) -> Result<(), Error> {
     let (generation, through, ready): (i64, i64, bool) = conn.query_row(
         "SELECT generation, (SELECT seq FROM thread_search_head), search_index_ready
@@ -196,7 +216,7 @@ fn update(
     });
     let (mut commit, index) = if let Some((published, held, index)) = current {
         // The daemon can exit after Tantivy commits and before SQLite does.
-        if held != published && !held.publish(conn)? {
+        if held.through != published.through && !held.publish(conn)? {
             return Ok(());
         }
         (held, index)
@@ -211,6 +231,7 @@ fn update(
             directory: Uuid::now_v7(),
             generation,
             through: 0,
+            reindexing: true,
         };
         let dir = commit.path(root);
         fs::create_dir(&dir)?;
@@ -228,17 +249,28 @@ fn update(
         (commit, index)
     };
     if commit.through < through {
+        // Report work within a commit, even for a database smaller than STEP.
+        let reindexing = commit.reindexing;
+        let report = |seq: i64| {
+            if reindexing {
+                let percent = seq.saturating_mul(100) / through;
+                *progress.lock() = Some(u8::try_from(percent.min(99)).unwrap_or(0));
+            }
+        };
+        report(commit.through);
         let mut writer = index.writer_with_num_threads::<TantivyDocument>(1, 32 * 1024 * 1024)?;
         while commit.through < through {
+            let end = through.min(commit.through + STEP);
             let next = Commit {
-                through: through.min(commit.through + STEP),
+                through: end,
+                reindexing: commit.reindexing && end < through,
                 ..commit.clone()
             };
             // Remove the old documents before adding any session that reuses their local id.
             if commit.through > 0 {
                 remove_documents(conn, &writer, commit.through, next.through)?;
             }
-            if !add_messages(conn, &writer, commit.through, next.through, stop)? {
+            if !add_messages(conn, &writer, commit.through, next.through, stop, report)? {
                 return Ok(());
             }
             add_sessions(conn, &writer, commit.through, next.through)?;
@@ -256,6 +288,7 @@ fn update(
             }
             commit = next;
         }
+        *progress.lock() = None;
         writer.wait_merging_threads()?;
     }
     root.retire(Some(&commit));
@@ -370,6 +403,7 @@ fn add_messages(
     mut after: i64,
     through: i64,
     stop: &watch::Receiver<()>,
+    report: impl Fn(i64),
 ) -> Result<bool, Error> {
     // Reading pins the WAL. Drop the cursor before decoding the bodies or waiting for
     // Tantivy, so the capture writer can checkpoint during a large import.
@@ -414,6 +448,7 @@ fn add_messages(
             doc.add_text(FIELDS.body, body);
             writer.add_document(doc)?;
         }
+        report(after);
     }
     Ok(true)
 }

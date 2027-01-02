@@ -60,9 +60,8 @@ const META_SCAN_CAP: usize = 2_000;
 /// Maximum partial-title sessions inspected for multi-term title boost.
 const PARTIAL_TITLE_CAP: usize = 250;
 
-/// Messages that a `SearchTerms::Typed` search decodes because the index doesn't cover them. The daemon indexes new messages within seconds, so only a search during a rebuild or a large
-/// import reaches this limit. It then finds the newest matches until the index is ready, because
-/// decoding every message would hold up the picker for seconds on each keystroke.
+/// Limit how many new messages a typed search decodes during a large import. Decoding every
+/// message would hold up the picker for seconds on each keystroke.
 const TYPED_DECODE_LIMIT: usize = 10_000;
 
 /// Base score for a full title match (matching `TITLE_WEIGHT = 5.0` vs single-hit body ~1.55).
@@ -320,7 +319,12 @@ impl Scan<'_> {
              WHERE changed > ? ORDER BY session DESC"
         })?;
         let mut changed = revisions.query_map([through], |row| row.get::<_, i64>(0))?;
-        let mut next = changed.next().transpose()?;
+        // During a rebuild, only search published rows. Walking the backlog stalls the picker.
+        let mut next = if self.index.reindexing {
+            None
+        } else {
+            changed.next().transpose()?
+        };
         let roles = if self.roles_clause.is_empty() {
             String::new()
         } else {
@@ -438,7 +442,7 @@ impl Scan<'_> {
             }
             Ok(true)
         };
-        if !visit("m.seq > ?", Value::Integer(through), true)? {
+        if !self.index.reindexing && !visit("m.seq > ?", Value::Integer(through), true)? {
             return Ok(());
         }
         let mut chunk = Vec::with_capacity(1024);
@@ -543,8 +547,11 @@ impl AiSessionDatabase {
         filter: &SessionFilter,
         limit: u32,
         detail_limit: Option<usize>,
+        allow_partial: bool,
     ) -> Result<Vec<SessionMatch>, DbError> {
-        let search = |index| Self::search_with(conn, index, terms, filter, limit, detail_limit);
+        let search = |index| {
+            Self::search_with(conn, index, terms, filter, limit, detail_limit, allow_partial)
+        };
         // Tantivy trusts its files between two checks by the daemon, and panics on some damage.
         let _on_abort = conn.path().map(|path| IndexDir::of(Path::new(path)).retire_on_abort());
         panic::catch_unwind(AssertUnwindSafe(|| search(Some(index)))).unwrap_or_else(|_| {
@@ -561,6 +568,7 @@ impl AiSessionDatabase {
         filter: &SessionFilter,
         limit: u32,
         detail_limit: Option<usize>,
+        allow_partial: bool,
     ) -> Result<Vec<SessionMatch>, DbError> {
         let now_ms = Self::millis(Timestamp::now());
         // Hold one read-only WAL snapshot across ranking and hydration so a concurrent daemon
@@ -580,9 +588,11 @@ impl AiSessionDatabase {
         };
 
         let query = QueryTerms::parse(terms);
+        let mut index = index.map(|index| index.snapshot(&tx)).transpose()?.unwrap_or_default();
+        index.reindexing &= allow_partial;
         let scan = Scan {
             conn: &tx,
-            index: index.map(|index| index.snapshot(&tx)).transpose()?.unwrap_or_default(),
+            index,
             sessions,
             query: &query,
             decoded: RefCell::default(),
@@ -605,8 +615,11 @@ impl AiSessionDatabase {
             SearchTerms::Typed(line) => QueryTerms::prefixes_last(line),
             SearchTerms::All(_) => false,
         };
-        let selective =
-            Self::try_selective_sessions(&tx, filter, &session_clause, &session_binds, has_prefix)?;
+        let selective = if scan.index.reindexing {
+            None
+        } else {
+            Self::try_selective_sessions(&tx, filter, &session_clause, &session_binds, has_prefix)?
+        };
 
         let mut ranked = match terms {
             SearchTerms::Any(raw_terms) => {
@@ -804,7 +817,8 @@ impl AiSessionDatabase {
                 };
                 let title_by_sid: HashMap<i64, bool> =
                     candidates.iter().map(|(sid, _, has_t)| (*sid, *has_t)).collect();
-                let small_candidates = candidates.len() <= 32
+                let small_candidates = !scan.index.reindexing
+                    && candidates.len() <= 32
                     && Self::count_msg_meta_for_sessions(
                         conn,
                         candidates.iter().map(|(sid, _, _)| *sid),

@@ -1452,7 +1452,7 @@ mod tests {
 
     #[rstest]
     #[case::idle(None, false)]
-    #[case::rebuilding(Some(Rebuilding { progress: (1, 10) }), true)]
+    #[case::rebuilding(Some(Rebuilding::Replay(1, 10)), true)]
     #[tokio::test]
     async fn without_a_sidecar_only_a_rebuild_may_bring_threads(
         #[case] rebuilding: Option<Rebuilding>,

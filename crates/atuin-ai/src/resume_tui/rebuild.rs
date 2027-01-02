@@ -21,23 +21,28 @@ const PROBE_TIMEOUT: Duration = Duration::from_millis(300);
 
 /// The daemon is rebuilding the threads index.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Rebuilding {
+pub enum Rebuilding {
     /// Records replayed, and roughly how many there are to replay.
-    pub progress: (u64, u64),
+    Replay(u64, u64),
+    /// Percentage of the search index rebuilt.
+    Reindexing(u8),
 }
 
 impl Rebuilding {
     /// The picker's status line while it lasts.
     #[must_use]
     pub fn status(&self) -> String {
-        let (replayed, pending) = self.progress;
-        if pending > 0 {
-            format!(
+        match self {
+            Self::Reindexing(percent) => {
+                format!("Reindexing threads ({percent}%); results may be incomplete.")
+            }
+            Self::Replay(_, 0) => {
+                "rebuilding the threads index; results may be incomplete".to_owned()
+            }
+            Self::Replay(replayed, pending) => format!(
                 "rebuilding the threads index: {replayed} of {pending} records; results may be \
                  incomplete"
-            )
-        } else {
-            "rebuilding the threads index; results may be incomplete".to_owned()
+            ),
         }
     }
 }
@@ -69,10 +74,12 @@ impl<S: Borrow<Settings> + Send + Sync> RebuildProbe for DaemonProbe<S> {
     async fn rebuilding(&self) -> Option<Rebuilding> {
         let probe = async {
             let mut client = AiClient::from_settings(self.settings.borrow()).await.ok()?;
-            client.rebuild_status().await.ok()?
+            match client.rebuild_status().await.ok()? {
+                Some((done, total)) => Some(Rebuilding::Replay(done, total)),
+                None => client.reindex_progress().map(Rebuilding::Reindexing),
+            }
         };
-        let progress = tokio::time::timeout(PROBE_TIMEOUT, probe).await.ok().flatten()?;
-        Some(Rebuilding { progress })
+        tokio::time::timeout(PROBE_TIMEOUT, probe).await.ok().flatten()
     }
 }
 
@@ -121,9 +128,7 @@ mod tests {
     }
 
     fn at(replayed: u64, pending: u64) -> Rebuilding {
-        Rebuilding {
-            progress: (replayed, pending),
-        }
+        Rebuilding::Replay(replayed, pending)
     }
 
     #[rstest]
@@ -146,6 +151,10 @@ mod tests {
         "rebuilding the threads index: 1200 of 5000 records; results may be incomplete"
     )]
     #[case::nothing_to_replay(at(0, 0), "rebuilding the threads index; results may be incomplete")]
+    #[case::reindexing(
+        Rebuilding::Reindexing(42),
+        "Reindexing threads (42%); results may be incomplete."
+    )]
     fn the_status_says_how_far_it_has_got(#[case] rebuilding: Rebuilding, #[case] want: &str) {
         assert_eq!(rebuilding.status(), want);
     }

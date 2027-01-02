@@ -84,6 +84,7 @@ impl AtuinThreadsSearchToolCall {
         // nobody asked.
         let strict =
             search(&mut client, terms.iter(), &scope, cwd_str.as_deref(), false, fetch).await?;
+        let reindexing = client.reindex_progress();
         // With a cwd filter, one unscoped strict search serves both that decision and the note.
         let unscoped = match cwd_str {
             Some(_) => Some(
@@ -127,6 +128,16 @@ impl AtuinThreadsSearchToolCall {
                 })
             }
             None => None,
+        };
+
+        let note = if let Some(percent) = reindexing.or(client.reindex_progress()) {
+            let warning = format!("Reindexing threads ({percent}%); results may be incomplete.");
+            Some(match note {
+                Some(note) => format!("{warning} {note}"),
+                None => warning,
+            })
+        } else {
+            note
         };
 
         if hits.is_empty() {
