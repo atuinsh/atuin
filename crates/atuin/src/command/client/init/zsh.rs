@@ -18,7 +18,7 @@ pub fn init_static(options: &StaticInitOptions<'_>) {
     if atuin_common::env::var("ATUIN_NOBIND").is_err() {
         const BIND_CTRL_R: &str = r"bindkey -M emacs '^r' atuin-search
 bindkey -M viins '^r' atuin-search-viins
-bindkey -M vicmd '/' atuin-search";
+bindkey -M vicmd '/' atuin-search-clear";
 
         const BIND_UP_ARROW: &str = r"bindkey -M emacs '^[[A' atuin-up-search
 bindkey -M vicmd '^[[A' atuin-up-search-vicmd

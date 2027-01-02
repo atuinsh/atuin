@@ -170,6 +170,13 @@ __atuin_tmux_popup_cleanup() {
 }
 
 __atuin_search_cmd() {
+    local __atuin_query="${BUFFER-}"
+    local __atuin_chain=""
+    if [[ ${1-} == --shell-clear-query ]]; then
+        __atuin_chain=$__atuin_query
+        __atuin_query=""
+        shift
+    fi
     local -a search_args=("$@")
 
     if __atuin_tmux_popup_check; then
@@ -178,8 +185,9 @@ __atuin_search_cmd() {
 
         trap '__atuin_tmux_popup_cleanup' EXIT HUP INT TERM
 
-        local escaped_query escaped_args
-        escaped_query=$(printf '%s' "$BUFFER" | sed "s/'/'\\\\''/g")
+        local escaped_query escaped_args escaped_chain
+        escaped_query=$(printf '%s' "$__atuin_query" | sed "s/'/'\\\\''/g")
+        escaped_chain=$(printf '%s' "$__atuin_chain" | sed "s/'/'\\\\''/g")
         escaped_args=""
         for arg in "${search_args[@]}"; do
             escaped_args+=" '$(printf '%s' "$arg" | sed "s/'/'\\\\''/g")'"
@@ -191,7 +199,7 @@ __atuin_search_cmd() {
         popup_width="${ATUIN_TMUX_POPUP_WIDTH:-80%}" # Keep default value anyways
         popup_height="${ATUIN_TMUX_POPUP_HEIGHT:-60%}"
         tmux display-popup -d "$cdir" -w "$popup_width" -h "$popup_height" -E -E -- \
-            sh -c "PATH='$PATH' ATUIN_SESSION='$ATUIN_SESSION' ATUIN_SHELL=zsh ATUIN_QUERY='$escaped_query' atuin search $escaped_args -i 2>'$result_file'"
+            sh -c "PATH='$PATH' ATUIN_SESSION='$ATUIN_SESSION' ATUIN_SHELL=zsh ATUIN_QUERY='$escaped_query' ATUIN_CHAIN='$escaped_chain' atuin search $escaped_args -i 2>'$result_file'"
 
         if [[ -f "$result_file" ]]; then
             cat "$result_file"
@@ -200,7 +208,7 @@ __atuin_search_cmd() {
         __atuin_tmux_popup_cleanup
         trap - EXIT HUP INT TERM
     else
-        ATUIN_SHELL=zsh ATUIN_QUERY=$BUFFER atuin search "${search_args[@]}" -i 3>&1 1>&2 2>&3 3>&-
+        ATUIN_SHELL=zsh ATUIN_QUERY="$__atuin_query" ATUIN_CHAIN="$__atuin_chain" atuin search "${search_args[@]}" -i 3>&1 1>&2 2>&3 3>&-
     fi
 }
 
@@ -241,6 +249,9 @@ _atuin_search_vicmd() {
 }
 _atuin_search_viins() {
     _atuin_search --keymap-mode=vim-insert
+}
+_atuin_search_clear() {
+    _atuin_search --shell-clear-query
 }
 
 _atuin_up_search() {
@@ -303,6 +314,7 @@ add-zsh-hook zshaddhistory _atuin_zshaddhistory
 zle -N atuin-search _atuin_search
 zle -N atuin-search-vicmd _atuin_search_vicmd
 zle -N atuin-search-viins _atuin_search_viins
+zle -N atuin-search-clear _atuin_search_clear
 zle -N atuin-up-search _atuin_up_search
 zle -N atuin-up-search-vicmd _atuin_up_search_vicmd
 zle -N atuin-up-search-viins _atuin_up_search_viins

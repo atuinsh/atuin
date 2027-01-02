@@ -18,7 +18,7 @@ mod x11;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use atuin_common::path::AbsPathBuf;
+use atuin_common::path::{AbsPathBuf, PathBufExt as _};
 use common::{FreshEnv, SESSION, marker, output, wait_until};
 use pty::PtyShell;
 use rstest::rstest;
@@ -51,6 +51,10 @@ fn find_in_search(pty: &PtyShell, marker: &str) {
 
 fn executed_line(screen: &str, marker: &str) -> bool {
     screen.lines().any(|l| l.trim() == marker)
+}
+
+fn shell_setup(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).joined("tests/shells").joined(name)
 }
 
 #[rstest]
@@ -142,6 +146,112 @@ fn empty_history_search_can_be_cancelled(#[files("tests/shells/*.toml")] setup: 
     pty.wait_for_prompt();
     assert!(!pty.screen().contains(": exit"), "search UI still visible after cancel");
     run_echo_marker(pty, &marker());
+}
+
+/// `/` in vi command mode starts the search with an empty query instead of
+/// copying the current line into the search field. Cancelling the search
+/// leaves the current line on the prompt.
+#[rstest]
+fn vi_command_search_starts_with_an_empty_query(
+    #[values("zsh-vi.toml", "bash-preexec.toml")] setup_name: &str,
+) {
+    let Some(shell) = Shell::start(&shell_setup(setup_name), None) else {
+        return;
+    };
+    let pty = &shell.pty;
+    if shell.config.shell == "bash" {
+        pty.send_line("set -o vi");
+    }
+
+    let marker = marker();
+    pty.send_str(&marker);
+    pty.wait_for(&format!("{PROMPT} {marker}"));
+    // Leave insert mode, then let the line editor settle before sending `/`:
+    // a terminal reads ESC followed immediately by another byte as a meta key.
+    pty.send(&[0x1b]);
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    pty.send(b"/");
+
+    pty.wait_for(": exit");
+    let screen = pty.screen();
+    let input = screen
+        .lines()
+        .find(|line| line.contains("GLOBAL"))
+        .unwrap_or_else(|| panic!("search input line missing from screen:\n{screen}"));
+    assert!(!input.contains(&marker), "vi-command `/` prefilled the query: {input:?}");
+
+    pty.send(&[0x1b]);
+    pty.wait_for_screen("search closed", |s| !s.contains(": exit"));
+    pty.wait_for_screen("current line restored", |s| {
+        s.lines().any(|line| line.contains(PROMPT) && line.contains(&marker))
+    });
+}
+
+/// The existing search widgets keep passing the current line to the search,
+/// so only the vi-command `/` widget starts with an empty query.
+#[rstest]
+fn search_widgets_still_pass_the_current_line(
+    #[values("zsh-vi.toml", "bash-preexec.toml")] setup_name: &str,
+) {
+    let Some(shell) = Shell::start(&shell_setup(setup_name), None) else {
+        return;
+    };
+    let pty = &shell.pty;
+
+    let marker = marker();
+    pty.send_str(&marker);
+    pty.wait_for(&format!("{PROMPT} {marker}"));
+    pty.send_ctrl_r();
+
+    pty.wait_for(": exit");
+    let screen = pty.screen();
+    let input = screen
+        .lines()
+        .find(|line| line.contains("GLOBAL"))
+        .unwrap_or_else(|| panic!("search input line missing from screen:\n{screen}"));
+    assert!(input.contains(&marker), "search widget did not pass the current line: {input:?}");
+
+    pty.send(&[0x03]);
+    pty.wait_for_screen("search closed", |s| !s.contains(": exit"));
+    pty.wait_for_screen("current line restored", |s| {
+        s.lines().any(|line| line.contains(PROMPT) && line.contains(&marker))
+    });
+}
+
+/// An empty vi-command search still keeps the prefix when command chaining is
+/// enabled: the search starts empty, but the selected command is chained onto
+/// the line that was on the prompt.
+#[rstest]
+fn vi_command_search_preserves_command_chain(
+    #[values("zsh-vi.toml", "bash-preexec.toml")] setup_name: &str,
+) {
+    let Some(shell) = Shell::start(&shell_setup(setup_name), Some("command_chaining = true\n"))
+    else {
+        return;
+    };
+    let (env, pty) = (&shell.env, &shell.pty);
+    if shell.config.shell == "bash" {
+        pty.send_line("set -o vi");
+    }
+
+    let marker = marker();
+    env.record(&format!("echo {marker}"), SESSION, env.home());
+    pty.send_str("false &&");
+    pty.wait_for(&format!("{PROMPT} false &&"));
+    pty.send(&[0x1b]);
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    pty.send(b"/");
+
+    pty.wait_for(": exit");
+    pty.send_str(&marker[marker.len() - 12..]);
+    pty.wait_for(&format!("echo {marker}"));
+    pty.send_enter();
+    pty.wait_for_screen("selected command chained after the prefix", |s| {
+        !s.contains(": exit")
+            && s.lines().any(|line| {
+                line.contains(PROMPT) && line.contains(&format!("false && echo {marker}"))
+            })
+    });
 }
 
 #[rstest]

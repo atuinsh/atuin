@@ -1926,11 +1926,36 @@ fn compute_popup_placement(
     (Rect::new(0, popup_y, popup_w, popup_h), scroll)
 }
 
+/// The initial search input, the original query used for command chaining,
+/// whether that original input was empty, and whether the query chains a
+/// command. `shell_query` is the shell's current line when a widget asks the
+/// search to start empty while still keeping the line for chaining and cancel.
+fn initial_query_state(
+    query: &[String],
+    shell_query: Option<&str>,
+    command_chaining: bool,
+) -> (String, String, bool, bool) {
+    let query_text = query.join(" ");
+    let original_query = shell_query.unwrap_or(&query_text).to_owned();
+    let is_command_chaining = command_chaining && {
+        let trimmed = original_query.trim_end();
+        trimmed.ends_with("&&") || trimmed.ends_with('|')
+    };
+    let search_input = if shell_query.is_some() || is_command_chaining {
+        String::new()
+    } else {
+        query_text.clone()
+    };
+    let original_input_empty = shell_query.map_or(query_text.is_empty(), str::is_empty);
+    (search_input, original_query, original_input_empty, is_command_chaining)
+}
+
 // for now, it works. But it'd be great if it were more easily readable, and
 // modular. I'd like to add some more stats and stuff at some point
 #[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
 pub async fn history(
     query: &[String],
+    shell_query: Option<&str>,
     settings: &Arc<Settings>,
     mut db: Sqlite,
     history_store: &HistoryStore,
@@ -2037,22 +2062,8 @@ pub async fn history(
         },
     })?;
 
-    let original_query = query.join(" ");
-
-    // Check if this is a command chaining scenario
-    let is_command_chaining = if settings.command_chaining {
-        let trimmed = original_query.trim_end();
-        trimmed.ends_with("&&") || trimmed.ends_with('|')
-    } else {
-        false
-    };
-
-    // For command chaining, start with empty input to allow searching for new commands
-    let search_input = if is_command_chaining {
-        String::new()
-    } else {
-        original_query.clone()
-    };
+    let (search_input, original_query, original_input_empty, is_command_chaining) =
+        initial_query_state(query, shell_query, settings.command_chaining);
 
     let mut input = Cursor::from(search_input);
     // Put the cursor at the end of the query by default
@@ -2117,7 +2128,7 @@ pub async fn history(
         },
         prefix: false,
         pending_vim_key: None,
-        original_input_empty: original_query.is_empty(),
+        original_input_empty,
         shell_up_key_binding: settings.shell_up_key_binding,
         messages: held.take(),
     };
@@ -2559,7 +2570,7 @@ mod tests {
 
     use super::{
         Compactness, InputAction, InspectingState, InspectorView, KeymapSet, SearchModeState,
-        State, cd_command, selection_output,
+        State, cd_command, initial_query_state, selection_output,
     };
     use crate::command::client::search::engines::{self, SearchState};
     use crate::command::client::search::history_list::ListState;
@@ -3388,6 +3399,30 @@ mod tests {
             selection_output(entry, cd, accept, chain, &Shell::Bash),
             expected.replacen('/', &on_host("/"), 1)
         );
+    }
+
+    #[rstest]
+    #[case::normal(&["foo".to_owned()], None, true, "foo", "foo", false, false)]
+    #[case::normal_chain(&["make".to_owned(), "&&".to_owned()], None, true, "", "make &&", false, true)]
+    #[case::clear(&[], Some("pwd"), true, "", "pwd", false, false)]
+    #[case::clear_chain(&[], Some("make &&"), true, "", "make &&", false, true)]
+    #[case::clear_chain_disabled(&[], Some("make &&"), false, "", "make &&", false, false)]
+    #[case::clear_empty(&[], None, true, "", "", true, false)]
+    fn initial_query_state_cases(
+        #[case] query: &[String],
+        #[case] shell_query: Option<&str>,
+        #[case] command_chaining: bool,
+        #[case] expected_input: &str,
+        #[case] expected_original: &str,
+        #[case] expected_empty: bool,
+        #[case] expected_chaining: bool,
+    ) {
+        let (input, original, empty, chaining) =
+            initial_query_state(query, shell_query, command_chaining);
+        assert_eq!(input, expected_input);
+        assert_eq!(original, expected_original);
+        assert_eq!(empty, expected_empty);
+        assert_eq!(chaining, expected_chaining);
     }
 
     #[rstest]

@@ -168,6 +168,12 @@ used in combination with the config
 [`keymap_mode`](config.md#keymap_mode)
 (`atuin >= 18.0`) to start the Atuin search in respective keymap modes.
 
+`atuin-search-clear` runs the search with an empty query instead of the text
+currently on the prompt.  The default `/` binding in vi command mode uses it;
+the current line is still kept for `command_chaining` and is restored if the
+search is cancelled.  Users who want `/` to keep passing the current line can
+bind `atuin-search` instead.
+
 ## bash
 
 Atuin (`>= 18.10.0`) provides a shell function `atuin-bind` to set up
@@ -189,6 +195,7 @@ commands and any arbitrary shell command:
 | `atuin-search-emacs`    | Standard search with the `emacs` keymap mode                                        |
 | `atuin-search-viins`    | Standard search with the `vim-insert` keymap mode                                   |
 | `atuin-search-vicmd`    | Standard search with the `vim-normal` keymap mode                                   |
+| `atuin-search-clear`    | Standard search with an empty query instead of the current line                     |
 | `atuin-up-search`       | Search command for <kbd>up</kbd> or similar keys                                    |
 | `atuin-up-search-emacs` | Search command for <kbd>up</kbd> or similar keys, with the `emacs` keymap mode      |
 | `atuin-up-search-viins` | Search command for <kbd>up</kbd> or similar keys, with the `vim-insert` keymap mode |
