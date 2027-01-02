@@ -54,3 +54,77 @@ pub fn init_static(options: &StaticInitOptions<'_>) {
         panic!("failed printing to stdout: {e}");
     }
 }
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::process::Command;
+
+    use rstest::rstest;
+
+    use super::*;
+
+    fn tmux_disabled() -> Tmux {
+        Tmux {
+            enabled: false,
+            width: "80%".to_owned(),
+            height: "60%".to_owned(),
+        }
+    }
+
+    fn run_bash_init(args: &[&str], prelude: &str, epilogue: &str) -> std::process::Output {
+        let mut script = Vec::new();
+        let tmux = tmux_disabled();
+        let options = StaticInitOptions {
+            enable_up_arrow: true,
+            enable_ctrl_r: true,
+            enable_ai_resume: true,
+            tmux: &tmux,
+        };
+        write_static_init(&mut script, &options).unwrap();
+        let init_script = String::from_utf8(script).unwrap();
+
+        let wrapper = format!(
+            "atuin() {{ if [[ \"$1\" == uuid ]]; then echo test-uuid; fi; \
+             }}\n{prelude}\n{init_script}\n{epilogue}\n"
+        );
+
+        Command::new("bash")
+            .args(args)
+            .env("ATUIN_NO_BUILTIN_PREEXEC", "1")
+            .arg(&wrapper)
+            .output()
+            .expect("failed to run bash")
+    }
+
+    #[rstest]
+    #[case::noediting(&["--noediting", "--norc", "--noprofile", "-ic"], "")]
+    #[case::line_editing_disabled(&["--norc", "--noprofile", "-ic"], "set +o emacs +o vi")]
+    fn skips_bindings_when_line_editing_disabled(#[case] args: &[&str], #[case] prelude: &str) {
+        let output = run_bash_init(
+            args,
+            prelude,
+            "printf 'init=%s pre_bind=%s\\n' \"${__atuin_initialized-unset}\" \
+             \"${__atuin_pre_bind_done-unset}\"",
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "stderr: {stderr}");
+        assert!(!stderr.contains("bind:"), "unexpected bind warning on stderr: {stderr}");
+        assert!(stdout.contains("init=true pre_bind=unset"), "stdout: {stdout}");
+    }
+
+    #[test]
+    fn binds_keys_when_line_editing_enabled() {
+        let output = run_bash_init(
+            &["--norc", "--noprofile", "-ic"],
+            "set -o emacs",
+            "printf 'pre_bind=%s\\n' \"${__atuin_pre_bind_done-unset}\"; bind -m emacs -s",
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "stderr: {stderr}");
+        assert!(!stderr.contains("bind:"), "unexpected bind warning on stderr: {stderr}");
+        assert!(stdout.contains("pre_bind=true"), "stdout: {stdout}");
+        assert!(stdout.contains("\\C-r"), "stdout: {stdout}");
+    }
+}
