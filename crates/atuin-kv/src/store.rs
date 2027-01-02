@@ -139,9 +139,7 @@ impl KvStore {
                 }
             };
 
-            let uniq_id = format!("{}.{}", kv.namespace, kv.key);
-
-            if visited.insert(uniq_id) {
+            if visited.insert((kv.namespace.clone(), kv.key.clone())) {
                 match kv.value {
                     Some(value) => {
                         self.kv_db
@@ -163,7 +161,7 @@ impl KvStore {
         // this should never happen in practice since the cache is always built from the tagged list,
         // but just in case because ** S O F T W A R E **
         for kv in cached {
-            if !visited.contains(&format!("{}.{}", kv.namespace, kv.key)) {
+            if !visited.contains(&(kv.namespace.clone(), kv.key.clone())) {
                 self.kv_db.delete(kv.namespace.as_str(), kv.key.as_str()).await?;
             }
         }
@@ -220,5 +218,21 @@ mod tests {
         assert_eq!(records.len(), 2);
 
         Ok(())
+    }
+
+    /// A rebuild keeps both entries when their namespaces and keys read the same joined by a dot.
+    #[rstest]
+    #[tokio::test]
+    async fn rebuild_keeps_dotted_namespaces_and_keys_apart(#[future(awt)] store: KvStore) {
+        store.set("a.b", "c", "first").await.unwrap();
+        store.set("a", "b.c", "second").await.unwrap();
+
+        // Another machine has the synced records and an empty KV database.
+        let kv_db = Database::in_memory(std::time::Duration::from_secs(1)).await.unwrap();
+        let other = KvStore { kv_db, ..store };
+        other.build().await.unwrap();
+
+        assert_eq!(other.get("a.b", "c").await.unwrap().as_deref(), Some("first"));
+        assert_eq!(other.get("a", "b.c").await.unwrap().as_deref(), Some("second"));
     }
 }
