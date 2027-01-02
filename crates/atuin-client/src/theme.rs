@@ -33,6 +33,55 @@ pub enum Meaning {
     SyntaxVariable,
     SyntaxOperator,
     SyntaxComment,
+    Selection,
+}
+
+/// A foreground color string or a style with optional foreground and background colors.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum ThemeStyleConfig {
+    Foreground(String),
+    Style {
+        foreground: Option<String>,
+        background: Option<String>,
+    },
+}
+
+impl ThemeStyleConfig {
+    fn apply(&self, meaning: Meaning, mut style: ContentStyle) -> ContentStyle {
+        let (foreground, background) = match self {
+            Self::Foreground(color) => {
+                style = ContentStyle {
+                    background_color: style.background_color,
+                    ..ContentStyle::default()
+                };
+                (Some(color), None)
+            }
+            Self::Style {
+                foreground,
+                background,
+            } => (foreground.as_ref(), background.as_ref()),
+        };
+        let parse = |color: &str| {
+            from_string(color)
+                .map_err(|err| {
+                    userio::log::warn!(
+                        "theme-color-invalid",
+                        name = meaning.to_string(),
+                        color = color,
+                        error = err
+                    );
+                })
+                .ok()
+        };
+        if let Some(color) = foreground {
+            style.foreground_color = parse(color);
+        }
+        if let Some(color) = background {
+            style.background_color = parse(color);
+        }
+        style
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -41,7 +90,7 @@ pub struct ThemeConfig {
     pub theme: ThemeDefinitionConfigBlock,
 
     // Colors
-    pub colors: HashMap<Meaning, String>,
+    pub colors: HashMap<Meaning, ThemeStyleConfig>,
 }
 
 impl ThemeConfig {
@@ -61,8 +110,7 @@ pub struct ThemeDefinitionConfigBlock {
 
 use crossterm::style::{Attribute, Attributes, Color, ContentStyle};
 
-// For now, a theme is loaded as a mapping of meanings to colors, but it may be desirable to
-// expand that in the future to general styles, so we populate a Meaning->ContentStyle hashmap.
+// Both legacy color strings and style tables become terminal styles.
 pub struct Theme {
     pub name: String,
     pub parent: Option<String>,
@@ -129,31 +177,43 @@ impl Theme {
         self.styles[self.closest_meaning(&meaning)]
     }
 
+    /// Background for the selected history row, if the theme defines or inherits one.
+    #[must_use]
+    pub fn selection_background(&self) -> Option<Color> {
+        self.styles.get(&Meaning::Selection).and_then(|style| style.background_color)
+    }
+
     /// Builds a theme from color names over the styles of `parent`.
     ///
-    /// A color name that does not parse is logged and left unstyled, so that one bad color does
-    /// not stop the theme from loading.
+    /// An invalid foreground color is logged and cleared without changing the inherited background.
     #[must_use]
     pub fn from_foreground_colors(
         name: String,
         parent: Option<&Self>,
         foreground_colors: &HashMap<Meaning, String>,
     ) -> Self {
-        let styles: HashMap<Meaning, ContentStyle> = foreground_colors
+        let colors = foreground_colors
             .iter()
-            .map(|(name, color)| {
-                (
-                    *name,
-                    StyleFactory::from_fg_string(color).unwrap_or_else(|err| {
-                        userio::log::warn!(
-                            "theme-color-invalid",
-                            name = name.to_string(),
-                            color = color,
-                            error = err
-                        );
-                        ContentStyle::default()
-                    }),
-                )
+            .map(|(meaning, color)| (*meaning, ThemeStyleConfig::Foreground(color.clone())))
+            .collect();
+        Self::from_colors(name, parent, &colors)
+    }
+
+    fn from_colors(
+        name: String,
+        parent: Option<&Self>,
+        colors: &HashMap<Meaning, ThemeStyleConfig>,
+    ) -> Self {
+        let inherited = parent.unwrap_or(&DEFAULT_THEME);
+        let styles = colors
+            .iter()
+            .map(|(meaning, color)| {
+                let style = inherited
+                    .styles
+                    .get(inherited.closest_meaning(meaning))
+                    .copied()
+                    .unwrap_or_default();
+                (*meaning, color.apply(*meaning, style))
             })
             .collect();
         Self::from_map(name, parent, &styles)
@@ -166,16 +226,8 @@ impl Theme {
         parent: Option<&Self>,
         overrides: &HashMap<Meaning, ContentStyle>,
     ) -> Self {
-        let styles = match parent {
-            Some(theme) => Box::new(theme.styles.clone()),
-            None => Box::new(DEFAULT_THEME.styles.clone()),
-        }
-        .iter()
-        .map(|(name, color)| match overrides.get(name) {
-            Some(value) => (*name, *value),
-            None => (*name, *color),
-        })
-        .collect();
+        let mut styles = parent.unwrap_or(&DEFAULT_THEME).styles.clone();
+        styles.extend(overrides);
         Self::new(name, parent.map(|p| p.name.clone()), styles)
     }
 }
@@ -188,22 +240,14 @@ fn from_string(name: &str) -> Result<Color, String> {
     let first_char = name.chars().next().unwrap();
     match first_char {
         '#' => {
+            const INVALID_HEX: &str = "Could not parse 3 hex values from string";
             let hexcode = &name[1..];
-            let vec: Vec<u8> = hexcode
-                .chars()
-                .collect::<Vec<char>>()
-                .chunks(2)
-                .map(|pair| u8::from_str_radix(pair.iter().collect::<String>().as_str(), 16))
-                .filter_map(|n| n.ok())
-                .collect();
-            if vec.len() != 3 {
-                return Err("Could not parse 3 hex values from string".into());
+            if hexcode.len() != 6 || !hexcode.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                return Err(INVALID_HEX.into());
             }
-            Ok(Color::Rgb {
-                r: vec[0],
-                g: vec[1],
-                b: vec[2],
-            })
+            let rgb = u32::from_str_radix(hexcode, 16).map_err(|_| INVALID_HEX)?;
+            let [_, r, g, b] = rgb.to_be_bytes();
+            Ok(Color::Rgb { r, g, b })
         }
         '@' => {
             // For full flexibility, we need to use serde_json, given
@@ -271,6 +315,7 @@ static MEANING_FALLBACKS: LazyLock<HashMap<Meaning, Meaning>> = LazyLock::new(||
         (Meaning::Annotation, Meaning::AlertInfo),
         (Meaning::Title, Meaning::Important),
         (Meaning::SyntaxComment, Meaning::Annotation),
+        (Meaning::Selection, Meaning::Base),
     ])
 });
 
@@ -293,6 +338,7 @@ static DEFAULT_THEME: LazyLock<Theme> = LazyLock::new(|| {
             ),
             (Meaning::Muted, StyleFactory::from_fg_color(Color::Grey)),
             (Meaning::Base, ContentStyle::default()),
+            (Meaning::Selection, ContentStyle::default()),
             // Syntax highlighting uses ANSI palette colors, so they follow
             // the user's terminal color scheme out of the box.
             (Meaning::SyntaxCommand, StyleFactory::from_fg_color(Color::Green)),
@@ -473,8 +519,7 @@ impl ThemeManager {
         };
 
         for (key, config) in chain.into_iter().rev() {
-            let theme =
-                Theme::from_foreground_colors(config.theme.name, self.get(&base), &config.colors);
+            let theme = Theme::from_colors(config.theme.name, self.get(&base), &config.colors);
             self.loaded_themes.insert(key.clone(), theme);
             base = key;
         }
@@ -533,6 +578,162 @@ mod theme_tests {
 
     fn theme_config(toml: &str) -> Config {
         Config::builder().add_source(ConfigFile::from_str(toml, FileFormat::Toml)).build().unwrap()
+    }
+
+    #[rstest]
+    #[case::legacy("\"red\"", Some(Color::Rgb { r: 255, g: 0, b: 0 }), None)]
+    #[case::foreground("{ foreground = \"red\" }", Some(Color::Rgb { r: 255, g: 0, b: 0 }), None)]
+    #[case::background("{ background = \"#363a4f\" }", None, Some(Color::Rgb { r: 54, g: 58, b: 79 }))]
+    #[case::both("{ foreground = \"red\", background = \"@dark_grey\" }", Some(Color::Rgb { r: 255, g: 0, b: 0 }), Some(Color::DarkGrey))]
+    fn loads_color_strings_and_style_tables(
+        mut manager: ThemeManager,
+        #[case] value: &str,
+        #[case] foreground: Option<Color>,
+        #[case] background: Option<Color>,
+    ) {
+        let config =
+            theme_config(&format!("[theme]\nname = \"styled\"\n[colors]\nBase = {value}\n"));
+        let theme = manager.load_theme_from_config("styled", config).unwrap();
+        let style = theme.as_style(Meaning::Base);
+        assert_eq!(style.foreground_color, foreground);
+        assert_eq!(style.background_color, background);
+        assert_eq!(theme.selection_background(), None);
+    }
+
+    #[rstest]
+    #[case::unset("", None)]
+    #[case::foreground_only("Selection = \"red\"", None)]
+    #[case::background("Selection = { background = \"#363a4f\" }", Some(Color::Rgb { r: 54, g: 58, b: 79 }))]
+    #[case::reset("Selection = { background = \"@reset\" }", Some(Color::Reset))]
+    fn selection_background_is_optional(
+        mut manager: ThemeManager,
+        #[case] selection: &str,
+        #[case] expected: Option<Color>,
+    ) {
+        let config =
+            theme_config(&format!("[theme]\nname = \"selection\"\n[colors]\n{selection}\n"));
+        let theme = manager.load_theme_from_config("selection", config).unwrap();
+        assert_eq!(theme.selection_background(), expected);
+    }
+
+    #[rstest]
+    #[case::inherit("", Some(Color::DarkBlue))]
+    #[case::foreground_override("Selection = \"red\"", Some(Color::DarkBlue))]
+    #[case::background_override(
+        "Selection = { background = \"@dark_green\" }",
+        Some(Color::DarkGreen)
+    )]
+    #[case::reset("Selection = { background = \"@reset\" }", Some(Color::Reset))]
+    fn inherits_selection_background_from_theme_files(
+        themes_dir: ThemesDir,
+        #[case] selection: &str,
+        #[case] expected: Option<Color>,
+    ) {
+        themes_dir.write(
+            "parent",
+            "[theme]\nname = \"parent\"\n[colors]\nSelection = { background = \"@dark_blue\" \
+             }\nBase = \"red\"\n",
+        );
+        themes_dir.write(
+            "child",
+            &format!("[theme]\nname = \"child\"\nparent = \"parent\"\n[colors]\n{selection}\n"),
+        );
+        let mut manager = ThemeManager::default();
+        let theme = manager.load_theme("child");
+        assert_eq!(theme.selection_background(), expected);
+        assert_eq!(theme.get_base().foreground_color, from_string("red").ok());
+    }
+
+    #[rstest]
+    fn background_override_preserves_inherited_foreground(mut manager: ThemeManager) {
+        let config = theme_config(
+            "[theme]\nname = \"background\"\n[colors]\nAlertError = { background = \"@dark_blue\" \
+             }\n",
+        );
+        let theme = manager.load_theme_from_config("background", config).unwrap();
+        let style = theme.as_style(Meaning::AlertError);
+        assert_eq!(style.foreground_color, Some(Color::DarkRed));
+        assert_eq!(style.background_color, Some(Color::DarkBlue));
+    }
+
+    #[rstest]
+    fn background_style_keeps_a_meanings_fallback_foreground(mut manager: ThemeManager) {
+        let config = theme_config(
+            "[theme]\nname = \"title-background\"\n[colors]\nTitle = { background = \
+             \"@dark_blue\" }\n",
+        );
+        let theme = manager.load_theme_from_config("title-background", config).unwrap();
+        let style = theme.as_style(Meaning::Title);
+        assert_eq!(style.foreground_color, Some(Color::White));
+        assert_eq!(style.background_color, Some(Color::DarkBlue));
+        assert!(style.attributes.has(Attribute::Bold));
+    }
+
+    #[rstest]
+    #[case::valid("red", from_string("red").ok())]
+    #[case::invalid("not-a-color", None)]
+    fn legacy_foreground_override_keeps_its_original_attributes(
+        mut manager: ThemeManager,
+        #[case] color: &str,
+        #[case] expected: Option<Color>,
+    ) {
+        let config = theme_config(&format!(
+            "[theme]\nname = \"legacy\"\n[colors]\nImportant = \"{color}\"\n"
+        ));
+        let theme = manager.load_theme_from_config("legacy", config).unwrap();
+        let style = theme.as_style(Meaning::Important);
+        assert_eq!(style.foreground_color, expected);
+        assert_eq!(style.attributes, Attributes::default());
+    }
+
+    #[rstest]
+    #[case::misspelled("{ backgound = \"red\" }")]
+    #[case::unexpected("{ background = \"red\", blink = true }")]
+    fn rejects_unknown_style_fields(mut manager: ThemeManager, #[case] value: &str) {
+        let config = theme_config(&format!(
+            "[theme]\nname = \"bad-field\"\n[colors]\nSelection = {value}\n"
+        ));
+        assert!(manager.load_theme_from_config("bad-field", config).is_err());
+    }
+
+    #[rstest]
+    fn foreground_colors_accept_a_partial_parent_theme() {
+        let parent = Theme::new("partial".to_owned(), None, HashMap::new());
+        let theme = Theme::from_foreground_colors(
+            "child".to_owned(),
+            Some(&parent),
+            &HashMap::from([(Meaning::AlertWarn, "red".to_owned())]),
+        );
+        assert_eq!(theme.as_style(Meaning::AlertWarn).foreground_color, from_string("red").ok());
+    }
+
+    #[rstest]
+    #[case::invalid_background("background = \"not-a-color\"", None, None)]
+    #[case::bad_background_good_foreground(
+        "foreground = \"@dark_green\", background = \"#12345\"",
+        Some(Color::DarkGreen),
+        None
+    )]
+    #[case::bad_foreground_good_background(
+        "foreground = \"not-a-color\", background = \"@dark_blue\"",
+        None,
+        Some(Color::DarkBlue)
+    )]
+    fn logs_invalid_style_colors_without_losing_valid_components(
+        mut manager: ThemeManager,
+        #[case] style: &str,
+        #[case] foreground: Option<Color>,
+        #[case] background: Option<Color>,
+    ) {
+        let logs = capture_logs();
+        let config = theme_config(&format!(
+            "[theme]\nname = \"invalid\"\n[colors]\nSelection = {{ {style} }}\n"
+        ));
+        let theme = manager.load_theme_from_config("invalid", config).unwrap();
+        let style = theme.as_style(Meaning::Selection);
+        assert_eq!(style.foreground_color, foreground);
+        assert_eq!(style.background_color, background);
+        assert_eq!(logs.get().len(), 1);
     }
 
     const XINETIC_WARNING: &str = "tried to load string as a color unsuccessfully: \
@@ -656,7 +857,10 @@ mod theme_tests {
         );
         let title_theme = manager.load_theme_from_config("title_theme", title_config).unwrap();
 
-        assert_eq!(title_theme.as_style(Meaning::Title).foreground_color, Some(Color::White));
+        assert_eq!(
+            title_theme.as_style(Meaning::Title).foreground_color,
+            from_string("white").ok()
+        );
     }
 
     #[rstest]
@@ -791,6 +995,8 @@ mod theme_tests {
     #[case::not_in_palette_digits("123456", "No such color in palette")]
     #[case::hex_too_short("#1122", "Could not parse 3 hex values from string")]
     #[case::hex_too_long("#ffaa112", "Could not parse 3 hex values from string")]
+    #[case::hex_missing_digit("#12345", "Could not parse 3 hex values from string")]
+    #[case::hex_invalid_pair("#ffxx1122", "Could not parse 3 hex values from string")]
     #[case::hex_not_hex("#brown", "Could not parse 3 hex values from string")]
     fn rejects_color_string(#[case] input: &str, #[case] expected_err: &str) {
         assert_eq!(from_string(input), Err(expected_err.into()));
