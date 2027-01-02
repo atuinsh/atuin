@@ -13,13 +13,14 @@ use atuin_domain::record::{
 };
 use easy_cast::Conv;
 use eyre::{Result, bail, eyre};
-use futures::{Stream, StreamExt, future, stream};
+use futures::{Stream, StreamExt, stream};
 use indicatif::{ProgressBar, ProgressState, ProgressStyle};
 use tracing::instrument;
 use tracing_futures::Instrument;
 
 use super::{History, HistoryId, Version};
 use crate::database::{DeletedLiveRows, Sqlite, query_context};
+use crate::record::decode::decode_parallel;
 use crate::record::sqlite_store::SqliteStore;
 use crate::settings::Settings;
 
@@ -124,10 +125,19 @@ impl HistoryRecord {
             }
         }
     }
+
+    /// Decrypt `record` with `key`, and deserialize it.
+    fn decode(record: &Record<paseto_v4::EncryptedData>, key: &paseto_v4::Key) -> Result<Self> {
+        let version = &record.version;
+        if Version::from_name(version.as_str()).is_none() {
+            bail!("unknown history version {version:?}");
+        }
+        Self::deserialize(&record.decrypt(key)?.data, version.as_str())
+    }
 }
 
-/// How many entries `incremental_build` holds in memory, and the most it puts into a single
-/// `save_bulk`/`delete_rows` transaction.
+/// The most entries that `incremental_build` puts into a single `save_bulk`/`delete_rows`
+/// transaction. `incremental_build` holds at most one such chunk and one [`READ_PAGE`] in memory.
 const BUILD_BATCH_SIZE: NonZeroUsize = NonZeroUsize::new(5000).unwrap();
 
 /// Records appended to the store per transaction by [`HistoryStore::push_records`]. Each chunk is
@@ -171,10 +181,8 @@ async fn encrypt_records(
     Ok(encrypted)
 }
 
-/// How many records `incremental_build` decodes concurrently. Decoding is read-then-decrypt per
-/// record; overlapping the reads keeps the record store's pool busy without unbounded fan-out.
-/// Kept under the store's connection pool size so decodes don't starve other readers.
-const DECODE_CONCURRENCY: usize = 4;
+/// How many records `incremental_build` reads from the record store with one query.
+const READ_PAGE: usize = 1000;
 
 /// A chunk of records to apply to the history database. [`HistoryStore::incremental_build`] yields
 /// these chunks.
@@ -376,23 +384,12 @@ impl HistoryStore {
         let mut skipped = 0;
 
         for record in records {
-            let id = record.id;
-            let version = record.version.clone();
-
             // A record we can't decrypt or decode must not block the rest of the store -
             // skip it, and load everything else.
-            let hist =
-                match Version::from_name(version.as_str()) {
-                    Some(_) => record.decrypt(&self.encryption_key).map_err(Into::into).and_then(
-                        |decrypted| HistoryRecord::deserialize(&decrypted.data, version.as_str()),
-                    ),
-                    None => Err(eyre!("unknown history version {version:?}")),
-                };
-
-            match hist {
+            match HistoryRecord::decode(&record, &self.encryption_key) {
                 Ok(hist) => ret.push(hist),
                 Err(e) => {
-                    warn!("failed to decode history record {}, skipping: {e}", id.0);
+                    warn!("failed to decode history record {}, skipping: {e}", record.id.0);
                     skipped += 1;
                 }
             }
@@ -462,12 +459,11 @@ impl HistoryStore {
         database: &'a Sqlite,
         ids: &'a [RecordId],
     ) -> impl Stream<Item = BuildChunk<'a>> + 'a {
-        // Group the concurrent per-record decodes under one span so the whole
-        // decode fan-out shows as a single unit (each `decode` nests under it).
-        let records = stream::iter(ids)
-            .map(move |id| async move { self.decode(*id).await })
-            .buffered(DECODE_CONCURRENCY)
-            .filter_map(future::ready)
+        // Group the pages under one span so the whole decode shows as a single unit (each
+        // `decode_page` nests under it).
+        let records = stream::iter(ids.chunks(READ_PAGE))
+            .then(move |page| self.decode_page(page))
+            .flat_map(stream::iter)
             .boxed()
             .instrument(tracing::trace_span!("decode_records", count = ids.len()));
 
@@ -503,34 +499,43 @@ impl HistoryStore {
         )
     }
 
-    /// Read a record and decode it, or `None` if it is missing, not history, or undecodable.
-    #[instrument(level = "trace", skip_all, fields(host = ?self.host_id, id = ?id))]
-    async fn decode(&self, id: RecordId) -> Option<HistoryRecord> {
-        let record = self.store.get(id).await.ok()?;
-
-        if record.tag != RecordTag::History {
-            return None;
-        }
-
-        let version = record.version.clone();
-
-        // Skip records we can't decrypt or decode, rather than failing the entire build.
-        let record = match Version::from_name(version.as_str()) {
-            Some(_) => {
-                record.decrypt(&self.encryption_key).map_err(Into::into).and_then(|decrypted| {
-                    HistoryRecord::deserialize(&decrypted.data, version.as_str())
-                })
+    /// Read and decode the records of `ids`, in the order of `ids`.
+    ///
+    /// Records that are missing, aren't history, or can't be decoded are skipped.
+    #[instrument(level = "trace", skip_all, fields(host = ?self.host_id, count = ids.len()))]
+    async fn decode_page(&self, ids: &[RecordId]) -> Vec<HistoryRecord> {
+        let records = match self.store.get_many_tagged(ids, &RecordTag::History).await {
+            Ok(records) => records,
+            // One unreadable row fails the query for the whole page. The next sync won't return
+            // these ids again, so a record that is skipped here stays out of the history database
+            // until a full rebuild.
+            Err(e) => {
+                warn!("failed to read a page of history records, reading each alone: {e}");
+                let mut records = Vec::with_capacity(ids.len());
+                for id in ids {
+                    // `get` logs the error.
+                    if let Ok(record) = self.store.get(*id).await
+                        && record.tag == RecordTag::History
+                    {
+                        records.push(record);
+                    }
+                }
+                records
             }
-            None => Err(eyre!("unknown history version {version:?}")),
         };
 
-        match record {
-            Ok(record) => Some(record),
-            Err(e) => {
-                warn!("failed to decode history record {}, skipping: {e}", id.0);
-                None
-            }
-        }
+        let key = self.encryption_key.clone();
+        decode_parallel(records, move |record| (record.id, HistoryRecord::decode(&record, &key)))
+            .await
+            .into_iter()
+            .filter_map(|(id, decoded)| {
+                decoded
+                    .inspect_err(|e| {
+                        warn!("failed to decode history record {}, skipping: {e}", id.0);
+                    })
+                    .ok()
+            })
+            .collect()
     }
 
     /// Apply records to the history database. Each chunk of [`Self::incremental_build`] is
@@ -622,15 +627,22 @@ impl HistoryStore {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
+    use atuin_common::db;
+    use atuin_common::test_utils::capture_logs;
     use atuin_domain::record::{
-        CmdOrigin, DecryptedData, Host, HostId, Record, RecordSeriesKey, RecordTag, RecordVersion,
+        CmdOrigin, DecryptedData, Host, HostId, Record, RecordId, RecordSeriesKey, RecordTag,
+        RecordVersion,
     };
     use easy_cast::Conv;
-    use futures::StreamExt;
+    use futures::{StreamExt, stream};
+    use itertools::Itertools as _;
     use jiff::SignedDuration;
+    use proptest::prelude::*;
     use rstest::*;
 
-    use super::{BUILD_BATCH_SIZE, History};
+    use super::{BUILD_BATCH_SIZE, History, READ_PAGE};
     use crate::database::{Context, Sqlite};
     use crate::history::Version;
     use crate::history::store::{BuildChunk, HistoryRecord, HistoryStore};
@@ -861,6 +873,122 @@ mod tests {
         let missing = atuin_domain::record::RecordId(atuin_common::utils::uuid_v7());
         let created = apply(&history_store, &db, &[missing, good, corrupt_id]).await.unwrap();
         assert_eq!(created, [vec![history]]);
+    }
+
+    /// An id that a build skips.
+    enum Skipped {
+        Missing,
+        /// Its record is encrypted with another key.
+        Undecodable,
+        NotHistory,
+    }
+
+    impl Skipped {
+        /// Store the record that the id belongs to, if any, at `idx`.
+        async fn push(self, store: &SqliteStore, host_id: HostId, idx: usize) -> RecordId {
+            let (tag, key) = match self {
+                Self::Missing => return RecordId(atuin_common::utils::uuid_v7()),
+                Self::Undecodable => (RecordTag::History, [1u8; 32]),
+                Self::NotHistory => (RecordTag::Kv, [0u8; 32]),
+            };
+            let record = Record::builder()
+                .host(Host::new(host_id))
+                .version(RecordVersion::from(Version::LATEST.name()))
+                .tag(tag)
+                .idx(u64::conv(idx))
+                .data(HistoryRecord::Create(history_n(idx)).serialize().unwrap())
+                .build();
+            store.push(&record.encrypt(&key.into())).await.unwrap();
+            record.id
+        }
+    }
+
+    /// A build applies creates and deletes in the order of the ids, even if a page ends between
+    /// them. A repeated id is applied again, and each undecodable record is logged.
+    #[rstest]
+    #[case::mostly_history(READ_PAGE * 3 / 4, 5)]
+    #[case::mostly_other_tags(READ_PAGE / 10, READ_PAGE * 3 / 2)]
+    fn a_build_follows_the_order_of_the_ids(#[case] entries: usize, #[case] other_tags: usize) {
+        const REPEATED: usize = 20;
+
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let (history_store, db, records, undecodable, ids) = runtime.block_on(async {
+            let (store, host_id, history_store) = stores().await;
+            let records: Vec<_> = (0..entries)
+                .map(history_n)
+                .flat_map(|h| [HistoryRecord::Create(h.clone()), HistoryRecord::Delete(h.id)])
+                .collect();
+            let mut ids = history_store.push_records(&records).await.unwrap();
+            let records: HashMap<_, _> = ids.iter().copied().zip(records).collect();
+            ids.extend_from_within(..REPEATED);
+
+            let mut undecodable = Vec::new();
+            for idx in ids.len()..ids.len() + 5 {
+                undecodable.push(Skipped::Undecodable.push(&store, host_id, idx).await);
+                ids.push(Skipped::Missing.push(&store, host_id, idx).await);
+            }
+            for idx in 0..other_tags {
+                ids.push(Skipped::NotHistory.push(&store, host_id, idx).await);
+            }
+            ids.extend(&undecodable);
+            (history_store, memory_db().await, records, undecodable, ids)
+        });
+        assert!(ids.len() > READ_PAGE);
+
+        proptest!(ProptestConfig::with_cases(16), |(ids in Just(ids).prop_shuffle())| {
+            let logs = capture_logs();
+            let built: Vec<_> = runtime.block_on(
+                history_store
+                    .incremental_build(&db, &ids)
+                    .flat_map(|chunk| {
+                        stream::iter(match chunk {
+                            BuildChunk::Create(chunk) => {
+                                chunk.histories.into_iter().map(HistoryRecord::Create).collect()
+                            }
+                            BuildChunk::Delete(chunk) => {
+                                chunk.ids.into_iter().map(HistoryRecord::Delete).collect::<Vec<_>>()
+                            }
+                        })
+                    })
+                    .collect(),
+            );
+            let want: Vec<_> = ids.iter().filter_map(|id| records.get(id).cloned()).collect();
+            prop_assert_eq!(built, want);
+
+            let undecodable = ids.iter().filter(|id| undecodable.contains(id));
+            let logs = logs.get().iter().map(|log| log.message.clone()).collect::<Vec<_>>();
+            let logs = logs.iter().filter(|log| log.starts_with("failed to decode"));
+            for (log, id) in logs.zip_eq(undecodable) {
+                let want = format!("failed to decode history record {}, skipping: ", id.0);
+                prop_assert!(log.starts_with(&want), "{}", log);
+            }
+        });
+    }
+
+    /// An unreadable row fails the query for its whole page. A build still applies the other
+    /// records of the page.
+    #[rstest]
+    #[tokio::test]
+    async fn an_unreadable_row_costs_only_its_own_record(
+        #[future(awt)]
+        #[from(stores)]
+        parts: (SqliteStore, HostId, HistoryStore),
+    ) {
+        let (store, _host_id, history_store) = parts;
+        let records: Vec<_> = (0..3).map(|n| HistoryRecord::Create(history_n(n))).collect();
+        let ids = history_store.push_records(&records).await.unwrap();
+        db::query("update store set cek = x'00' where id = ?1")
+            .bind(ids[1].as_hyphenated().to_string())
+            .execute(store.pool())
+            .await
+            .unwrap();
+        assert!(store.get_many_tagged(&ids, &RecordTag::History).await.is_err());
+
+        let logs = capture_logs();
+        let created = apply(&history_store, &memory_db().await, &ids).await.unwrap().concat();
+
+        assert_eq!(created, [history_n(0), history_n(2)]);
+        assert!(logs.get().iter().any(|log| log.message.starts_with("failed to read a page")));
     }
 
     #[rstest]

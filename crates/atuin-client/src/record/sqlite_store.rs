@@ -120,6 +120,12 @@ impl SqliteStore {
         Self::from_builder(Sqlite::builder_in_memory(), timeout).await
     }
 
+    /// The underlying connection pool. Test-only: used to damage rows and to read query plans.
+    #[cfg(test)]
+    pub(crate) fn pool(&self) -> &SqlitePool {
+        self.sqlite.pool()
+    }
+
     async fn from_builder(builder: SqliteBuilder<'_>, timeout: Duration) -> Result<Self> {
         let sqlite = builder.timeout(timeout).open().await?;
 
@@ -342,6 +348,35 @@ impl SqliteStore {
         .await?;
 
         Ok(res.into_iter().map(Into::into).collect())
+    }
+
+    /// The stored records among `ids` that have the tag `tag`, in the order of `ids`.
+    ///
+    /// The record of a repeated id is repeated too.
+    #[instrument(level = "trace", skip_all, fields(ids = ids.len(), tag = ?tag), err)]
+    pub async fn get_many_tagged(
+        &self,
+        ids: &[RecordId],
+        tag: &RecordTag,
+    ) -> Result<Vec<Record<paseto_v4::EncryptedData>>> {
+        let ids: Vec<String> = ids.iter().map(|id| id.as_hyphenated().to_string()).collect();
+        let res = db::query_as::<_, DbRecord>(sqlx::AssertSqlSafe(Self::get_many_tagged_sql()))
+            .bind(serde_json::to_string(&ids)?)
+            .bind(tag.as_str())
+            .fetch_all(self.sqlite.pool())
+            .await?;
+
+        Ok(res.into_iter().map(Into::into).collect())
+    }
+
+    /// `cross join` makes SQLite look up each id. With a plain join, SQLite reads every record of
+    /// the tag through the tag's index if the database has no statistics.
+    fn get_many_tagged_sql() -> String {
+        format!(
+            "with ids(record_id, place) as (select value, key from json_each(?1))
+             select {STORE_COLUMNS} from ids cross join store on id = record_id
+             where tag = ?2 order by place"
+        )
     }
 
     #[instrument(level = "trace", skip_all, fields(id = ?id), err)]
@@ -771,6 +806,22 @@ mod tests {
         let mut want = vec![first, second];
         want.sort_by_key(|record| record.id);
         assert_eq!(got, want);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn get_many_tagged_looks_up_each_id(#[future(awt)] store: SqliteStore) {
+        let explain = format!("explain query plan {}", SqliteStore::get_many_tagged_sql());
+        let plan: Vec<(i64, i64, i64, String)> = db::query_as(sqlx::AssertSqlSafe(explain))
+            .bind("[]")
+            .bind(RecordTag::History.as_str())
+            .fetch_all(store.pool())
+            .await
+            .unwrap();
+        assert!(
+            plan.iter().any(|(.., step)| step.contains("SEARCH store") && step.contains("(id=?)")),
+            "{plan:?}"
+        );
     }
 
     #[rstest]
