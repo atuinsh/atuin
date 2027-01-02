@@ -132,13 +132,37 @@ fn finish_overlaps<T: Copy + Eq + Into<u32>>(
     }
 }
 
-/// Fold a Unicode character for case-insensitive span scoring so ranking agrees with SQL matching.
+/// Fold a Unicode character using Unicode simple case folding (`CaseFolding.txt` C+S) so span
+/// ranking agrees with `regex::Regex` `(?i)` used by SQL `REGEXP`.
 fn fold_char(c: char) -> char {
     if c.is_ascii() {
         return c.to_ascii_lowercase();
     }
-    if c == 'ς' {
-        return 'σ';
+    match c {
+        '\u{017F}' => return 's',              // ſ -> s
+        '\u{00B5}' => return 'μ',              // µ -> μ
+        '\u{0345}' | '\u{1FBE}' => return 'ι', // combining/prosgegrammeni iota -> ι
+        '\u{1FD3}' => return 'ΐ',              // ΐ -> ΐ
+        '\u{03D0}' => return 'β',              // ϐ -> β
+        '\u{03F5}' => return 'ε',              // ϵ -> ε
+        '\u{03D1}' => return 'θ',              // ϑ -> θ
+        '\u{03F0}' => return 'κ',              // ϰ -> κ
+        '\u{03D6}' => return 'π',              // ϖ -> π
+        '\u{03F1}' => return 'ρ',              // ϱ -> ρ
+        '\u{03C2}' => return 'σ',              // ς -> σ
+        '\u{03D5}' => return 'φ',              // ϕ -> φ
+        '\u{1FE3}' => return 'ΰ',              // ΰ -> ΰ
+        '\u{1C80}' => return 'в',              // ᲀ -> в
+        '\u{1C81}' => return 'д',              // ᲁ -> д
+        '\u{1C82}' => return 'о',              // ᲂ -> о
+        '\u{1C83}' => return 'с',              // ᲃ -> с
+        '\u{1C84}' | '\u{1C85}' => return 'т', // ᲄ, ᲅ -> т
+        '\u{1C86}' => return 'ъ',              // ᲆ -> ъ
+        '\u{1C87}' => return 'ѣ',              // ᲇ -> ѣ
+        '\u{1C88}' => return 'ꙋ',              // ᲈ -> ꙋ
+        '\u{1E9B}' => return 'ṡ',              // ẛ -> ṡ
+        '\u{FB05}' => return 'ﬆ',              // ﬅ -> ﬆ
+        _ => {}
     }
     let mut lower = c.to_lowercase();
     match (lower.next(), lower.next()) {
@@ -188,16 +212,17 @@ where
             (term.as_bytes(), chars, exact)
         })
         .collect();
+    let any_non_ascii_term = terms.iter().any(|(bytes, _, _)| !bytes.is_ascii());
 
     let mut command_chars = Vec::new();
     // Only overlapping matches need storage. Reuse it across terms and commands.
     let mut starts = Vec::new();
     r.sort_by_cached_key(|h| {
-        // ASCII byte offsets are already character offsets. Decode other
-        // commands once per row so all terms use the same unit of distance.
+        // ASCII byte offsets are already character offsets. Decode other commands once per row
+        // (or when any term is non-ASCII) so all terms use the same unit of distance.
         let command = f(h);
         let ascii = command.is_ascii();
-        if !ascii {
+        if !ascii || any_non_ascii_term {
             command_chars.clear();
             command_chars.extend(command.chars());
         }
@@ -206,7 +231,7 @@ where
         let mut term_width = 0usize;
         let (mut lo, mut hi) = (usize::MAX, 0usize);
         for (bytes, chars, exact) in &terms {
-            let found = if ascii {
+            let found = if ascii && bytes.is_ascii() {
                 shortest_span(
                     bytes,
                     command.as_bytes(),
@@ -264,6 +289,8 @@ mod tests {
     #[case::smart_case_unicode("É", "é", None)]
     #[case::fold_greek_sigma("ς", "Σ", Some(0..1))]
     #[case::fold_sharp_s("ß", "ẞ", Some(0..1))]
+    #[case::fold_micro_sign("μs", "echo µs", Some(5..7))]
+    #[case::fold_long_s("ſh", "sh", Some(0..2))]
     fn match_window(
         #[case] term: &str,
         #[case] command: &str,
@@ -275,7 +302,7 @@ mod tests {
         } else {
             term.chars().map(fold_char).collect()
         };
-        if command.is_ascii() {
+        if command.is_ascii() && term.is_ascii() {
             assert_eq!(
                 shortest_span(
                     term.as_bytes(),
@@ -348,11 +375,17 @@ mod tests {
             let haystack = if exact { &chars } else { &folded };
             let expected = minspan::minspan::span(&term_chars, haystack)
                 .map(|(start, end)| start..end + 1);
-            if command.is_ascii() {
+            if command.is_ascii() && term.is_ascii() {
                 let found = shortest_span(term.as_bytes(), command.as_bytes(), exact, u8::to_ascii_lowercase, &mut Vec::new());
                 prop_assert_eq!(&found, &expected);
             }
-            let found = shortest_span(&term_chars, &chars, exact, |&c| fold_char(c), &mut Vec::new());
+            let found = shortest_span(
+                &term_chars,
+                &chars,
+                exact,
+                |&c| fold_char(c),
+                &mut Vec::new(),
+            );
             prop_assert_eq!(&found, &expected);
         });
     }
@@ -381,6 +414,13 @@ mod tests {
         vec!["echo Ä x n x d x e x r x u x n x g", "echo Änderung"],
         vec!["echo Änderung", "echo Ä x n x d x e x r x u x n x g"],
     )]
+    // Unicode simple case folding matches micro sign and long s against their equivalents.
+    #[case::unicode_micro_sign(
+        vec!["μs"],
+        vec!["echo μ--s", "echo µs"],
+        vec!["echo µs", "echo μ--s"],
+    )]
+    #[case::unicode_long_s_ascii_command(vec!["ſh"], vec!["ſ--h", "sh"], vec!["sh", "ſ--h"])]
     fn reorder_ranks(
         #[case] terms: Vec<&str>,
         #[case] input: Vec<&str>,
@@ -389,6 +429,35 @@ mod tests {
         let res = input.into_iter().map(hist).collect();
         let out = reorder_fuzzy(DbSearchMode::Fuzzy, &terms, res);
         assert_eq!(commands(out), expected);
+    }
+
+    #[rstest]
+    #[case::micro_sign(&['µ', 'μ', 'Μ'])]
+    #[case::long_s(&['ſ', 's', 'S'])]
+    #[case::greek_sigma(&['ς', 'σ', 'Σ'])]
+    #[case::sharp_s(&['ß', 'ẞ'])]
+    #[case::kelvin(&['K', 'k', 'K'])]
+    #[case::theta(&['ϑ', 'θ', 'Θ', 'ϴ'])]
+    #[case::phi(&['ϕ', 'φ', 'Φ'])]
+    #[case::long_s_dot(&['ẛ', 'ṡ', 'Ṡ'])]
+    #[case::st_ligature(&['ﬅ', 'ﬆ'])]
+    #[case::cyrillic_ve(&['ᲀ', 'в', 'В'])]
+    #[case::greek_iota(&['ι', 'ι', 'Ι', '\u{0345}'])]
+    fn fold_char_matches_regex_simple_case_folding(#[case] group: &[char]) {
+        let expected = fold_char(group[0]);
+        for &a in group {
+            assert_eq!(fold_char(a), expected, "folding mismatch for U+{:04X}", a as u32);
+            let re =
+                regex::Regex::new(&format!("(?i)^{}$", regex::escape(&a.to_string()))).unwrap();
+            for &b in group {
+                assert!(
+                    re.is_match(&b.to_string()),
+                    "regex (?i) U+{:04X} did not match U+{:04X}",
+                    a as u32,
+                    b as u32
+                );
+            }
+        }
     }
 
     /// A row that contains every term as a substring outranks any row that SQL matched but that

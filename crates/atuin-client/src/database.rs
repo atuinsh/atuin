@@ -1692,7 +1692,8 @@ impl QueryToken<'_> {
         }
     }
 
-    fn has_non_ascii_cased(&self) -> bool {
+    #[must_use]
+    pub fn has_non_ascii_cased(&self) -> bool {
         match self {
             Self::Match(term, _)
             | Self::MatchStart(term, _)
@@ -3025,6 +3026,8 @@ mod test {
         ("echo Änderung", "echo Ä x n x d x e x r x u x n x g"),
         RankedBy::Span,
     )]
+    #[case::unicode_micro_sign_term("μs", &["μs"], ("echo µs", "echo μ--s"), RankedBy::Span)]
+    #[case::unicode_long_s_ascii_match("ſh", &["ſh"], ("sh", "ſ--h"), RankedBy::Span)]
     #[tokio::test(flavor = "multi_thread")]
     async fn test_search_fuzzy_operator_ranking(
         #[case] query: &str,

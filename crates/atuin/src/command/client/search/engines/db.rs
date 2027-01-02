@@ -52,15 +52,16 @@ pub fn get_highlight_indices_fulltext(command: &str, search_input: &str) -> Vec<
     let lower_command = command.to_ascii_lowercase();
 
     for token in QueryTokenizer::new(search_input) {
+        if token.is_inverse() {
+            continue;
+        }
+
+        let unicode_fold = !token.has_uppercase() && token.has_non_ascii_cased();
         let matchee = if token.has_uppercase() {
             command
         } else {
             &lower_command
         };
-
-        if token.is_inverse() {
-            continue;
-        }
 
         match token {
             QueryToken::Or => {}
@@ -72,19 +73,39 @@ pub fn get_highlight_indices_fulltext(command: &str, search_input: &str) -> Vec<
                 }
             }
             QueryToken::MatchStart(term, _) => {
-                if matchee.starts_with(term) {
+                if unicode_fold {
+                    if let Ok(re) = regex::Regex::new(&format!(r"(?is)\A{}", regex::escape(term)))
+                        && let Some(m) = re.find(command)
+                    {
+                        ranges.push(m.range());
+                    }
+                } else if matchee.starts_with(term) {
                     ranges.push(0..term.len());
                 }
             }
             QueryToken::MatchEnd(term, _) => {
-                if matchee.ends_with(term) {
+                if unicode_fold {
+                    if let Ok(re) = regex::Regex::new(&format!(r"(?is){}\z", regex::escape(term)))
+                        && let Some(m) = re.find(command)
+                    {
+                        ranges.push(m.range());
+                    }
+                } else if matchee.ends_with(term) {
                     let l = matchee.len();
                     ranges.push((l - term.len())..l);
                 }
             }
             QueryToken::Match(term, _) | QueryToken::MatchFull(term, _) => {
-                for (idx, m) in matchee.match_indices(term) {
-                    ranges.push(idx..(idx + m.len()));
+                if unicode_fold {
+                    if let Ok(re) = regex::Regex::new(&format!("(?is){}", regex::escape(term))) {
+                        for m in re.find_iter(command) {
+                            ranges.push(m.range());
+                        }
+                    }
+                } else {
+                    for (idx, m) in matchee.match_indices(term) {
+                        ranges.push(idx..(idx + m.len()));
+                    }
                 }
             }
         }
@@ -94,4 +115,34 @@ pub fn get_highlight_indices_fulltext(command: &str, search_input: &str) -> Vec<
     ret.sort_unstable();
     ret.dedup();
     ret
+}
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+
+    use super::*;
+
+    fn highlighted(command: &str, query: &str) -> String {
+        let indices = get_highlight_indices_fulltext(command, query);
+        command.char_indices().filter_map(|(i, c)| indices.contains(&i).then_some(c)).collect()
+    }
+
+    #[rstest]
+    #[case::unicode_lower("echo Änderung gespeichert", "änderung", "Änderung")]
+    #[case::unicode_upper_smart_case_miss("echo änderung", "Änderung", "")]
+    #[case::unicode_start_anchor("Änderung start", "^änderung", "Änderung")]
+    #[case::unicode_start_anchor_miss("echo Änderung", "^änderung", "")]
+    #[case::unicode_end_anchor("cat ÜBERSICHT.md", "übersicht.md$", "ÜBERSICHT.md")]
+    #[case::unicode_end_anchor_miss("cat ÜBERSICHT.md\n", "übersicht.md$", "")]
+    #[case::unicode_prefix_byte_len_change("İ echo Änderung", "änderung", "Änderung")]
+    #[case::unicode_micro_sign("echo µs", "μs", "µs")]
+    #[case::unicode_long_s("echo sh", "ſh", "sh")]
+    fn fulltext_highlight_unicode_case_folding(
+        #[case] command: &str,
+        #[case] query: &str,
+        #[case] expected: &str,
+    ) {
+        assert_eq!(highlighted(command, query), expected);
+    }
 }
