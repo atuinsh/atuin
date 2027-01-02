@@ -111,11 +111,12 @@ impl Script {
 #[cfg(test)]
 mod tests {
     use atuin_domain::record::RecordVersion;
+    use rstest::rstest;
 
     use super::*;
     use crate::store::record::ScriptRecord;
 
-    #[test]
+    #[rstest]
     fn deserialize_rejects_empty_and_truncated_payloads_without_panicking() {
         assert!(Script::deserialize(&[]).is_err());
 
@@ -137,7 +138,7 @@ mod tests {
         }
     }
 
-    #[test]
+    #[rstest]
     fn deserialize_rejects_wrong_types_invalid_utf8_and_invalid_uuid() {
         // Non-array top-level value
         let mut non_array = Vec::new();
