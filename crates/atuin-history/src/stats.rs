@@ -97,7 +97,8 @@ pub fn interesting_command<'a>(settings: &Settings, mut command: &'a str) -> &'a
 #[must_use]
 pub fn split_at_pipe(command: &str) -> Vec<&str> {
     let mut result = vec![];
-    let mut quoted = false;
+    // The quote character that closes the string the scan is in.
+    let mut quote = None;
     let mut start = 0;
     let mut graphemes = UnicodeSegmentation::grapheme_indices(command, true);
     // `|&` pipes stderr too; its `&` belongs to the operator, not to the next command.
@@ -112,14 +113,14 @@ pub fn split_at_pipe(command: &str) -> Vec<&str> {
     while let Some((i, c)) = graphemes.next() {
         let current = i;
         match c {
-            "\"" if command[start..current] != *"\"" => {
-                quoted = !quoted;
-            }
-            "'" if command[start..current] != *"'" => {
-                quoted = !quoted;
-            }
+            "\"" | "'" => match quote {
+                None => quote = Some(c),
+                Some(open) if open == c => quote = None,
+                // The other quote character is plain text inside a string.
+                Some(_) => {}
+            },
             "\\" if graphemes.next().is_some() => {}
-            "|" if !quoted => {
+            "|" if quote.is_none() => {
                 if current > start && command[start..].starts_with('|') {
                     start += operator_len(&command[start..]);
                 }
@@ -489,6 +490,12 @@ mod tests {
         "foo | bar 'baz \"{}\" | quux' | xyzzy",
         &["foo ", " bar 'baz \"{}\" | quux' ", " xyzzy"]
     )]
+    #[case::apostrophe_in_double_quotes("echo \"it's\" | cat", &["echo \"it's\" ", " cat"])]
+    #[case::pipe_after_an_apostrophe(
+        "git commit -m \"don't a | b\"",
+        &["git commit -m \"don't a | b\""]
+    )]
+    #[case::double_quote_in_single_quotes("echo '\"' | cat", &["echo '\"' ", " cat"])]
     #[case::escaped_pipes("foo | bar baz \\| quux", &["foo ", " bar baz \\| quux"])]
     #[case::emoji("git commit -m \"🚀\"", &["git commit -m \"🚀\""])]
     #[case::starts_with_pipe("| sed 's/[0-9a-f]//g'", &["", " sed 's/[0-9a-f]//g'"])]
