@@ -132,6 +132,21 @@ fn finish_overlaps<T: Copy + Eq + Into<u32>>(
     }
 }
 
+/// Fold a Unicode character for case-insensitive span scoring so ranking agrees with SQL matching.
+fn fold_char(c: char) -> char {
+    if c.is_ascii() {
+        return c.to_ascii_lowercase();
+    }
+    if c == 'ς' {
+        return 'σ';
+    }
+    let mut lower = c.to_lowercase();
+    match (lower.next(), lower.next()) {
+        (Some(folded), None) => folded,
+        _ => c,
+    }
+}
+
 /// Ranks each term against the command on its own. SQL emits one independent condition per term
 /// and imposes no order between them, so a single concatenated query cannot represent what it
 /// matched: terms in the reverse order to the command, alternation branches, and terms on the far
@@ -146,9 +161,10 @@ fn finish_overlaps<T: Copy + Eq + Into<u32>>(
 /// terms can overlap. For example, `run` borrows the `r` of `cargo` in `cargo uninstall`, which
 /// makes the window of `cargo uninstall` narrower than the window of `cargo run`.
 ///
-/// Each term folds case exactly where SQL did. Smart case sends an uppercase term to GLOB, which
-/// is case-sensitive, and a lowercase one to LIKE, which folds ASCII case; ranking a lowercase
-/// term without folding would score a row SQL matched only by folding as a non-match.
+/// Each term folds case where SQL does. Smart case sends an uppercase term to `GLOB`, which is
+/// case-sensitive. A lowercase term uses case-insensitive matching. ASCII terms use `LIKE`, and
+/// terms with non-ASCII cased letters use `REGEXP`. Ranking a lowercase term without folding
+/// would score a row that SQL matched by folding as a non-match.
 fn reorder<F, A>(terms: &[&str], f: F, res: Vec<A>) -> Vec<A>
 where
     F: Fn(&A) -> &String,
@@ -163,7 +179,13 @@ where
     let terms: Vec<_> = terms
         .iter()
         .map(|term| {
-            (term.as_bytes(), term.chars().collect::<Vec<_>>(), term.contains(char::is_uppercase))
+            let exact = term.contains(char::is_uppercase);
+            let chars: Vec<_> = if exact {
+                term.chars().collect()
+            } else {
+                term.chars().map(fold_char).collect()
+            };
+            (term.as_bytes(), chars, exact)
         })
         .collect();
 
@@ -193,7 +215,7 @@ where
                     &mut starts,
                 )
             } else {
-                shortest_span(chars, &command_chars, *exact, char::to_ascii_lowercase, &mut starts)
+                shortest_span(chars, &command_chars, *exact, |&c| fold_char(c), &mut starts)
             };
             match found {
                 Some(span) => {
@@ -238,13 +260,21 @@ mod tests {
     #[case::fold_ascii("git", "GIT", Some(0..3))]
     #[case::smart_case("Git", "git", None)]
     #[case::character_offsets("aé", "🚀a🙂é", Some(1..4))]
-    #[case::ascii_only_folding("é", "É", None)]
+    #[case::fold_unicode("é", "É", Some(0..1))]
+    #[case::smart_case_unicode("É", "é", None)]
+    #[case::fold_greek_sigma("ς", "Σ", Some(0..1))]
+    #[case::fold_sharp_s("ß", "ẞ", Some(0..1))]
     fn match_window(
         #[case] term: &str,
         #[case] command: &str,
         #[case] expected: Option<Range<usize>>,
     ) {
         let exact = term.contains(char::is_uppercase);
+        let term_chars: Vec<_> = if exact {
+            term.chars().collect()
+        } else {
+            term.chars().map(fold_char).collect()
+        };
         if command.is_ascii() {
             assert_eq!(
                 shortest_span(
@@ -259,10 +289,10 @@ mod tests {
         }
         assert_eq!(
             shortest_span(
-                &term.chars().collect::<Vec<_>>(),
+                &term_chars,
                 &command.chars().collect::<Vec<_>>(),
                 exact,
-                char::to_ascii_lowercase,
+                |&c| fold_char(c),
                 &mut Vec::new(),
             ),
             expected
@@ -308,9 +338,13 @@ mod tests {
         let commands = prop_oneof!["[abAB ]{0,80}", "[abABéÉ🚀 ]{0,80}"];
         proptest!(|(term in "[abAéÉ🚀]{0,8}", command in commands)| {
             let exact = term.contains(char::is_uppercase);
-            let term_chars = term.chars().collect::<Vec<_>>();
+            let term_chars: Vec<_> = if exact {
+                term.chars().collect()
+            } else {
+                term.chars().map(fold_char).collect()
+            };
             let chars = command.chars().collect::<Vec<_>>();
-            let folded = command.to_ascii_lowercase().chars().collect::<Vec<_>>();
+            let folded: Vec<_> = chars.iter().copied().map(fold_char).collect();
             let haystack = if exact { &chars } else { &folded };
             let expected = minspan::minspan::span(&term_chars, haystack)
                 .map(|(start, end)| start..end + 1);
@@ -318,7 +352,7 @@ mod tests {
                 let found = shortest_span(term.as_bytes(), command.as_bytes(), exact, u8::to_ascii_lowercase, &mut Vec::new());
                 prop_assert_eq!(&found, &expected);
             }
-            let found = shortest_span(&term_chars, &chars, exact, char::to_ascii_lowercase, &mut Vec::new());
+            let found = shortest_span(&term_chars, &chars, exact, |&c| fold_char(c), &mut Vec::new());
             prop_assert_eq!(&found, &expected);
         });
     }
@@ -341,6 +375,12 @@ mod tests {
     #[case::earliest_tie_sets_window(vec!["ab", "z"], vec!["a-b   a-bz", "a-b z"], vec!["a-b z", "a-b   a-bz"])]
     // An emoji between the letters adds one to the width.
     #[case::unicode_width(vec!["ab"], vec!["a--b", "a🚀b"], vec!["a🚀b", "a--b"])]
+    // A lowercase non-ASCII term folds Unicode case to rank tighter matches first.
+    #[case::unicode_case_folding(
+        vec!["änderung"],
+        vec!["echo Ä x n x d x e x r x u x n x g", "echo Änderung"],
+        vec!["echo Änderung", "echo Ä x n x d x e x r x u x n x g"],
+    )]
     fn reorder_ranks(
         #[case] terms: Vec<&str>,
         #[case] input: Vec<&str>,

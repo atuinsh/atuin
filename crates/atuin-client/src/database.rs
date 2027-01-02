@@ -847,17 +847,30 @@ impl Sqlite {
 
         let mut regexes = Vec::new();
         match search_mode {
-            DbSearchMode::Prefix => sql.and_where_like_left("command", query.replace('*', "%")),
+            DbSearchMode::Prefix => {
+                if has_non_ascii_cased(query) {
+                    sql.fuzzy_condition(
+                        "command",
+                        unicode_prefix_regex(query),
+                        false,
+                        PatternOp::Regexp,
+                        false,
+                    )
+                } else {
+                    sql.and_where_like_left("command", query.replace('*', "%"))
+                }
+            }
             DbSearchMode::FullText | DbSearchMode::Fuzzy => {
                 let mut is_or = false;
                 for token in QueryTokenizer::new(query) {
                     // TODO smart case mode could be made configurable like in fzf
                     let op = if token.has_uppercase() {
                         PatternOp::Glob
+                    } else if token.has_non_ascii_cased() {
+                        PatternOp::Regexp
                     } else {
                         PatternOp::Like
                     };
-                    let any = op.any();
                     let param = match token {
                         QueryToken::Regex(r) => {
                             regexes.push(String::from(r));
@@ -865,26 +878,20 @@ impl Sqlite {
                         }
                         QueryToken::Or => {
                             if is_or {
-                                format!("{any}|{any}")
+                                op.match_substring("|")
                             } else {
                                 is_or = true;
                                 continue;
                             }
                         }
-                        QueryToken::MatchStart(term, _) => {
-                            format!("{}{any}", op.escape(term))
-                        }
-                        QueryToken::MatchEnd(term, _) => {
-                            format!("{any}{}", op.escape(term))
-                        }
-                        QueryToken::MatchFull(term, _) => {
-                            format!("{any}{}{any}", op.escape(term))
-                        }
+                        QueryToken::MatchStart(term, _) => op.match_start(term),
+                        QueryToken::MatchEnd(term, _) => op.match_end(term),
+                        QueryToken::MatchFull(term, _) => op.match_substring(term),
                         QueryToken::Match(term, _) => {
                             if search_mode == DbSearchMode::FullText {
-                                format!("{any}{}{any}", op.escape(term))
+                                op.match_substring(term)
                             } else {
-                                term.split("").map(|c| op.escape(c)).join(any)
+                                op.match_fuzzy(term)
                             }
                         }
                     };
@@ -1495,6 +1502,28 @@ impl Paged {
     }
 }
 
+/// Whether `s` contains a non-ASCII character that changes under case mapping.
+///
+/// SQLite's built-in `LIKE` operator only folds ASCII case, so terms with non-ASCII cased letters
+/// use `REGEXP` with `(?is)` to match case-insensitively across newlines.
+fn has_non_ascii_cased(s: &str) -> bool {
+    s.chars().any(|c| !c.is_ascii() && (c.to_lowercase().ne([c]) || c.to_uppercase().ne([c])))
+}
+
+/// Build a case-insensitive prefix regular expression matching SQLite `LIKE` wildcard rules.
+fn unicode_prefix_regex(query: &str) -> String {
+    let mut pattern = String::from(r"(?is)\A");
+    let mut buf = [0; 4];
+    for c in query.chars() {
+        match c {
+            '*' | '%' => pattern.push_str(".*"),
+            '_' => pattern.push('.'),
+            _ => pattern.push_str(&regex::escape(c.encode_utf8(&mut buf))),
+        }
+    }
+    pattern
+}
+
 /// The SQLite operator that matches a search term.
 #[derive(Clone, Copy)]
 enum PatternOp {
@@ -1502,6 +1531,8 @@ enum PatternOp {
     Like,
     /// Respects case.
     Glob,
+    /// Ignores Unicode case via SQLite's `REGEXP` function.
+    Regexp,
 }
 
 impl PatternOp {
@@ -1510,6 +1541,7 @@ impl PatternOp {
         match self {
             Self::Like => "%",
             Self::Glob => "*",
+            Self::Regexp => ".*",
         }
     }
 
@@ -1521,6 +1553,49 @@ impl PatternOp {
             // `GLOB` has no escape character, but a wildcard is literal inside brackets. `[` goes
             // first, or the brackets that the later replacements add get escaped.
             Self::Glob => term.replace('[', "[[]").replace('*', "[*]").replace('?', "[?]"),
+            Self::Regexp => regex::escape(term),
+        }
+    }
+
+    /// Build a pattern that matches `term` at the start of the command.
+    fn match_start(self, term: &str) -> String {
+        match self {
+            Self::Like | Self::Glob => format!("{}{}", self.escape(term), self.any()),
+            Self::Regexp => format!(r"(?is)\A{}", self.escape(term)),
+        }
+    }
+
+    /// Build a pattern that matches `term` at the end of the command.
+    fn match_end(self, term: &str) -> String {
+        match self {
+            Self::Like | Self::Glob => format!("{}{}", self.any(), self.escape(term)),
+            Self::Regexp => format!(r"(?is){}\z", self.escape(term)),
+        }
+    }
+
+    /// Build a pattern that matches `term` anywhere in the command.
+    fn match_substring(self, term: &str) -> String {
+        match self {
+            Self::Like | Self::Glob => format!("{}{}{}", self.any(), self.escape(term), self.any()),
+            Self::Regexp => format!("(?is){}", self.escape(term)),
+        }
+    }
+
+    /// Build a pattern that matches the characters of `term` in order across the command.
+    fn match_fuzzy(self, term: &str) -> String {
+        match self {
+            Self::Like | Self::Glob => term.split("").map(|c| self.escape(c)).join(self.any()),
+            Self::Regexp => {
+                let mut pattern = String::from("(?is)");
+                let mut buf = [0; 4];
+                for (i, c) in term.chars().enumerate() {
+                    if i > 0 {
+                        pattern.push_str(".*");
+                    }
+                    pattern.push_str(&regex::escape(c.encode_utf8(&mut buf)));
+                }
+                pattern
+            }
         }
     }
 }
@@ -1553,11 +1628,12 @@ impl SqlBuilderExt for SqlBuilder {
         cond.push_str(match op {
             PatternOp::Like => " LIKE '",
             PatternOp::Glob => " GLOB '",
+            PatternOp::Regexp => " REGEXP '",
         });
         cond.push_str(&esc(mask.to_string()));
         cond.push_str(match op {
             PatternOp::Like => r"' ESCAPE '\'",
-            PatternOp::Glob => "'",
+            PatternOp::Glob | PatternOp::Regexp => "'",
         });
         if is_or {
             self.or_where(cond)
@@ -1613,6 +1689,16 @@ impl QueryToken<'_> {
             | Self::MatchEnd(term, _)
             | Self::MatchFull(term, _) => term.contains(char::is_uppercase),
             _ => false,
+        }
+    }
+
+    fn has_non_ascii_cased(&self) -> bool {
+        match self {
+            Self::Match(term, _)
+            | Self::MatchStart(term, _)
+            | Self::MatchEnd(term, _)
+            | Self::MatchFull(term, _) => has_non_ascii_cased(term),
+            Self::Or | Self::Regex(_) => false,
         }
     }
 
@@ -2667,6 +2753,143 @@ mod test {
         assert_search_commands(&db, mode, FilterMode::Global, query, expected).await;
     }
 
+    // Lowercase terms containing non-ASCII letters must fold Unicode case across full-text, fuzzy,
+    // and prefix search. Full-text and fuzzy search keep uppercase non-ASCII terms case-sensitive
+    // under smart case, while prefix search always ignores case.
+    #[rstest]
+    #[case::fulltext_umlaut(
+        DbSearchMode::FullText,
+        "änderung",
+        vec!["änderung klein", "Änderung lokal", "echo Änderung gespeichert"],
+    )]
+    #[case::fulltext_all_caps_umlaut(
+        DbSearchMode::FullText,
+        "übersicht",
+        vec!["cat ÜBERSICHT.md"],
+    )]
+    #[case::fuzzy_umlaut(
+        DbSearchMode::Fuzzy,
+        "änderung",
+        vec![
+            "änderung klein",
+            "Änderung lokal",
+            "echo Änderung gespeichert",
+            "echo Ä-n-d-e-r-u-n-g",
+        ],
+    )]
+    #[case::fuzzy_all_caps_umlaut(
+        DbSearchMode::Fuzzy,
+        "übersicht",
+        vec!["cat ÜBERSICHT.md"],
+    )]
+    #[case::fulltext_smart_case_sensitive(
+        DbSearchMode::FullText,
+        "Änderung",
+        vec!["Änderung lokal", "echo Änderung gespeichert"],
+    )]
+    #[case::fulltext_smart_case_mixed_ascii_upper(DbSearchMode::FullText, "äNderung", vec![])]
+    #[case::fulltext_smart_case_miss(DbSearchMode::FullText, "Übersicht", vec![])]
+    #[case::fulltext_accented_latin(DbSearchMode::FullText, "café", vec!["curl CAFÉ"])]
+    #[case::fulltext_cyrillic(DbSearchMode::FullText, "привет", vec!["echo ПРИВЕТ мир"])]
+    #[case::fulltext_greek_sigma(DbSearchMode::FullText, "οδυσσευς", vec!["echo ΟΔΥΣΣΕΥΣ"])]
+    #[case::fulltext_sharp_s(DbSearchMode::FullText, "straße", vec!["echo STRAẞE"])]
+    #[case::fulltext_start_anchor(
+        DbSearchMode::FullText,
+        "^änderung",
+        vec!["änderung klein", "Änderung lokal"],
+    )]
+    #[case::fulltext_end_anchor(DbSearchMode::FullText, "übersicht.md$", vec!["cat ÜBERSICHT.md"])]
+    #[case::fuzzy_exact_term(
+        DbSearchMode::Fuzzy,
+        "'änderung",
+        vec!["änderung klein", "Änderung lokal", "echo Änderung gespeichert"],
+    )]
+    #[case::fulltext_negated(
+        DbSearchMode::FullText,
+        "echo !änderung",
+        vec![
+            "echo L'ÉTÉ",
+            "echo Ä*b",
+            "echo ÄXb",
+            "echo Ä.b",
+            "echo Ä0",
+            "echo Ä[0]",
+            "echo STRAẞE",
+            "echo ΟΔΥΣΣΕΥΣ",
+            "echo ПРИВЕТ мир",
+            "echo Ä-n-d-e-r-u-n-g",
+        ],
+    )]
+    #[case::fulltext_alternation(
+        DbSearchMode::FullText,
+        "café | привет",
+        vec!["echo ПРИВЕТ мир", "curl CAFÉ"],
+    )]
+    #[case::fulltext_regex_brackets_literal(DbSearchMode::FullText, "ä[0]", vec!["echo Ä[0]"])]
+    #[case::fulltext_regex_dot_literal(DbSearchMode::FullText, "ä.b", vec!["echo Ä.b"])]
+    #[case::fulltext_regex_star_literal(DbSearchMode::FullText, "ä*b", vec!["echo Ä*b"])]
+    #[case::fuzzy_regex_brackets_literal(DbSearchMode::Fuzzy, "ä[0]", vec!["echo Ä[0]"])]
+    #[case::fulltext_single_quote(DbSearchMode::FullText, "l'été", vec!["echo L'ÉTÉ"])]
+    #[case::prefix_lowercase(
+        DbSearchMode::Prefix,
+        "änderung",
+        vec!["änderung klein", "Änderung lokal"],
+    )]
+    #[case::prefix_wildcard(DbSearchMode::Prefix, "ä*lok", vec!["Änderung lokal"])]
+    #[case::prefix_uppercase(
+        DbSearchMode::Prefix,
+        "Änderung",
+        vec!["änderung klein", "Änderung lokal"],
+    )]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_search_unicode_case_folding(
+        #[case] mode: DbSearchMode,
+        #[case] query: &str,
+        #[case] expected: Vec<&str>,
+    ) {
+        let db = db_with(&[
+            "echo Änderung gespeichert",
+            "Änderung lokal",
+            "änderung klein",
+            "echo Ä-n-d-e-r-u-n-g",
+            "cat ÜBERSICHT.md",
+            "curl CAFÉ",
+            "echo ПРИВЕТ мир",
+            "echo ΟΔΥΣΣΕΥΣ",
+            "echo STRAẞE",
+            "echo Ä[0]",
+            "echo Ä0",
+            "echo Ä.b",
+            "echo ÄXb",
+            "echo Ä*b",
+            "echo L'ÉTÉ",
+        ])
+        .await;
+
+        assert_search_commands(&db, mode, FilterMode::Global, query, expected).await;
+    }
+
+    // Fuzzy queries with non-ASCII letters must match across newlines just like ASCII LIKE does.
+    #[rstest]
+    #[case::fuzzy_multiline(DbSearchMode::Fuzzy, "foo änderung", vec!["echo foo\nÄnderung"])]
+    #[case::fuzzy_multiline_single_term(DbSearchMode::Fuzzy, "oä", vec!["echo foo\nÄnderung"])]
+    #[case::end_anchor_respects_trailing_line(DbSearchMode::FullText, "foo$", vec![])]
+    #[case::end_anchor_matches_final_line(
+        DbSearchMode::FullText,
+        "änderung$",
+        vec!["echo foo\nÄnderung"],
+    )]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_search_unicode_multiline(
+        #[case] mode: DbSearchMode,
+        #[case] query: &str,
+        #[case] expected: Vec<&str>,
+    ) {
+        let db = db_with(&["echo foo\nÄnderung"]).await;
+
+        assert_search_commands(&db, mode, FilterMode::Global, query, expected).await;
+    }
+
     #[rstest]
     #[case::prefix(DbSearchMode::Prefix)]
     #[case::full_text(DbSearchMode::FullText)]
@@ -2796,6 +3019,12 @@ mod test {
     // that on its own, so an uppercase term elsewhere in the query does not disturb it.
     #[case::lowercase_term_matching_uppercase("ls", &["ls"], ("LS", "L x S"), RankedBy::Span)]
     #[case::mixed_case_lowercase_term("ls FOO", &["ls", "FOO"], ("LS FOO", "LS x FOO"), RankedBy::Span)]
+    #[case::lowercase_unicode_term_matching_uppercase(
+        "änderung",
+        &["änderung"],
+        ("echo Änderung", "echo Ä x n x d x e x r x u x n x g"),
+        RankedBy::Span,
+    )]
     #[tokio::test(flavor = "multi_thread")]
     async fn test_search_fuzzy_operator_ranking(
         #[case] query: &str,
