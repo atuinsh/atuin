@@ -1,6 +1,7 @@
 //! Reading Antigravity conversations.
 //!
-//! The CLI uses `~/.gemini/antigravity-cli` and the desktop apps use `~/.gemini/antigravity`.
+//! The CLI uses `$GEMINI_HOME/antigravity-cli` (else `~/.gemini/antigravity-cli`) and the desktop
+//! apps use `$GEMINI_HOME/antigravity` (else `~/.gemini/antigravity`).
 //! Both stores can index the same conversation. Atuin discovers sessions by their transcripts
 //! and reads each session's metadata from the store that holds its transcript.
 //!

@@ -474,6 +474,25 @@ async fn linked_app_directories_are_scanned_and_watched_once(home: (tempfile::Te
     assert_eq!(sessions.listener().unwrap().roots.len(), 1);
 }
 
+#[rstest]
+#[tokio::test]
+async fn gemini_home_overrides_session_root(home: (tempfile::TempDir, MockEnv)) {
+    let (dir, env) = home;
+    let custom = dir.path().join("custom-gemini");
+    env.set("GEMINI_HOME", &custom);
+    let default_app = dir.path().join(".gemini").joined("antigravity-cli");
+    let custom_app = custom.join("antigravity-cli");
+    write_transcript(&default_app, "default-id", &[prompt(0, "ignored")]);
+    let custom_path = write_transcript(&custom_app, ID, &[prompt(0, "custom")]);
+
+    let sessions = Antigravity.sessions(pool());
+    let found: Vec<_> = sessions.existing().unwrap().try_collect().await.unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].path, custom_path);
+    assert_eq!(Antigravity.locate(ID).await.as_ref(), Some(&custom_path));
+    assert!(Antigravity.locate("default-id").await.is_none());
+}
+
 /// A background command's completion system message becomes a tool result linked to the original
 /// call, so it survives tool-capture sanitization.
 #[rstest]
