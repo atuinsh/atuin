@@ -46,6 +46,11 @@ pub struct Settings {
     pub open_registration: bool,
     #[schemars(with = "String")]
     pub max_record_size: ByteSize,
+
+    /// Maximum size for one record upload request body (a page of up to 100 encrypted records).
+    /// Set to `0` to disable the limit.
+    #[schemars(with = "String")]
+    pub max_request_size: ByteSize,
     pub register_webhook_url: Option<url::Url>,
     pub register_webhook_username: String,
     pub metrics: Metrics,
@@ -122,6 +127,7 @@ impl Settings {
             .set_default("port", 8888)?
             .set_default("open_registration", false)?
             .set_default("max_record_size", "1GiB")?
+            .set_default("max_request_size", "64MiB")?
             .set_default("path", "")?
             .set_default("register_webhook_username", "")?
             .set_default("metrics.enable", false)?
@@ -224,7 +230,7 @@ mod tests {
     use std::net::IpAddr;
 
     use atuin_common::units::ByteSize;
-    use config::{Config, File as ConfigFile, FileFormat, Map};
+    use config::{File as ConfigFile, FileFormat, Map};
     use rstest::{fixture, rstest};
     use tempfile::TempDir;
 
@@ -245,9 +251,10 @@ host = "127.0.0.1"
 port = 9001
 "#;
 
-    /// Settings from [`BASE_TOML`], with `overrides` layered on top.
+    /// Settings from the built-in defaults and [`BASE_TOML`], with `overrides` layered on top.
     fn settings_with(overrides: &str) -> Settings {
-        Config::builder()
+        Settings::defaults()
+            .unwrap()
             .add_source(ConfigFile::from_str(BASE_TOML, FileFormat::Toml))
             .add_source(ConfigFile::from_str(overrides, FileFormat::Toml))
             .build()
@@ -262,6 +269,16 @@ port = 9001
     fn max_record_size_accepts(#[case] value: &str, #[case] expected: ByteSize) {
         let settings = settings_with(&format!("max_record_size = {value}"));
         assert_eq!(settings.max_record_size, expected);
+    }
+
+    #[rstest]
+    #[case::default("", ByteSize::mib(64))]
+    #[case::human_string("max_request_size = \"128MiB\"", ByteSize::mib(128))]
+    #[case::bare_integer("max_request_size = 67108864", ByteSize::mib(64))]
+    #[case::disabled("max_request_size = 0", ByteSize::b(0))]
+    fn max_request_size_accepts(#[case] overrides: &str, #[case] expected: ByteSize) {
+        let settings = settings_with(overrides);
+        assert_eq!(settings.max_request_size, expected);
     }
 
     #[rstest]
@@ -292,16 +309,18 @@ port = 9001
     }
 
     #[rstest]
-    #[case::garbage_network("trusted_proxies = [\"not-a-network\"]")]
-    #[case::garbage_header("trusted_proxy_header = \"not a header\"")]
-    fn rejects(#[case] overrides: &str) {
-        let result: Result<Settings, _> = Config::builder()
+    #[case::garbage_network("trusted_proxies = [\"not-a-network\"]", "invalid trusted proxy network")]
+    #[case::garbage_header("trusted_proxy_header = \"not a header\"", "invalid header name")]
+    fn rejects(#[case] overrides: &str, #[case] expected: &str) {
+        let result: Result<Settings, _> = Settings::defaults()
+            .unwrap()
             .add_source(ConfigFile::from_str(BASE_TOML, FileFormat::Toml))
             .add_source(ConfigFile::from_str(overrides, FileFormat::Toml))
             .build()
             .unwrap()
             .try_deserialize();
-        assert!(result.is_err());
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains(expected), "expected error containing {expected:?}, got: {err}");
     }
 
     /// A config dir whose `server.toml` sets `port` and `db_uri`, removed on drop.

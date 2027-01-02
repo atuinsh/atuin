@@ -61,8 +61,13 @@ Service named `atuin`, is ignored with a warning; see
 | `port`                 | The TCP port to listen on (default: 8888)                                          |
 | `open_registration`    | If `true`, accept new user registrations (default: false)                          |
 | `path`                 | A path to prepend to all routes of the server (default: empty)                     |
+| `max_record_size`      | The largest record a user may store; `0` disables the limit (default: 1GiB)        |
+| `max_request_size`     | The largest record upload request body; `0` disables the limit (default: 64MiB)    |
 | `trusted_proxies`      | Reverse proxies whose client address header is trusted (default: empty)            |
 | `trusted_proxy_header` | The header those proxies report the client address in (default: `X-Forwarded-For`) |
+
+An uploaded record must fit within both `max_record_size` and `max_request_size`. If you raise
+`max_record_size` above 64MiB, raise `max_request_size` as well.
 
 ## Database
 
