@@ -163,12 +163,16 @@ fn clean_up_old_logs(config: &FileConfig) {
             continue;
         };
 
-        // Match files like "search.log.2024-02-23" or "daemon.log.2024-02-23"
-        if !name.starts_with(prefix) || name == prefix {
+        // Only the daily appender's exact filename is ours to delete.
+        let Some(suffix) = name.strip_prefix(prefix).and_then(|rest| rest.strip_prefix('.')) else {
+            continue;
+        };
+        if suffix.len() != 10 || suffix.parse::<jiff::civil::Date>().is_err() {
             continue;
         }
 
         if let Ok(metadata) = entry.metadata()
+            && metadata.is_file()
             && let Ok(modified) = metadata.modified()
             && modified < cutoff
         {
@@ -192,4 +196,41 @@ fn make_file_writer(config: &FileConfig) -> Result<RollingFileAppender, FileWrit
         .filename_prefix(prefix)
         .build(config.directory())?;
     Ok(writer)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, SystemTime};
+
+    use rstest::rstest;
+
+    use super::{FileConfig, clean_up_old_logs};
+
+    #[rstest]
+    #[case::expired("search.log.2024-02-29", true, false)]
+    #[case::recent("search.log.2024-02-29", false, true)]
+    #[case::current("search.log", true, true)]
+    #[case::backup("search.log.2024-02-29.bak", true, true)]
+    #[case::similar("search.logger.2024-02-29", true, true)]
+    #[case::other("daemon.log.2024-02-29", true, true)]
+    #[case::invalid_date("search.log.2024-02-30", true, true)]
+    fn retention_only_removes_expired_daily_logs(
+        #[case] name: &str,
+        #[case] expired: bool,
+        #[case] keep: bool,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(name);
+        let file = std::fs::File::create(&path).unwrap();
+        if expired {
+            file.set_modified(SystemTime::now() - Duration::from_secs(3600)).unwrap();
+        }
+        drop(file);
+        clean_up_old_logs(&FileConfig {
+            path: dir.path().join("search.log"),
+            retention: Duration::from_secs(600),
+            level: atuin_common::logs::LogLevel::Info,
+        });
+        assert_eq!(path.exists(), keep);
+    }
 }
