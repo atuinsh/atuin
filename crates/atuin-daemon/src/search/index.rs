@@ -1,7 +1,7 @@
 //! The search index. A [`SearchIndex`] holds the commands that searches match against. A
 //! [`SharedSearchIndex`] shares a [`SearchIndex`] between tasks.
 
-use atuin_client::history::History;
+use atuin_client::history::HistoryRef;
 use atuin_client::settings::Search;
 use atuin_common::filter::OrFilter;
 
@@ -29,10 +29,10 @@ impl SearchIndexSettings {
     /// * entries that an agent ran
     /// * tombstones from older versions, which have `deleted_at` set
     /// * entries from shells that it doesn't include
-    fn includes(&self, history: &History) -> bool {
+    fn includes(&self, history: &HistoryRef<'_>) -> bool {
         !history.is_agent()
             && history.deleted_at.is_none()
-            && self.shells.contains(history.shell.as_deref().unwrap_or_default())
+            && self.shells.contains(history.shell.unwrap_or_default())
     }
 }
 

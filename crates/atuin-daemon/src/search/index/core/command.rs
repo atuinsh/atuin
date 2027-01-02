@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use atuin_client::history::{History, HistoryId};
+use atuin_client::history::{HistoryId, HistoryRef};
 use atuin_common::path::DisplayRichExt;
 use easy_cast::Conv;
 use lasso::{Rodeo, Spur};
@@ -32,8 +32,8 @@ impl CommandData {
     /// Create a new CommandData from a history entry.
     ///
     /// Returns [`None`] if the history entry has invalid UUIDs.
-    pub fn new(history: &History, interner: &mut Rodeo) -> Option<Self> {
-        let session = Uuid::parse_str(&history.session).ok()?;
+    pub fn new(history: &HistoryRef<'_>, interner: &mut Rodeo) -> Option<Self> {
+        let session = Uuid::parse_str(history.session).ok()?;
         let timestamp = history.timestamp.as_second();
 
         let dir_key =
@@ -53,8 +53,8 @@ impl CommandData {
     /// Add an invocation from a history entry.
     ///
     /// Returns false if the history entry has invalid UUIDs.
-    pub fn add_invocation(&mut self, history: &History, interner: &mut Rodeo) -> bool {
-        let Some(session) = Uuid::parse_str(&history.session).ok() else {
+    pub fn add_invocation(&mut self, history: &HistoryRef<'_>, interner: &mut Rodeo) -> bool {
+        let Some(session) = Uuid::parse_str(history.session).ok() else {
             return false;
         };
 
@@ -197,7 +197,7 @@ mod tests {
             "/tmp",
             "2024-01-01T10:00:00Z".parse::<Timestamp>().unwrap(),
         );
-        let mut data = CommandData::new(&history, &mut Rodeo::new()).unwrap();
+        let mut data = CommandData::new(&(&history).into(), &mut Rodeo::new()).unwrap();
         data.count = count;
         data.most_recent_timestamp = most_recent_timestamp;
         data
@@ -327,12 +327,12 @@ mod tests {
             (&older, &newer)
         };
 
-        let mut data = CommandData::new(first, &mut interner).unwrap();
+        let mut data = CommandData::new(&first.into(), &mut interner).unwrap();
         assert_eq!(data.count, 1);
         assert_eq!(data.most_recent_id, first.id);
         assert_eq!(data.most_recent_timestamp, first.timestamp.as_second());
 
-        data.add_invocation(second, &mut interner);
+        data.add_invocation(&second.into(), &mut interner);
         assert_eq!(data.count, 2);
         assert_eq!(data.most_recent_id, newer.id);
         assert_eq!(data.most_recent_timestamp, newer_time.as_second());
@@ -353,8 +353,8 @@ mod tests {
         let h2 =
             make_history("git status", dir2, "2024-01-01T12:00:00Z".parse::<Timestamp>().unwrap());
 
-        let mut data = CommandData::new(&h1, &mut interner).unwrap();
-        data.add_invocation(&h2, &mut interner);
+        let mut data = CommandData::new(&(&h1).into(), &mut interner).unwrap();
+        data.add_invocation(&(&h2).into(), &mut interner);
 
         let (check1, check2, check3) = if cfg!(windows) {
             (

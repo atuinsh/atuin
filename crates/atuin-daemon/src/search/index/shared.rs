@@ -2,12 +2,12 @@
 
 use std::borrow::{Borrow, Cow};
 use std::collections::HashSet;
-use std::pin::pin;
+use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use atuin_client::database::Sqlite;
-use atuin_client::history::{History, HistoryId};
-use futures::{Stream, TryStreamExt};
+use atuin_client::history::{History, HistoryId, HistoryRef};
+use futures::TryStreamExt;
 use jiff::Timestamp;
 use parking_lot::{
     MappedRwLockReadGuard, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard,
@@ -106,7 +106,7 @@ impl SharedState {
 ///   fails or is cancelled first, it moves the state to `Incomplete` instead.
 /// * An install moves it from `Waiting` or `Incomplete` to `Filled`, because the installed index is
 ///   then complete. An install during a fill leaves it at `Filling`. The fill then stops at its
-///   next page and moves the state to `Filled`.
+///   next entry and moves the state to `Filled`.
 #[derive(Debug, Clone)]
 enum FillState {
     /// The installed index is the empty one that [`SharedSearchIndex::unfilled`] made. It waits
@@ -131,8 +131,11 @@ enum FillState {
 ///
 /// Dropping it ends the fill, so permits stop recording entries with it. Only one fill can ever
 /// start, because only [`FillState::Waiting`] allows one.
-struct Fill<'a> {
-    shared: &'a SharedSearchIndex,
+///
+/// The load owns it on a blocking thread. So the fill doesn't end before the load has stopped
+/// adding entries, even if the caller stops waiting for the load.
+struct Fill {
+    state: Arc<RwLock<SharedState>>,
     /// The ids of entries that permits registered since the fill started.
     registered: Arc<Mutex<HashSet<HistoryId>>>,
     /// The identity of the installed index when the fill started.
@@ -144,9 +147,32 @@ struct Fill<'a> {
     finished: bool,
 }
 
-impl Drop for Fill<'_> {
+impl Fill {
+    /// Add an entry that the load read, unless a permit adds it. Breaks once a rebuild has
+    /// installed a complete index.
+    fn add(&self, history: &HistoryRef<'_>) -> ControlFlow<()> {
+        // This locks the index for one entry at a time, so that searches can run in between.
+        let mut state = self.state.write();
+        if state.index.identity != self.installed {
+            tracing::info!("A rebuild installed a complete search index; stopping the load");
+            return ControlFlow::Break(());
+        }
+        if !self.registered.lock().contains(&history.id) {
+            state.index.add(history, self.now.as_second());
+        }
+        drop(state);
+        ControlFlow::Continue(())
+    }
+
+    /// End the fill after its load finished.
+    fn finish(mut self) {
+        self.finished = true;
+    }
+}
+
+impl Drop for Fill {
     fn drop(&mut self) {
-        let mut state = self.shared.state.write();
+        let mut state = self.state.write();
         // A rebuild that installed during the fill replaced the index with a complete one.
         state.fill = if self.finished || state.index.identity != self.installed {
             FillState::Filled
@@ -173,7 +199,8 @@ impl Drop for Fill<'_> {
 /// The most recently started rebuild that finishes its load ends up installed.
 #[derive(Debug)]
 pub struct SharedSearchIndex {
-    state: RwLock<SharedState>,
+    /// A [`Fill`] shares it with the blocking thread that loads the entries.
+    state: Arc<RwLock<SharedState>>,
     /// An [`AddPermit`] holds this lock for reading. It holds the lock from before its entries are
     /// written to the database until they are added.
     ///
@@ -185,12 +212,12 @@ pub struct SharedSearchIndex {
 impl From<SearchIndex> for SharedSearchIndex {
     fn from(index: SearchIndex) -> Self {
         Self {
-            state: RwLock::new(SharedState {
+            state: Arc::new(RwLock::new(SharedState {
                 frecency_multipliers: index.settings().frecency_multipliers,
                 index,
                 pending: Vec::new(),
                 fill: FillState::Filled,
-            }),
+            })),
             add_lock: tokio::sync::RwLock::new(()),
         }
     }
@@ -213,11 +240,11 @@ impl SharedSearchIndex {
         RwLockReadGuard::map(self.state.read(), |state| &state.index)
     }
 
-    /// Load every history entry from `db` into the installed index, one page at a time.
+    /// Load every history entry from `db` into the installed index, one entry at a time.
     ///
     /// Use this to fill an [unfilled][`Self::unfilled`] index. Compared to a rebuild, which would
-    /// keep the empty index installed until its whole load finishes, here searches see each page as
-    /// soon as it is added. Pages are read newest first, so recent history shows up first.
+    /// keep the empty index installed until its whole load finishes, here searches see each entry
+    /// as soon as it is added. Entries are read newest first, so recent history shows up first.
     ///
     /// Entries that are added through an [`AddPermit`] end up in the index exactly once. That holds
     /// both before and during the load. If a rebuild installs another index during the load, the
@@ -225,34 +252,14 @@ impl SharedSearchIndex {
     /// waiting for a fill. For example, a rebuild may have installed first, or a fill already ran.
     ///
     /// If the load fails or this future is dropped before the load finishes, the index keeps the
-    /// pages that it loaded. Searches and adds keep using it. Call [`Self::reload_if_incomplete`]
+    /// entries that it loaded. Searches and adds keep using it. Call [`Self::reload_if_incomplete`]
     /// to load the rest.
     pub async fn fill(&self, db: &Sqlite) -> Result<(), LoadFromDbError> {
-        self.fill_from(SearchIndex::history_pages(db)).await
-    }
-
-    /// The core of [`Self::fill`], using the history pages from `pages`.
-    async fn fill_from(
-        &self,
-        pages: impl Stream<Item = Result<Vec<History>, LoadFromDbError>>,
-    ) -> Result<(), LoadFromDbError> {
-        let Some(mut fill) = self.start_fill().await else {
+        let Some(fill) = self.start_fill().await else {
             tracing::info!("The search index isn't waiting for a fill; skipping the load");
             return Ok(());
         };
-        let mut pages = pin!(pages);
-        while let Some(page) = pages.try_next().await? {
-            let mut state = self.state.write();
-            if state.index.identity != fill.installed {
-                tracing::info!("A rebuild installed a complete search index; stopping the load");
-                break;
-            }
-            // A permit adds each registered entry, so the load skips it.
-            let registered = fill.registered.lock();
-            let unregistered = page.iter().filter(|history| !registered.contains(&history.id));
-            state.index.add_history_at(unregistered, fill.now);
-        }
-        fill.finished = true;
+        SearchIndex::scan_history(db, fill, |fill, history| fill.add(history)).await?.finish();
         Ok(())
     }
 
@@ -309,7 +316,7 @@ impl SharedSearchIndex {
     }
 
     /// Start a fill, if the installed index is waiting for one.
-    async fn start_fill(&self) -> Option<Fill<'_>> {
+    async fn start_fill(&self) -> Option<Fill> {
         // Wait for adds in progress to finish. Those adds were ignored, and their entries are in
         // the database before the load starts. Permits taken after this point record their
         // entries with the fill.
@@ -321,7 +328,7 @@ impl SharedSearchIndex {
         let registered = Arc::new(Mutex::default());
         state.fill = FillState::Filling(registered.clone());
         Some(Fill {
-            shared: self,
+            state: self.state.clone(),
             registered,
             installed: state.index.identity.clone(),
             now: Timestamp::now(),
@@ -643,7 +650,7 @@ impl SyncPermit<'_> {
 #[cfg(test)]
 mod tests {
     use atuin_common::filter::OrFilter;
-    use futures::{StreamExt as _, stream};
+    use futures::{FutureExt as _, Stream, StreamExt as _, stream};
     use rstest::rstest;
 
     use super::*;
@@ -671,6 +678,24 @@ mod tests {
                 panic!("rebuild {tag} didn't start");
             };
             rebuild
+        }
+
+        /// [`Self::fill`] with the entries in `pages`.
+        async fn fill_from(
+            &self,
+            pages: impl Stream<Item = Result<Vec<History>, LoadFromDbError>>,
+        ) -> Result<(), LoadFromDbError> {
+            let Some(fill) = self.start_fill().await else {
+                return Ok(());
+            };
+            let mut pages = std::pin::pin!(pages);
+            while let Some(page) = pages.try_next().await? {
+                if page.iter().any(|history| fill.add(&history.into()).is_break()) {
+                    break;
+                }
+            }
+            fill.finish();
+            Ok(())
         }
     }
 
@@ -814,6 +839,96 @@ mod tests {
             assert_eq!(count(&index, name), 1, "{name}");
         }
         drop(index);
+    }
+
+    /// How a [`SharedSearchIndex`] loads its entries from the database.
+    #[derive(Debug, Clone, Copy)]
+    enum Load {
+        Fill,
+        Rebuild,
+    }
+
+    /// Entries that are written while another thread reads the database end up in the index
+    /// exactly once. This holds wherever the load is when a permit writes an entry.
+    #[rstest]
+    #[tokio::test]
+    async fn load_from_db_counts_entries_added_meanwhile_once(
+        #[values(Load::Fill, Load::Rebuild)] load: Load,
+    ) {
+        const SAVED: u32 = 20_000;
+        const ADDED: u32 = 200;
+        // In an in-memory database, each write would wait for the page that the load is reading.
+        let dir = tempfile::tempdir().unwrap();
+        let timeout = std::time::Duration::from_secs(5);
+        let db = Sqlite::new(dir.path().join("history.db"), timeout).await.unwrap();
+        // The load reads the entries in descending order of their ids. The entries that are added
+        // have ids between those of the saved entries, so that the load reaches many of them.
+        let now = Timestamp::now();
+        let run = |command, id: u32| {
+            let time = now - jiff::SignedDuration::from_secs(i64::from(2 * SAVED - id));
+            let mut history = make_history(command, "/tmp", time);
+            history.id = HistoryId::new(uuid::Uuid::from_u128(id.into()));
+            history
+        };
+        let saved: Vec<_> = (0..SAVED).map(|i| run("echo saved", 2 * i)).collect();
+        db.save_bulk(&saved).await.unwrap();
+
+        let shared = match load {
+            Load::Fill => SharedSearchIndex::unfilled(SearchIndexSettings::default()),
+            Load::Rebuild => SharedSearchIndex::from(SearchIndex::default()),
+        };
+        let loading = async {
+            match load {
+                Load::Fill => shared.fill(&db).await.unwrap(),
+                Load::Rebuild => drop(
+                    shared.rebuild(&db, |settings| Some(settings.latest.clone())).await.unwrap(),
+                ),
+            }
+        };
+        let adding = async {
+            for i in 0..ADDED {
+                let entry = run("echo added", 2 * (i * SAVED / ADDED) + 1);
+                add_through_permit(&shared, Some(&db), &entry).await;
+            }
+        };
+        tokio::join!(loading, adding);
+
+        let index = shared.read();
+        assert_eq!(count(&index, "echo saved"), SAVED);
+        assert_eq!(count(&index, "echo added"), ADDED);
+        drop(index);
+    }
+
+    /// A load whose future is dropped stops before its next entry, and then ends its fill. Entries
+    /// that permits add around that time are counted once.
+    #[rstest]
+    #[tokio::test]
+    async fn dropped_fill_ends_as_incomplete(#[future(awt)] db: Sqlite) {
+        let now = Timestamp::now();
+        let saved: Vec<_> = (1..=1000)
+            .map(|i| make_history("echo saved", "/tmp", now - jiff::SignedDuration::from_secs(i)))
+            .collect();
+        db.save_bulk(&saved).await.unwrap();
+        let shared = SharedSearchIndex::unfilled(SearchIndexSettings::default());
+
+        let fill = shared.start_fill().await.unwrap();
+        // The load can't add an entry until the lock is released. By then its future is dropped.
+        let locked = shared.read();
+        let load = SearchIndex::scan_history(&db, fill, |fill, history| fill.add(history));
+        assert!(load.now_or_never().is_none());
+        drop(locked);
+
+        add_through_permit(&shared, Some(&db), &make_history("echo added", "/tmp", now)).await;
+        while matches!(shared.state.read().fill, FillState::Filling(_)) {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+
+        assert!(matches!(shared.state.read().fill, FillState::Incomplete));
+        assert!(shared.read().invocations("echo saved") <= 1);
+        assert_eq!(count(&shared.read(), "echo added"), 1);
+        shared.reload_if_incomplete(&db).await.unwrap();
+        assert_eq!(count(&shared.read(), "echo added"), 1);
+        assert_eq!(count(&shared.read(), "echo saved"), 1000);
     }
 
     /// A fill stops adding pages once a rebuild installs a complete index.

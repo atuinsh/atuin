@@ -25,10 +25,15 @@ use tracing::instrument;
 use super::history::History;
 use super::ordering;
 use super::settings::{Dialect, FilterMode, SearchMode, Settings};
+use crate::history::builder::HistoryFromDb;
 use crate::history::{
     AuthorKind, AuthorPattern, CommandRuns, FirstAgentCommand, HistoryId, HistoryImported,
     HistoryStats, KNOWN_AGENTS, ShellSession, all_agent_author_filter, all_user_author_filter,
 };
+
+mod scan;
+
+pub use scan::ScanError;
 
 #[derive(Clone)]
 pub struct Context {
@@ -410,17 +415,13 @@ impl<'r> ::sqlx::FromRow<'r, SqliteRow> for History {
     fn from_row(row: &'r SqliteRow) -> ::sqlx::Result<Self> {
         let deleted_at: Option<i64> = row.try_get("deleted_at")?;
         let hostname: String = row.try_get("hostname")?;
-        let author: Option<String> = row.try_get("author").ok().flatten();
-        let author = author.filter(|author| !author.trim().is_empty()).unwrap_or_else(|| {
-            CmdOrigin::try_from(hostname.clone())
-                .map_or_else(|err| err.0, |origin| origin.user().into_inner().to_owned())
-        });
+        let author: Option<&str> = row.try_get("author").ok().flatten();
+        let author = HistoryFromDb::author_or_user(author, &hostname).to_owned();
         let intent: Option<String> = row.try_get("intent").ok().flatten();
         let intent = intent.filter(|intent| !intent.trim().is_empty());
         let shell: Option<String> = row.try_get("shell").ok().flatten();
         let author_kind: Option<i64> = row.try_get("author_kind").ok().flatten();
-        let author_kind =
-            author_kind.and_then(|kind| u8::try_from(kind).ok()).and_then(AuthorKind::from_repr);
+        let author_kind = author_kind.and_then(AuthorKind::from_db);
 
         Ok(Self::from_db()
             .id(row.try_get("id")?)

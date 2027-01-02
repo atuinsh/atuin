@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use atuin_client::database::Sqlite;
-use atuin_client::history::{History, HistoryId, ShellSession};
+use atuin_client::history::{HistoryId, HistoryRef, ShellSession};
 use atuin_common::filter::OrFilter;
 use easy_cast::Conv;
 use fixedbitset::FixedBitSet;
@@ -65,7 +65,7 @@ impl SessionPreload {
     ///
     /// An invocation before the start of the session marks its command. An invocation after the
     /// start changes nothing, because a command that was run before the session stays that way.
-    pub fn record(&mut self, command_index: u32, history: &History) {
+    pub fn record(&mut self, command_index: u32, history: &HistoryRef<'_>) {
         if history.timestamp < self.session.start {
             let index = usize::conv(command_index);
             let ran_before = Arc::make_mut(&mut self.ran_before);
@@ -188,7 +188,7 @@ impl LoadedSearch {
 
 #[cfg(test)]
 mod tests {
-    use atuin_client::history::{AuthorKind, HistoryId};
+    use atuin_client::history::{AuthorKind, History, HistoryId};
     use jiff::Timestamp;
     use rstest::{fixture, rstest};
     use uuid::Uuid;

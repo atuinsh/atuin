@@ -10,15 +10,14 @@
 use std::borrow::{Borrow, Cow};
 use std::cmp::Ordering;
 use std::collections::HashMap;
-use std::pin::pin;
+use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use atuin_client::database::Sqlite;
-use atuin_client::history::{History, HistoryId, ShellSession};
+use atuin_client::history::{History, HistoryId, HistoryRef, ShellSession};
 use atuin_common::string::StrExt;
 use easy_cast::Conv;
 use fixedbitset::FixedBitSet;
-use futures::{Stream, TryStreamExt, stream};
 use jiff::Timestamp;
 use lasso::Rodeo;
 use parking_lot::{Mutex, RwLock, RwLockUpgradableReadGuard};
@@ -136,35 +135,31 @@ impl SearchIndex {
 
     /// Load every history entry from `db` into this index, computing frecency as of `now`.
     ///
-    /// Each page is passed to `on_page` before it is added.
+    /// The id of each entry is passed to `on_entry` before the entry is added.
     pub(super) async fn load_from_db_at(
-        &mut self,
+        self,
         db: &Sqlite,
         now: Timestamp,
-        mut on_page: impl FnMut(&[History]),
-    ) -> Result<(), LoadFromDbError> {
-        let mut pages = pin!(Self::history_pages(db));
-        while let Some(histories) = pages.try_next().await? {
-            on_page(&histories);
-            self.add_history_at(&histories, now);
-        }
-        Ok(())
+        mut on_entry: impl FnMut(HistoryId) + Send + 'static,
+    ) -> Result<Self, LoadFromDbError> {
+        let now = now.as_second();
+        Self::scan_history(db, self, move |index, history| {
+            on_entry(history.id);
+            index.add(history, now);
+            ControlFlow::Continue(())
+        })
+        .await
     }
 
-    /// Stream every history entry in `db`, one page at a time.
-    pub(super) fn history_pages(
+    /// Pass every history entry in `db` to `visit`, newest first. See [`Sqlite::scan_live`].
+    pub(super) async fn scan_history<S: Send + 'static>(
         db: &Sqlite,
-    ) -> impl Stream<Item = Result<Vec<History>, LoadFromDbError>> {
-        stream::try_unfold(
-            db.all_paged(Self::HISTORY_LOAD_PAGE_SIZE, false),
-            |mut pager| async move {
-                match pager.next().await {
-                    Ok(Some(histories)) => Ok(Some((histories, pager))),
-                    Ok(None) => Ok(None),
-                    Err(e) => Err(LoadFromDbError(e.into())),
-                }
-            },
-        )
+        state: S,
+        visit: impl FnMut(&mut S, &HistoryRef<'_>) -> ControlFlow<()> + Send + 'static,
+    ) -> Result<S, LoadFromDbError> {
+        db.scan_live(Self::HISTORY_LOAD_PAGE_SIZE, state, visit)
+            .await
+            .map_err(|e| LoadFromDbError(e.into()))
     }
 
     /// Add history entries to the index, computing frecency as of `now`.
@@ -186,7 +181,7 @@ impl SearchIndex {
         let now = now.as_second();
 
         for history in histories {
-            if self.add(history.borrow(), now) {
+            if self.add(&history.borrow().into(), now) {
                 added += 1;
             }
             total += 1;
@@ -210,7 +205,7 @@ impl SearchIndex {
         let now = now.as_second();
 
         for history in histories {
-            if lock.write().as_mut().add(history.borrow(), now) {
+            if lock.write().as_mut().add(&history.borrow().into(), now) {
                 added += 1;
             }
             total += 1;
@@ -227,7 +222,7 @@ impl SearchIndex {
     /// * tombstones from older versions, which have `deleted_at` set
     /// * entries from shells that the index doesn't include
     /// * entries with invalid session UUIDs
-    fn add(&mut self, history: &History, now: i64) -> bool {
+    pub(super) fn add(&mut self, history: &HistoryRef<'_>, now: i64) -> bool {
         let Some(command_index) = self.add_command(history, now) else {
             return false;
         };
@@ -241,12 +236,12 @@ impl SearchIndex {
     /// The core of [`Self::add`], without the bookkeeping for session preloads.
     ///
     /// Returns the index of the entry's command in [`Self::data`], if the entry was indexed.
-    fn add_command(&mut self, history: &History, now: i64) -> Option<u32> {
+    fn add_command(&mut self, history: &HistoryRef<'_>, now: i64) -> Option<u32> {
         if !self.settings.includes(history) {
             return None;
         }
 
-        let command = history.command.as_str();
+        let command = history.command;
         if let Some(&index) = self.indices.get(command) {
             // Existing command - update invocations and frecency
             let data = &mut self.data[usize::conv(index)];
@@ -586,14 +581,15 @@ impl RemainingRuns {
     /// Fold `history`, a run of the command, into these runs. It is folded the way that an index
     /// with `settings` would add it.
     pub(super) fn add(&mut self, history: &History, settings: &SearchIndexSettings) {
-        if !settings.includes(history) {
+        let history = HistoryRef::from(history);
+        if !settings.includes(&history) {
             return;
         }
         match &mut self.data {
             Some(data) => {
-                data.add_invocation(history, &mut self.interner);
+                data.add_invocation(&history, &mut self.interner);
             }
-            None => self.data = CommandData::new(history, &mut self.interner),
+            None => self.data = CommandData::new(&history, &mut self.interner),
         }
     }
 }
@@ -711,13 +707,11 @@ pub(super) mod tests {
             settings: SearchIndexSettings,
             db: &Sqlite,
         ) -> Result<Self, LoadFromDbError> {
-            let mut new_index = Self::new(settings);
-            new_index.load_from_db(db).await?;
-            Ok(new_index)
+            Self::new(settings).load_from_db(db).await
         }
 
         /// Load every history entry from `db` into this index. Frecency is computed as of now.
-        pub(super) async fn load_from_db(&mut self, db: &Sqlite) -> Result<(), LoadFromDbError> {
+        pub(super) async fn load_from_db(self, db: &Sqlite) -> Result<Self, LoadFromDbError> {
             self.load_from_db_at(db, Timestamp::now(), |_| {}).await
         }
 
@@ -1027,10 +1021,72 @@ pub(super) mod tests {
             db.save(&run).await.unwrap();
         }
 
-        let mut index = SearchIndex::default();
-        index.load_from_db(&db).await.unwrap();
+        let index = SearchIndex::default().load_from_db(&db).await.unwrap();
 
         assert_eq!(command(&index, "cargo build").count, 3);
+    }
+
+    /// A load from the database indexes what adding every entry in it would index, in the same
+    /// order.
+    #[rstest]
+    #[case::every_shell(&[], 5)]
+    #[case::one_shell(&["zsh"], 3)]
+    #[case::one_shell_and_unknown(&["zsh", ""], 4)]
+    #[tokio::test]
+    async fn load_from_db_matches_adding_every_entry(
+        #[future(awt)] db: Sqlite,
+        #[case] shells: &[&str],
+        #[case] expected_commands: usize,
+    ) {
+        type Change = fn(&mut History);
+
+        let now = "2024-01-01T10:00:00Z".parse::<Timestamp>().unwrap();
+        let rows: [(&str, Change); 11] = [
+            ("echo zsh", |_| {}),
+            ("echo zsh", |h| h.cwd = "/other".to_owned()),
+            ("echo fish", |h| h.shell = Some("fish".to_owned())),
+            ("echo unknown shell", |h| h.shell = None),
+            ("echo agent", |h| h.author_kind = Some(AuthorKind::Agent)),
+            ("echo guessed agent", |h| h.author = "claude-code".to_owned()),
+            ("echo named like an agent", |h| {
+                h.author = "pi".to_owned();
+                h.cmd_origin = "host:pi".parse().unwrap();
+            }),
+            ("echo stated user", |h| {
+                h.author = "claude-code".to_owned();
+                h.author_kind = Some(AuthorKind::User);
+            }),
+            ("echo bad session", |h| h.session = "not a uuid".to_owned()),
+            ("echo tombstone", |h| h.deleted_at = Some(h.timestamp)),
+            ("echo zsh", |h| h.author_kind = Some(AuthorKind::Agent)),
+        ];
+        for (secs_ago, (command, change)) in (0..).zip(rows) {
+            // The database keeps one entry per timestamp, directory and command.
+            let time = now - jiff::SignedDuration::from_secs(secs_ago);
+            let mut history = make_history(command, "/tmp", time);
+            history.shell = Some("zsh".to_owned());
+            change(&mut history);
+            db.save(&history).await.unwrap();
+        }
+        let settings = SearchIndexSettings {
+            shells: OrFilter::from_list(shells.iter().map(|&s| s.to_owned()).collect::<Vec<_>>())
+                .unwrap_or_default(),
+            ..SearchIndexSettings::default()
+        };
+
+        let mut added = SearchIndex::new(settings.clone());
+        let mut pager = db.all_paged(2, false);
+        while let Some(page) = pager.next().await.unwrap() {
+            added.add_history_at(&page, now);
+        }
+        let loaded = SearchIndex::new(settings).load_from_db_at(&db, now, |_| {}).await.unwrap();
+
+        assert_eq!(loaded.command_count(), expected_commands);
+        assert_eq!(snapshot(&loaded), snapshot(&added));
+        let search = |index: &SearchIndex| -> Vec<_> {
+            index.search("", &IndexFilterMode::Global, 100).unwrap().collect()
+        };
+        assert_eq!(search(&loaded), search(&added));
     }
 
     #[rstest]

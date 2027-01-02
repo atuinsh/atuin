@@ -125,16 +125,11 @@ impl<'a> Rebuild<'a> {
 
     /// Load the rebuilt index from `db`. See [`SharedSearchIndex::rebuild`].
     pub async fn load(&self, db: &Sqlite) -> Result<SearchIndex, LoadFromDbError> {
-        let mut new_index = SearchIndex::new(self.pending.settings.clone());
-        new_index
-            .load_from_db_at(db, self.now, |page| {
-                // The load has read these entries. So they are no longer needed as leftovers.
-                let mut added = self.pending.added.lock();
-                if !added.is_empty() {
-                    for history in page {
-                        added.remove(&history.id);
-                    }
-                }
+        let pending = self.pending.clone();
+        let mut new_index = SearchIndex::new(self.pending.settings.clone())
+            .load_from_db_at(db, self.now, move |id| {
+                // The load has read this entry. So it is no longer needed as a leftover.
+                pending.added.lock().remove(&id);
             })
             .await?;
 

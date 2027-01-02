@@ -40,7 +40,7 @@ responsibility = ["os"]
 # Enables `atuin_common::rmp::frame`.
 rmp-frame = ["dep:rmp-serde"]
 # Enables `atuin_common::db::sqlite`.
-sqlite = ["db", "sqlx/sqlite", "sqlx/regexp", "dep:libsqlite3-sys", "dep:tokio-util"]
+sqlite = ["db", "sqlx/sqlite", "sqlx/regexp", "dep:libsqlite3-sys", "dep:percent-encoding", "dep:tokio-util"]
 # Enables `atuin_common::terminal`.
 terminal = ["dep:crossterm", "dep:windows-sys"]
 # Enables `atuin_common::test_utils` and `atuin_common::env::MockEnv`, for use in tests.
@@ -82,6 +82,7 @@ notify = { workspace = true }
 notify-debouncer-full = { workspace = true }
 num-traits = { workspace = true }
 parking_lot = { workspace = true }
+percent-encoding = { workspace = true, optional = true }
 prost = { workspace = true, optional = true }
 ref-cast = { workspace = true }
 regex = { workspace = true }

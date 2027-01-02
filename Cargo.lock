@@ -552,6 +552,7 @@ dependencies = [
  "objc2-foundation",
  "objc2-service-management",
  "parking_lot",
+ "percent-encoding",
  "pretty_assertions",
  "proptest",
  "prost",

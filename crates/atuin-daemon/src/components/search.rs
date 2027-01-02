@@ -122,7 +122,7 @@ impl SearchComponent {
 
     /// Populate the search index from the database.
     ///
-    /// The pages are added to the installed index as they load. Searches during the load see the
+    /// Entries are added to the installed index as they load. Searches during the load see the
     /// history that has loaded so far. See [`SharedSearchIndex::fill`].
     #[instrument(skip_all, level = Level::TRACE)]
     async fn populate_index(

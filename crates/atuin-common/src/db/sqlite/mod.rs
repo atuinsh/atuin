@@ -10,6 +10,7 @@ pub mod observe;
 use std::ffi::OsStr;
 use std::num::NonZeroU32;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 pub use builder::{Access, Journaling, PageSize, SqliteBuilder};
@@ -71,6 +72,9 @@ pub fn quote_ident(ident: &str) -> String {
 pub struct Sqlite {
     pool: SqlitePool,
 
+    /// See [`Self::reader_name`].
+    reader_name: Arc<str>,
+
     /// Sqlite has a limit on the total number of parameters you can bind in a single query.
     ///
     /// This value represents that.
@@ -113,6 +117,7 @@ impl Sqlite {
 
     async fn connect(
         opts: SqliteConnectOptions,
+        reader_name: String,
         timeout: Duration,
     ) -> Result<Self, SqliteOpenOrCreateError> {
         let pool =
@@ -121,6 +126,7 @@ impl Sqlite {
         Ok(Self {
             info: Info::new_eager_future(pool.clone()),
             pool,
+            reader_name: reader_name.into(),
             compactor: Compactor::inactive(),
         })
     }
@@ -129,6 +135,16 @@ impl Sqlite {
     #[must_use]
     pub fn pool(&self) -> &SqlitePool {
         &self.pool
+    }
+
+    /// The name that opens this database for reading, on a connection outside [the
+    /// pool](Self::pool).
+    ///
+    /// Open it with the flags `SQLITE_OPEN_READONLY` and `SQLITE_OPEN_URI`. An in-memory database
+    /// lasts only as long as the pool has a connection to it.
+    #[must_use]
+    pub fn reader_name(&self) -> &str {
+        &self.reader_name
     }
 
     /// Get metadata on the database.
