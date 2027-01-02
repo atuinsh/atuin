@@ -2259,6 +2259,78 @@ mod tests {
     use super::super::{DESKTOP_CAPTURE, SYNC, THREADS};
     use super::*;
 
+    // The URL is written straight to stdout, outside ratatui's buffer. Run the real
+    // backend in a private terminal so a cursor query cannot consume the user's input.
+    #[cfg(unix)]
+    #[rstest]
+    #[tokio::test]
+    async fn sign_in_link_clears_without_a_cursor_query(found: Found) {
+        use std::io::Read as _;
+
+        const CHILD: &str = "ATUIN_TEST_SIGN_IN_REDRAW";
+        const URL: &str = "https://example.invalid/auth/sign-in/abcdefghijklmnopqrstuvwxyz-END";
+        if let Some(next) = atuin_common::env::var_os(CHILD) {
+            let mut terminal =
+                DefaultTerminal::new(ratatui::backend::CrosstermBackend::new(io::stdout()))
+                    .unwrap();
+            let mut running = Running::default();
+            running.update(Update::Step(Step::Sync, Status::Running("Signing in".into())));
+            running.update(Update::Browser {
+                url: URL.into(),
+                code: "456789".into(),
+                opened: false,
+            });
+            running.show(&mut terminal, 0).unwrap();
+            if next == "key" {
+                running.update(Update::NeedKey(None));
+                running.show(&mut terminal, 1).unwrap();
+            } else {
+                let offer = Offer::default();
+                tokio::time::timeout(
+                    Duration::from_secs(5),
+                    pick_imports(&mut terminal, &offer, &found),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            }
+            return;
+        }
+
+        let test = concat!(module_path!(), "::sign_in_link_clears_without_a_cursor_query");
+        let (_, name) = test.split_once("::").unwrap();
+        for (next, prompt) in
+            [("key", "already has synced data"), ("import", "Import what's already here?")]
+        {
+            let pair = portable_pty::native_pty_system()
+                .openpty(portable_pty::PtySize::default())
+                .unwrap();
+            let mut cmd = portable_pty::CommandBuilder::new(std::env::current_exe().unwrap());
+            cmd.args(["--exact", name, "--nocapture"]);
+            cmd.env(CHILD, next);
+            let mut child = pair.slave.spawn_command(cmd).unwrap();
+            drop(pair.slave);
+            let mut input = pair.master.take_writer().unwrap();
+            if next == "import" {
+                input.write_all(b"q\n").unwrap();
+            }
+            let mut output = Vec::new();
+            pair.master.try_clone_reader().unwrap().read_to_end(&mut output).unwrap();
+            let status = child.wait().unwrap();
+            let raw = std::str::from_utf8(&output).unwrap();
+            assert!(!raw.contains("\x1b[6n"), "cursor query before {next}");
+            assert!(status.success(), "{raw}");
+            let mut screen = vt100::Parser::default();
+            let end = raw.find(URL).expect("the browser link") + URL.len();
+            screen.process(&output[..end]);
+            assert!(screen.screen().contents().contains(URL));
+            screen.process(&output[end..]);
+            let contents = screen.screen().contents();
+            assert!(contents.contains(prompt), "{contents}");
+            assert!(!contents.contains("-END"), "{contents}");
+        }
+    }
+
     fn sign_in_screen(running: &Running) -> (String, Option<Link>) {
         let mut terminal =
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
