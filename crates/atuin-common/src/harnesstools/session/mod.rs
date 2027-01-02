@@ -12,7 +12,7 @@ use std::time::{Duration, SystemTime};
 pub use checkpoint::Checkpoint;
 use enum_dispatch::enum_dispatch;
 pub use error::{CaptureError, MessageError, RuntimeError, WatchError};
-use futures::{Stream, StreamExt, TryStreamExt};
+use futures::{FutureExt, Stream, StreamExt, TryStreamExt};
 use jiff::Timestamp;
 pub use model::{
     Content, MessageId, ParentKind, Role, SessionEvent, SessionId, StopReason, TitleChange,
@@ -269,8 +269,15 @@ pub trait Listener {
                                     Some(_) => Some((session, from)),
                                     None => {
                                         let session = session.changed_after(since).await?;
-                                        // An import may have stored it meanwhile.
-                                        let from = checkpoint(&session.id()).await;
+                                        // An import may have stored it meanwhile. The read runs
+                                        // on its own task because the consumer doesn't poll this
+                                        // stream while it handles another session's line. Polled
+                                        // here, the read would keep its pool connection all that
+                                        // time, and the consumer may be waiting for one (#4917).
+                                        let (read, from) =
+                                            checkpoint(&session.id()).remote_handle();
+                                        tokio::spawn(read);
+                                        let from = from.await;
                                         Some((session, from))
                                     }
                                 }
