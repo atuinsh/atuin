@@ -73,8 +73,10 @@ impl OutputStore {
     pub async fn remove(&self, ids: &[HistoryId]) -> Result<(), DeleteOutputError> {
         let result = self.blob.remove(ids.iter().copied()).await;
 
-        if let Err(err) = self.index.remove(ids.iter().copied()).await {
-            warn!(?err, "failed to drop ids from the output search index");
+        if result.is_ok() {
+            if let Err(err) = self.index.remove(ids.iter().copied()).await {
+                warn!(?err, "failed to drop ids from the output search index");
+            }
         }
 
         result
@@ -426,6 +428,26 @@ mod tests {
 
         store.remove(&[hid(1)]).await.expect("remove survives index failure");
         assert!(store.get(hid(1)).await.expect("get").is_none());
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn a_failed_blob_removal_keeps_the_search_index_entry() {
+        // The blob store is authoritative, so a failed removal leaves the capture in place and
+        // must not drop its index entry. Otherwise search misses it until reconcile re-indexes.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let index = SqliteIndex::open(&dir.path().join("index.sqlite")).await.expect("open");
+        let store = OutputStore::new(
+            AnyBlobStore::Failing(FailingBlobStore),
+            AnyIndex::Sqlite(index.clone()),
+        );
+        index.insert(hid(1), "still stored", None).await.expect("insert");
+
+        assert!(store.remove(&[hid(1)]).await.is_err(), "blob removal must fail");
+
+        let ids: Vec<HistoryId> =
+            index.indexed_ids().await.try_collect().await.expect("indexed_ids");
+        assert_eq!(ids, vec![hid(1)], "a failed blob removal must not drop index entries");
     }
 
     #[rstest]
