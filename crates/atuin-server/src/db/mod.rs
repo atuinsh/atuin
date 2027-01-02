@@ -96,6 +96,9 @@ impl From<sqlx::Error> for DbError {
 
 pub type DbResult<T> = Result<T, DbError>;
 
+/// The maximum number of records returned by one page.
+pub const MAX_PAGE_SIZE: u64 = 10_000;
+
 #[derive(Clone, Debug, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct DbSettings {
     pub db_uri: OwnedDbUrl,
@@ -500,7 +503,7 @@ where
             .bind(series.tag.as_str())
             .bind(series.host_id)
             .bind(i64::conv(start))
-            .bind(i64::conv(count))
+            .bind(i64::conv(count.min(MAX_PAGE_SIZE)))
             .fetch_all(self.pool())
             .await
             .map(|records| records.into_iter().map(Into::into).collect())

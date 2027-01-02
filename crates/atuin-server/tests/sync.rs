@@ -6,6 +6,7 @@ use atuin_client::record::sqlite_store::SqliteStore;
 use atuin_client::record::sync::{ClientSource, SyncSession};
 use atuin_common::encryption::paseto_v4;
 use atuin_common::path::PathBufExt as _;
+use atuin_common::range::RangeExt as _;
 use atuin_common::utils::uuid_v7;
 use atuin_domain::record::{
     DecryptedData, EncryptedData, Host, HostId, Record, RecordId, RecordIdx, RecordTag,
@@ -13,7 +14,7 @@ use atuin_domain::record::{
 use atuin_server::db::DbSettings;
 use atuin_server::{Settings as ServerSettings, launch_with_tcp_listener};
 use easy_cast::Conv;
-use futures_util::TryFutureExt;
+use futures_util::{StreamExt as _, TryFutureExt};
 use rstest::{fixture, rstest};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
@@ -199,6 +200,28 @@ async fn download_fetches_exactly_the_missing_records(
 
     assert_eq!(local_idx, remote_max, "local store is missing records");
     assert_eq!(downloaded.len(), expected, "downloaded {downloaded:?}");
+}
+
+#[rstest]
+#[tokio::test]
+async fn next_records_caps_requested_page_size(#[future(awt)] server: TestServer) {
+    let client = server.register().await;
+    let host = HostId(uuid_v7());
+    let tag = RecordTag::Other(uuid_v7().as_simple().to_string());
+    let records: Vec<Record<EncryptedData>> =
+        (0..10_001).map(|idx| record(host, &tag, idx)).collect();
+    for records in records.chunks(1_000) {
+        client.post_records(records).await.unwrap();
+    }
+
+    let series = atuin_domain::record::RecordSeriesKey::new(host, tag);
+    let pages = client.records(&series).stream((0..1_000_000_000).chunks(1_000_000_000));
+    futures_util::pin_mut!(pages);
+
+    let page = pages.next().await.unwrap().unwrap();
+    assert_eq!(page.len(), 10_000);
+    assert_eq!(page.first().unwrap().idx, 0);
+    assert_eq!(page.last().unwrap().idx, 9_999);
 }
 
 /// Populate the local store with records `0..=local_max` and the remote with records

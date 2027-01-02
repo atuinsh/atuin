@@ -18,7 +18,7 @@ use tower_http::trace::TraceLayer;
 use super::handlers;
 use crate::client_ip::{self, TrustedProxies};
 use crate::db::models::User;
-use crate::db::{DbError, DynDatabase};
+use crate::db::{DbError, DynDatabase, MAX_PAGE_SIZE};
 use crate::handlers::{ErrorResponseStatus, RespExt};
 use crate::metrics;
 use crate::settings::Settings;
@@ -110,7 +110,7 @@ fn capabilities() -> CapServer {
         .expect("CapabilitiesCap is registered exactly once")
         .add(PageSizeCap {
             version: 1,
-            page_size: 100,
+            page_size: MAX_PAGE_SIZE,
         })
         .expect("PageSizeCap is registered exactly once")
 }
