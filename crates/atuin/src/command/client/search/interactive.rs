@@ -3246,6 +3246,29 @@ mod tests {
         assert_eq!(state.results_state.selected(), 0);
     }
 
+    #[rstest]
+    fn test_vim_noop_sequence_frees_prefix_key(#[with(KeymapMode::VimNormal)] mut state: State) {
+        use std::collections::HashMap;
+
+        use atuin_client::settings::KeyBindingConfig;
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let mut settings = Settings::utc();
+        settings.keymap_mode = KeymapMode::VimNormal;
+        settings.keymap.vim_normal = HashMap::from([
+            ("d".to_string(), KeyBindingConfig::Simple("delete".to_string())),
+            ("d d".to_string(), KeyBindingConfig::Simple("noop".to_string())),
+        ]);
+        let settings = Arc::new(settings);
+        state.keymaps = super::KeymapSet::from_settings(&settings);
+        state.results_state.select(42);
+
+        let d_event = KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE);
+        let result = state.handle_key_input(&settings, &d_event);
+        assert!(matches!(result, InputAction::Delete(42)));
+        assert_eq!(state.pending_vim_key, None);
+    }
+
     // Ctrl+{d,u,f,b} in vim-normal mode should return Continue and clear any
     // pending vim key. (Scroll amount depends on max_entries, which is 0 in tests.)
     #[rstest]
