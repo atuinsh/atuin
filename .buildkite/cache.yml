@@ -37,7 +37,8 @@ caches:
       # v3: check and clippy build different feature sets, and the tests
       # build in build-tests.
       # v4: the macOS tests step also checks --all-features.
-      - v4
+      # v5: v4's entries from Rust 1.101 have the workspace crates in them.
+      - v5
       - agent: step
       - agent: os
       - agent: arch
