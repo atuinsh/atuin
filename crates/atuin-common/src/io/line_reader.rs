@@ -54,6 +54,9 @@ impl Line {
         if end == 0 || file.metadata()?.len() < end {
             return Ok(None);
         }
+        // A reader passes over a line longer than MAX_LINE_BYTES. Read back no further than its
+        // body, its newline, and the newline before it, so an overlong line is not handed out.
+        let max_window = u64::try_from(MAX_LINE_BYTES).expect("a byte count fits u64") + 2;
         let mut window = READ_CHUNK_BYTES;
         loop {
             let start = end.saturating_sub(window);
@@ -66,12 +69,16 @@ impl Line {
             let from = match memchr::memrchr(b'\n', body) {
                 Some(newline) => newline + 1,
                 None if start == 0 => 0,
+                None if window >= max_window => return Ok(None),
                 None => {
-                    window = window.saturating_mul(2);
+                    window = window.saturating_mul(2).min(max_window);
                     continue;
                 }
             };
             let to = body.len();
+            if to - from > MAX_LINE_BYTES {
+                return Ok(None);
+            }
             return Ok(Some(Self {
                 end,
                 bytes: Bytes::from(buf).slice(from..to),
@@ -749,6 +756,20 @@ mod tests {
         let end = u64::try_from(before.len() + long.len() + 1).unwrap();
         let found = Line::ending_at(&File::open(&file.path).unwrap(), end).unwrap();
         assert_eq!(found.map(|line| line.bytes), Some(Bytes::from(long)));
+    }
+
+    #[rstest]
+    #[case::at_the_longest(MAX_LINE_BYTES, true)]
+    #[case::past_the_longest(MAX_LINE_BYTES + 1, false)]
+    fn ending_at_reads_no_line_longer_than_the_longest(#[case] len: usize, #[case] found: bool) {
+        let long = vec![b'm'; len];
+        let file = file(&[&long[..], b"\n"].concat());
+        let end = long.len() as u64 + 1;
+        let line = Line::ending_at(&File::open(&file.path).unwrap(), end).unwrap();
+        assert_eq!(line.is_some(), found);
+        if let Some(line) = line {
+            assert_eq!(line.bytes.as_ref(), long.as_slice());
+        }
     }
 
     #[derive(Debug, Clone)]
