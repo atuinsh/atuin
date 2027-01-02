@@ -95,6 +95,39 @@ impl TerminalInput {
 
 const TAB_TITLES: [&str; 2] = ["Search", "Inspect"];
 
+#[cfg(not(target_os = "windows"))]
+#[derive(Clone, Copy)]
+struct KeyboardEnhancementState {
+    enabled: bool,
+    pushed: bool,
+}
+
+#[cfg(not(target_os = "windows"))]
+impl KeyboardEnhancementState {
+    fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            pushed: false,
+        }
+    }
+
+    fn flags_to_push(self) -> Option<KeyboardEnhancementFlags> {
+        self.enabled.then_some(
+            KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+                | KeyboardEnhancementFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES
+                | KeyboardEnhancementFlags::REPORT_ALTERNATE_KEYS,
+        )
+    }
+
+    fn mark_pushed(&mut self) {
+        self.pushed = true;
+    }
+
+    fn should_pop(self) -> bool {
+        self.pushed
+    }
+}
+
 /// Tells the shell integration to execute the returned line instead of inserting it.
 const ACCEPT_PREFIX: &str = "__atuin_accept__:";
 
@@ -1796,17 +1829,29 @@ struct Stdout {
     writer: Writer,
     inline_mode: bool,
     no_mouse: bool,
+    #[cfg(not(target_os = "windows"))]
+    keyboard_enhancement: KeyboardEnhancementState,
     _on_abort: OnPanicAbort,
     _raw_mode: RawModeGuard,
 }
 
 impl Stdout {
-    pub fn new(inline_mode: bool, no_mouse: bool) -> std::io::Result<Self> {
+    pub fn new(
+        inline_mode: bool,
+        no_mouse: bool,
+        keyboard_enhancement: bool,
+    ) -> std::io::Result<Self> {
         let raw_mode = RawModeGuard::enable()?;
         let on_abort = OnPanicAbort::new(Box::new(move || {
             if let Ok(mut writer) = Writer::new() {
                 // Logging could wait for a lock that the panicking thread holds.
-                Self::restore(&mut writer, inline_mode, no_mouse, |_, _| {});
+                Self::restore(
+                    &mut writer,
+                    inline_mode,
+                    no_mouse,
+                    keyboard_enhancement,
+                    |_, _| {},
+                );
             }
         }));
 
@@ -1822,23 +1867,26 @@ impl Stdout {
 
         execute!(writer, event::EnableBracketedPaste)?;
 
-        #[cfg(not(target_os = "windows"))]
-        execute!(
-            writer,
-            PushKeyboardEnhancementFlags(
-                KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
-                    | KeyboardEnhancementFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES
-                    | KeyboardEnhancementFlags::REPORT_ALTERNATE_KEYS
-            ),
-        )?;
-
-        Ok(Self {
+        let stdout = Self {
             writer,
             inline_mode,
             no_mouse,
+            #[cfg(not(target_os = "windows"))]
+            keyboard_enhancement: KeyboardEnhancementState::new(keyboard_enhancement),
             _on_abort: on_abort,
             _raw_mode: raw_mode,
-        })
+        };
+
+        #[cfg(not(target_os = "windows"))]
+        let mut stdout = stdout;
+
+        #[cfg(not(target_os = "windows"))]
+        if let Some(flags) = stdout.keyboard_enhancement.flags_to_push() {
+            execute!(stdout.writer, PushKeyboardEnhancementFlags(flags))?;
+            stdout.keyboard_enhancement.mark_pushed();
+        }
+
+        Ok(stdout)
     }
 
     /// Undo what [`Self::new`] did to the terminal, except for raw mode, telling `on_error` of each
@@ -1847,10 +1895,14 @@ impl Stdout {
         writer: &mut Writer,
         inline_mode: bool,
         no_mouse: bool,
+        pop_keyboard_enhancement: bool,
         on_error: impl Fn(&'static str, std::io::Error),
     ) {
+        #[cfg(target_os = "windows")]
+        let _ = pop_keyboard_enhancement;
+
         #[cfg(not(target_os = "windows"))]
-        if let Err(e) = execute!(writer, PopKeyboardEnhancementFlags) {
+        if pop_keyboard_enhancement && let Err(e) = execute!(writer, PopKeyboardEnhancementFlags) {
             on_error("pop keyboard enhancement flags", e);
         }
 
@@ -1875,9 +1927,20 @@ impl Stdout {
 
 impl Drop for Stdout {
     fn drop(&mut self) {
-        Self::restore(&mut self.writer, self.inline_mode, self.no_mouse, |failed, e| {
-            tracing::error!(?e, "Failed to {failed}");
-        });
+        #[cfg(not(target_os = "windows"))]
+        let pop_keyboard_enhancement = self.keyboard_enhancement.should_pop();
+        #[cfg(target_os = "windows")]
+        let pop_keyboard_enhancement = false;
+
+        Self::restore(
+            &mut self.writer,
+            self.inline_mode,
+            self.no_mouse,
+            pop_keyboard_enhancement,
+            |failed, e| {
+                tracing::error!(?e, "Failed to {failed}");
+            },
+        );
     }
 }
 
@@ -2003,7 +2066,11 @@ pub async fn history(
 
     let popup_mode = saved_screen.is_some();
 
-    let stdout = Stdout::new(inline_height > 0, settings.no_mouse)?;
+    let stdout = Stdout::new(
+        inline_height > 0,
+        settings.no_mouse,
+        settings.keyboard_enhancement,
+    )?;
 
     // In popup mode, clear the popup region on the physical terminal before
     // ratatui takes over. Ratatui's diff-based rendering compares against an
@@ -2564,6 +2631,35 @@ mod tests {
     use crate::command::client::search::engines::{self, SearchState};
     use crate::command::client::search::history_list::ListState;
     use crate::command::client::search::keybindings::Action;
+
+    #[cfg(not(target_os = "windows"))]
+    use super::KeyboardEnhancementState;
+
+    #[cfg(not(target_os = "windows"))]
+    #[rstest]
+    fn keyboard_enhancement_push_and_pop_are_paired() {
+        let mut enabled = KeyboardEnhancementState::new(true);
+        let flags = enabled.flags_to_push().unwrap();
+        assert!(flags.contains(
+            ratatui::crossterm::event::KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+        ));
+        assert!(flags.contains(
+            ratatui::crossterm::event::KeyboardEnhancementFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES
+        ));
+        assert!(
+            flags.contains(
+                ratatui::crossterm::event::KeyboardEnhancementFlags::REPORT_ALTERNATE_KEYS
+            )
+        );
+        assert!(!enabled.should_pop());
+
+        enabled.mark_pushed();
+        assert!(enabled.should_pop());
+
+        let disabled = KeyboardEnhancementState::new(false);
+        assert!(disabled.flags_to_push().is_none());
+        assert!(!disabled.should_pop());
+    }
 
     #[fixture]
     fn settings() -> Arc<Settings> {
