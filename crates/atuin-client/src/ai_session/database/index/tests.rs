@@ -2,6 +2,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
+use atuin_common::fs::lock::{LockMode, LockOptions};
 use futures::TryStreamExt as _;
 use proptest::prelude::*;
 use rstest::{fixture, rstest};
@@ -9,6 +10,7 @@ use tempfile::TempDir;
 
 use super::super::tests::{host, message_in, sample_handle, search, search_in, tree_row};
 use super::super::{AiSessionDatabase, QueryTerms};
+use super::worker::Held;
 use super::{Cache, Candidates, Commit, FIELDS, FORMAT, IndexDir, Scope, worker};
 use crate::ai_session::{SearchTerms, SessionFilter, ThreadDeletion};
 
@@ -34,11 +36,17 @@ async fn refresh(home: &TempDir, validate: bool) -> Commit {
 
 /// Run the worker once. An empty database has no index.
 async fn try_refresh(home: &TempDir, validate: bool) -> Option<Commit> {
+    refresh_held(home, validate, &mut None).await
+}
+
+/// Run the worker once more, with the index that it kept open.
+async fn refresh_held(home: &TempDir, validate: bool, held: &mut Option<Held>) -> Option<Commit> {
     let path = home.path().join("threads.db");
     let root = IndexDir::of(&path);
     atuin_common::fs::private::ensure_private_dir(&root).await.unwrap();
     let (_wake, stop) = tokio::sync::watch::channel(());
-    worker::refresh(&path, &root, validate, &stop, &Default::default()).unwrap();
+    *held =
+        worker::refresh(&path, &root, validate, &stop, &Default::default(), held.take()).unwrap();
     let conn = rusqlite::Connection::open(&path).unwrap();
     let commit = Commit::read(&conn).unwrap()?;
     let index = tantivy::Index::open_in_dir(commit.path(&root)).unwrap();
@@ -334,10 +342,19 @@ async fn deletions_remove_hits_across_commits_without_replacing_the_index(home: 
 #[case::damage("corrupt")]
 #[case::missing_postings("segment")]
 #[tokio::test]
-async fn an_unusable_index_is_replaced_from_sqlite(home: TempDir, #[case] failure: &str) {
+async fn an_unusable_index_is_replaced_from_sqlite(
+    home: TempDir,
+    #[case] failure: &str,
+    #[values(false, true)] keep_open: bool,
+) {
     let db = writer(&home).await;
     db.append(&message_in(&sample_handle(), 1, "woodland")).await.unwrap();
-    let first = publish(&home).await;
+    let mut held = None;
+    let first = refresh_held(&home, true, &mut held).await.unwrap();
+    assert_eq!(held.is_some(), cfg!(unix));
+    if !keep_open {
+        held = None;
+    }
     let dir = first.path(&IndexDir::of(&home.path().join("threads.db")));
     let conn = rusqlite::Connection::open(home.path().join("threads.db")).unwrap();
     match failure {
@@ -355,7 +372,7 @@ async fn an_unusable_index_is_replaced_from_sqlite(home: TempDir, #[case] failur
         _ => unreachable!(),
     }
     assert_eq!(search(&db, "woodland").await.len(), 1);
-    let next = refresh(&home, false).await;
+    let next = refresh_held(&home, false, &mut held).await.unwrap();
     assert_ne!(first.directory, next.directory);
     assert!(!dir.exists());
     assert_eq!(search(&db, "woodland").await.len(), 1);
@@ -586,6 +603,7 @@ impl Step {
         home: &TempDir,
         indexed: &AiSessionDatabase,
         scanned: &AiSessionDatabase,
+        held: &mut Option<Held>,
     ) {
         match self {
             Self::Say {
@@ -604,7 +622,7 @@ impl Step {
                 }
             }
             Self::Publish => {
-                try_refresh(home, false).await;
+                refresh_held(home, false, held).await;
             }
             Self::Forget(n) => {
                 for db in [indexed, scanned] {
@@ -640,8 +658,9 @@ fn an_index_finds_what_reading_every_message_finds() {
             let home = home();
             let indexed = writer(&home).await;
             let scanned = AiSessionDatabase::in_memory().await.unwrap();
+            let mut held = None;
             for (at, step) in (0..).zip(&steps) {
-                step.apply(at, &home, &indexed, &scanned).await;
+                step.apply(at, &home, &indexed, &scanned, &mut held).await;
             }
             let filters = [None, Some("café"), Some("at")].map(|branch| SessionFilter {
                 branch: branch.map(str::to_owned),
@@ -751,7 +770,7 @@ async fn searches_skip_the_backlog_only_during_reindexing(home: TempDir) {
     drop(wake);
     let progress = parking_lot::Mutex::default();
     atuin_common::fs::private::ensure_private_dir(&root).await.unwrap();
-    worker::refresh(&path, &root, false, &stop, &progress).unwrap();
+    worker::refresh(&path, &root, false, &stop, &progress, None).unwrap();
     assert_eq!(*progress.lock(), Some(0));
     let picked = async |reindexing| {
         reader
@@ -784,7 +803,7 @@ async fn searches_skip_the_backlog_only_during_reindexing(home: TempDir) {
     let mut pending = tree_row("second", None, 2, "meadow");
     pending.session_title = Some("hilltop".into());
     db.append(&pending).await.unwrap();
-    worker::refresh(&path, &root, false, &stop, &progress).unwrap();
+    worker::refresh(&path, &root, false, &stop, &progress, None).unwrap();
     assert_eq!(*progress.lock(), Some(50));
     let displayed = async |word: &str, reindexing| {
         reader
@@ -828,7 +847,7 @@ async fn a_failed_build_leaves_nothing_behind(home: TempDir) {
     )
     .unwrap();
     let (_wake, stop) = tokio::sync::watch::channel(());
-    worker::refresh(&path, &root, true, &stop, &Default::default()).unwrap_err();
+    worker::refresh(&path, &root, true, &stop, &Default::default(), None).unwrap_err();
     let left = std::fs::read_dir(&root).unwrap().filter(|entry| {
         entry.as_ref().unwrap().file_name().to_string_lossy().starts_with("index-")
     });
@@ -943,4 +962,137 @@ async fn titles_come_from_the_database_if_the_index_is_ahead_of_it(home: TempDir
     let snapshot = Cache::default().snapshot(&conn).unwrap();
     let query = QueryTerms::parse(&SearchTerms::Typed("beta".into()));
     assert_eq!(snapshot.candidates(&query, Scope::Title, None).hits.count(), 1);
+}
+
+/// The files of the segments in `dir`, without what Tantivy rewrites.
+#[cfg(unix)]
+fn segment_files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext != "json" && ext != "lock"))
+        .collect()
+}
+
+/// Nobody can open the files of the earlier segments here, so an update that opened one would fail
+/// and build another index.
+#[cfg(unix)]
+#[rstest]
+#[tokio::test]
+async fn updates_do_not_open_unchanged_segments_again(home: TempDir) {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let db = writer(&home).await;
+    let session = sample_handle();
+    let titled = |index, text: &str, title: &str| {
+        let mut msg = message_in(&session, index, text);
+        msg.session_title = Some(title.into());
+        msg
+    };
+    let path = home.path().join("threads.db");
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let mut held = None;
+    let mut directory = None;
+    // Enough updates for a merge, which reads the segments that it replaces.
+    for i in 0..20 {
+        // Each new title deletes the previous one from its segment.
+        db.append(&titled(i, "woodland", &format!("title{i}"))).await.unwrap();
+        let root = IndexDir::of(&path);
+        atuin_common::fs::private::ensure_private_dir(&root).await.unwrap();
+        let (_wake, stop) = tokio::sync::watch::channel(());
+        held = worker::refresh(&path, &root, i == 0, &stop, &Default::default(), held).unwrap();
+        let commit = Commit::read(&conn).unwrap().unwrap();
+        assert_eq!(commit.through, i + 1);
+        assert_eq!(*directory.get_or_insert(commit.directory), commit.directory);
+        for file in segment_files(&commit.path(&root)) {
+            std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o000)).unwrap();
+        }
+    }
+}
+
+/// Another daemon can take over the index and give it back, and it can exit before it publishes its
+/// last commit. Its segments are not in the list of files that this process read earlier.
+#[rstest]
+#[tokio::test]
+async fn an_index_that_another_daemon_updated_is_opened_again(
+    home: TempDir,
+    #[values(true, false)] published: bool,
+) {
+    let db = writer(&home).await;
+    let mut held = None;
+    db.append(&message_in(&sample_handle(), 1, "woodland")).await.unwrap();
+    refresh_held(&home, true, &mut held).await;
+    db.append(&message_in(&sample_handle(), 2, "woodland")).await.unwrap();
+    publish(&home).await;
+    if !published {
+        let conn = rusqlite::Connection::open(home.path().join("threads.db")).unwrap();
+        conn.execute("UPDATE search_commit SET through_seq = 1", []).unwrap();
+    }
+    db.append(&message_in(&sample_handle(), 3, "woodland")).await.unwrap();
+    let last = refresh_held(&home, false, &mut held).await.unwrap();
+    assert_eq!(last.through, 3);
+    let dir = last.path(&IndexDir::of(&home.path().join("threads.db")));
+    let index = tantivy::Index::open_in_dir(dir).unwrap();
+    let managed = index.directory().list_managed_files();
+    for segment in index.load_metas().unwrap().segments {
+        let postings = segment.relative_path(tantivy::index::SegmentComponent::Postings);
+        assert!(managed.contains(&postings));
+    }
+}
+
+/// Another daemon can also exit before Tantivy commits. Its files are only in Tantivy's list of
+/// managed files, and they hold text that nothing else would delete.
+#[rstest]
+#[tokio::test]
+async fn files_that_another_daemon_abandoned_are_deleted(home: TempDir) {
+    let db = writer(&home).await;
+    db.append(&message_in(&sample_handle(), 1, "woodland")).await.unwrap();
+    let mut held = None;
+    let first = refresh_held(&home, true, &mut held).await.unwrap();
+    let dir = first.path(&IndexDir::of(&home.path().join("threads.db")));
+    let postings = || {
+        std::fs::read_dir(&dir)
+            .unwrap()
+            .filter(|entry| {
+                entry.as_ref().unwrap().path().extension().is_some_and(|ext| ext == "idx")
+            })
+            .count()
+    };
+    {
+        let other = tantivy::Index::open_in_dir(&dir).unwrap();
+        let mut writer = other.writer_with_num_threads(1, 32 * 1024 * 1024).unwrap();
+        let mut doc = tantivy::TantivyDocument::default();
+        doc.add_i64(FIELDS.id, 2);
+        doc.add_text(FIELDS.body, "abandoned");
+        writer.add_document(doc).unwrap();
+        drop(writer.prepare_commit().unwrap());
+    }
+    assert_eq!(postings(), 2);
+    db.append(&message_in(&sample_handle(), 2, "woodland")).await.unwrap();
+    let next = refresh_held(&home, false, &mut held).await.unwrap();
+    assert_eq!(next.directory, first.directory);
+    // The two that hold the messages.
+    assert_eq!(postings(), 2);
+}
+
+/// While another daemon has the lock, this one must not write, and must not keep old files open.
+#[rstest]
+#[tokio::test]
+async fn an_index_that_another_daemon_is_writing_is_left_alone(home: TempDir) {
+    let db = writer(&home).await;
+    db.append(&message_in(&sample_handle(), 1, "woodland")).await.unwrap();
+    let mut held = None;
+    let first = refresh_held(&home, false, &mut held).await.unwrap();
+    let root = IndexDir::of(&home.path().join("threads.db"));
+    let lock = LockOptions {
+        create: true,
+        mode: LockMode::Exclusive,
+    }
+    .try_open(&root.join("writer.lock"))
+    .unwrap();
+    db.append(&message_in(&sample_handle(), 2, "woodland")).await.unwrap();
+    assert_eq!(refresh_held(&home, false, &mut held).await.unwrap(), first);
+    assert!(held.is_none());
+    drop(lock);
+    assert_eq!(refresh_held(&home, false, &mut held).await.unwrap().through, 2);
 }
