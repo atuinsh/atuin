@@ -61,15 +61,14 @@ pub enum Shell {
 pub struct RuntimeOptions {
     pub(crate) debug_markers: bool,
     pub(crate) shell: Vec<OsString>,
-    pub(crate) command_capture: Box<dyn FnOnce() -> Option<CaptureConfig>>,
+    pub(crate) command_capture: StartCapture,
 }
 
+type StartCapture =
+    Box<dyn FnOnce() -> (Option<CaptureConfig>, Option<tokio::task::JoinHandle<()>>)>;
+
 impl RuntimeOptions {
-    fn new(
-        debug_markers: bool,
-        shell: Vec<OsString>,
-        command_capture: Box<dyn FnOnce() -> Option<CaptureConfig>>,
-    ) -> Self {
+    fn new(debug_markers: bool, shell: Vec<OsString>, command_capture: StartCapture) -> Self {
         Self {
             debug_markers: debug_markers || env_flag("ATUIN_PTY_PROXY_DEBUG"),
             shell,
@@ -82,6 +81,19 @@ impl PtyProxy {
     /// `command_capture` is called on the proxy's runtime, so it can spawn the task that drains
     /// what its sink is handed.
     pub fn run(self, command_capture: impl FnOnce() -> Option<CaptureConfig> + 'static) {
+        self.run_inner(Box::new(move || (command_capture(), None)));
+    }
+
+    /// As [`Self::run`], but give a background forwarder time to deliver queued output
+    /// after the shell exits. The task should finish once the sink is dropped.
+    pub fn run_with_forwarder(
+        self,
+        start: impl FnOnce() -> Option<(CaptureConfig, tokio::task::JoinHandle<()>)> + 'static,
+    ) {
+        self.run_inner(Box::new(move || start().unzip()));
+    }
+
+    fn run_inner(self, command_capture: StartCapture) {
         if self.cmd.is_some() && !self.shell.is_empty() {
             eprintln!("atuin pty-proxy: --shell only applies when no subcommand is given");
             std::process::exit(2);
@@ -96,16 +108,14 @@ impl PtyProxy {
             Some(Cmd::RexReader) => crate::rex::read(RuntimeOptions::new(
                 self.debug_markers,
                 self.shell,
-                Box::new(command_capture),
+                command_capture,
             )),
             // Marker labels are written into the output, which only a proxy can do.
             Some(Cmd::RexStart) if env_flag("ATUIN_PTY_PROXY_DEBUG") => std::process::exit(1),
             Some(Cmd::RexStart) => std::process::exit(crate::rex::start()),
-            None => runtime::main(RuntimeOptions::new(
-                self.debug_markers,
-                self.shell,
-                Box::new(command_capture),
-            )),
+            None => {
+                runtime::main(RuntimeOptions::new(self.debug_markers, self.shell, command_capture));
+            }
         }
     }
 }

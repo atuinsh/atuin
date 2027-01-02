@@ -23,6 +23,7 @@ pub enum Msg {
         cols: u16,
     },
     ScreenRequest(oneshot::Sender<Vec<u8>>),
+    FinishCapture,
 }
 
 /// The path to the PTY proxy socket for the given terminal.
@@ -139,6 +140,7 @@ impl Emulator {
                     tracker.resize(rows, cols);
                 }
             }
+            Msg::FinishCapture => self.tracker = None,
             Msg::ScreenRequest(reply_tx) => {
                 let _ = reply_tx.send(self.encoded_screen());
             }
@@ -149,6 +151,23 @@ impl Emulator {
     pub fn encoded_screen(&self) -> Vec<u8> {
         encode_screen(&self.screen)
     }
+}
+
+/// Queue the end marker behind the last output. The socket and resize tasks also
+/// hold senders, so the emulator cannot rely on the channel closing at shell exit.
+pub async fn finish_capture(
+    tx: &mpsc::Sender<Msg>,
+    forwarder: Option<tokio::task::JoinHandle<()>>,
+) {
+    let Some(task) = forwarder else {
+        return;
+    };
+    // Neither a slow emulator nor an unavailable daemon should hold up shell exit.
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        let _ = tx.send(Msg::FinishCapture).await;
+        let _ = task.await;
+    })
+    .await;
 }
 
 /// Run the emulator, fed by `screen_rx`, on a runtime and thread of its own.
@@ -515,6 +534,46 @@ mod tests {
         assert_eq!(captures.len(), 1);
         assert_eq!(untruncated(&captures[0].1), "hi");
         assert_eq!(captures[0].0, hid(HID));
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn shutdown_delivers_the_last_capture_before_returning() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let sink: CommandCaptureSink = Box::new(move |id, capture| {
+            tx.send((id, capture)).unwrap();
+        });
+        let (msg_tx, msg_rx) = mpsc::channel(1);
+        spawn_emulator(24, 80, msg_rx, EmulatorOptions {
+            command_capture: Some(CaptureConfig {
+                sink,
+                max_output_bytes: 1024,
+            }),
+            debug_markers: false,
+        })
+        .unwrap();
+        let (done, mut result) = oneshot::channel();
+        let worker = tokio::spawn(async move {
+            let received = rx.recv().await;
+            assert!(rx.recv().await.is_none(), "the sink must close");
+            done.send(received).unwrap();
+        });
+        msg_tx
+            .send(output(format!("\x1b]18188735;C;{HID}\x07last\r\n\x1b]18188735;D;{HID}\x07")))
+            .await
+            .unwrap();
+        finish_capture(&msg_tx, Some(worker)).await;
+        let (id, capture) = result.try_recv().unwrap().unwrap();
+        assert_eq!(id, hid(HID));
+        assert_eq!(untruncated(&capture), "last");
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn a_stalled_forwarder_cannot_prevent_shutdown() {
+        let (tx, _rx) = mpsc::channel(1);
+        let worker = tokio::spawn(std::future::pending::<()>());
+        tokio::time::timeout(TIMEOUT, finish_capture(&tx, Some(worker))).await.unwrap();
     }
 
     #[rstest]

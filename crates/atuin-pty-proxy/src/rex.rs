@@ -340,7 +340,7 @@ async fn follow_block(
     // a process that inherited the reader's standard output would keep the shell waiting.
     announce(READY)?;
     // The settings may name paths relative to the directory that the shell started in.
-    let command_capture = (options.command_capture)();
+    let (command_capture, forwarder) = (options.command_capture)();
     leave_terminal()?;
 
     let (msg_tx, msg_rx) = mpsc::channel::<Msg>(64);
@@ -354,6 +354,7 @@ async fn follow_block(
     spawn_socket_updater(socket_path);
 
     pass_output(control, address, attached, &msg_tx).await;
+    screen::finish_capture(&msg_tx, forwarder).await;
     Ok(())
 }
 
