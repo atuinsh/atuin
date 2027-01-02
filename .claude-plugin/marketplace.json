@@ -1,0 +1,12 @@
+{
+  "name": "atuin",
+  "owner": {
+    "name": "Atuin"
+  },
+  "plugins": [
+    {
+      "name": "atuin-hooks",
+      "source": "./integrations/claude-code"
+    }
+  ]
+}
