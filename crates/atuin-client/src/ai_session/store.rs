@@ -1373,6 +1373,7 @@ mod tests {
         }
         atuin_common::db::query("DROP TABLE harness_replay").execute(pool).await.unwrap();
         atuin_common::db::query("DROP INDEX sessions_session_id").execute(pool).await.unwrap();
+        atuin_common::db::query("DROP INDEX sessions_atuin_id").execute(pool).await.unwrap();
         atuin_common::db::query("DELETE FROM _sqlx_migrations WHERE version >= 20")
             .execute(pool)
             .await

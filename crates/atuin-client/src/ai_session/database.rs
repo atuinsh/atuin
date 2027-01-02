@@ -1244,6 +1244,10 @@ impl AiSessionDatabase {
     /// find a session by an abbreviated id). Wildcards mean nothing here: the prefix is a byte
     /// range, and the suffix is only hex.
     pub async fn sessions_with_id_prefix(&self, prefix: &str) -> Result<Vec<Session>, DbError> {
+        self.fetch_sessions(Self::id_prefix_query(prefix)).await
+    }
+
+    fn id_prefix_query(prefix: &str) -> QueryAs<'_, SessionRow> {
         // Text compares by its UTF-8 bytes, which order as the code points do: the ids starting
         // with `prefix` are those at or past it and before its successor.
         let upper = prefix_successor(prefix);
@@ -1260,8 +1264,10 @@ impl AiSessionDatabase {
             ""
         };
 
-        // Hex has no LIKE wildcards, and LIKE ignores ASCII case, as hex() is upper.
-        let suffix = AtuinSessionId::is_suffix(prefix).then(|| format!("%{prefix}"));
+        // The range already covers a full 32-digit id. A redundant suffix match would make
+        // SQLite scan every session even for an exact lookup.
+        let suffix =
+            (prefix.len() < 32 && AtuinSessionId::is_suffix(prefix)).then(|| format!("%{prefix}"));
         let suffix_clause = if suffix.is_some() {
             " OR hex(s.atuin_id) LIKE ?"
         } else {
@@ -1280,12 +1286,19 @@ impl AiSessionDatabase {
             query = query.bind(upper);
         }
         if let Some((low, high)) = &atuin_ids {
-            query = query.bind(low.as_bytes().as_slice()).bind(high.as_bytes().as_slice());
+            query = query.bind(*low.as_bytes()).bind(*high.as_bytes());
         }
         if let Some(suffix) = suffix {
             query = query.bind(suffix);
         }
-        let rows: Vec<SessionRow> = query.fetch_all(self.db.pool()).await.checked(&self.damage)?;
+        query
+    }
+
+    async fn fetch_sessions(
+        &self,
+        query: QueryAs<'_, SessionRow>,
+    ) -> Result<Vec<Session>, DbError> {
+        let rows = query.fetch_all(self.db.pool()).await.checked(&self.damage)?;
         rows.into_iter().map(Self::session_from_row).collect::<Result<_, _>>().checked(&self.damage)
     }
 
@@ -1419,6 +1432,13 @@ impl AiSessionDatabase {
         filter: &SessionFilter,
         limit: u32,
     ) -> Result<Vec<Session>, DbError> {
+        self.fetch_sessions(Self::recent_sessions_query(filter, limit)?).await
+    }
+
+    fn recent_sessions_query(
+        filter: &SessionFilter,
+        limit: u32,
+    ) -> Result<QueryAs<'static, SessionRow>, DbError> {
         let (mut clause, mut binds) = Self::filter_clause(filter);
         if !filter.roles.is_empty() {
             let (roles, role_binds) = Self::roles_clause(&filter.roles)?;
@@ -1457,9 +1477,7 @@ impl AiSessionDatabase {
         if limit != 0 {
             query = query.bind(i64::from(limit));
         }
-
-        let rows: Vec<SessionRow> = query.fetch_all(self.db.pool()).await.checked(&self.damage)?;
-        rows.into_iter().map(Self::session_from_row).collect::<Result<_, _>>().checked(&self.damage)
+        Ok(query)
     }
 
     /// The SQL (each part led by ` AND `) and values selecting the sessions `s` passing `filter`,
@@ -5877,6 +5895,57 @@ mod tests {
 
     // --- lookups by id and group ----------------------------------------------------------------
 
+    /// A large import can have just one harness and no children. After ANALYZE all the
+    /// parent keys then look identical, so a child lookup can turn into a scan per session.
+    #[rstest]
+    #[tokio::test]
+    async fn status_uses_indexed_lookups(#[values(false, true)] analyze: bool) {
+        use sqlx::Execute as _;
+
+        let db = AiSessionDatabase::in_memory().await.unwrap();
+        let mut conn = db.db.pool().acquire().await.unwrap();
+        db::query(
+            "WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM ids WHERE n < 1024)
+             INSERT INTO sessions (harness, session_id, atuin_id, started_at, updated_at)
+             SELECT 4, 'ses_' || n, randomblob(16), n, n FROM ids",
+        )
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+        if analyze {
+            db::query("ANALYZE sessions").execute(&mut *conn).await.unwrap();
+        }
+
+        let by_id = SessionFilter {
+            session_id: Some("ses_123".to_owned()),
+            ..SessionFilter::default()
+        };
+        for (query, index) in [
+            (AiSessionDatabase::recent_sessions_query(&by_id, 0).unwrap(), "sessions_session_id"),
+            (
+                AiSessionDatabase::id_prefix_query("01996dc4080070008000000000000001"),
+                "sessions_atuin_id",
+            ),
+            (
+                AiSessionDatabase::recent_sessions_query(&SessionFilter::default(), 1).unwrap(),
+                "sessions_updated_at",
+            ),
+        ] {
+            let sql = format!("EXPLAIN QUERY PLAN {}", query.sql().as_str());
+            let rows: Vec<(i64, i64, i64, String)> =
+                db::query_as(sqlx::AssertSqlSafe(sql)).fetch_all(&mut *conn).await.unwrap();
+            let plan: Vec<_> = rows.iter().map(|row| row.3.as_str()).collect();
+            assert!(plan.iter().any(|line| line.contains(index)), "{plan:?}");
+            assert!(
+                plan.iter().any(|line| line.contains("SEARCH lc USING INDEX sessions_parent")),
+                "{plan:?}"
+            );
+            if index == "sessions_updated_at" {
+                assert!(!plan.iter().any(|line| line.contains("TEMP B-TREE")), "{plan:?}");
+            }
+        }
+    }
+
     #[rstest]
     #[case::plain("ab", &["ab", "ab%c", "ab_c", "abc", "abxc"])]
     #[case::percent_is_literal("ab%", &["ab%c"])]
@@ -6441,7 +6510,7 @@ mod tests {
     }
 
     /// The newest schema. Only a packed database runs migrations 14 and 15 on the way there.
-    const SCHEMA_VERSION: i64 = 24;
+    const SCHEMA_VERSION: i64 = 25;
 
     #[rstest]
     #[case::per_row(ContentFormat::PerRow)]
