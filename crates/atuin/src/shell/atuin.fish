@@ -59,8 +59,8 @@ function _atuin_postexec --on-event fish_postexec
 
     if test -n "$ATUIN_HISTORY_ID"
         _atuin_mark_output_end $s
-        atuin history end --hook --exit $s -- $ATUIN_HISTORY_ID &>/dev/null &
-        disown
+        # Double-fork via sh so fish reaps sh immediately and avoids keeping a defunct atuin child while idle.
+        command sh -c '"$@" </dev/null >/dev/null 2>&1 &' sh atuin history end --hook --exit $s -- $ATUIN_HISTORY_ID
     end
 
     set --erase ATUIN_HISTORY_ID
@@ -247,8 +247,8 @@ function _atuin_bind_up
     end
 end
 
-ATUIN_SHELL=fish atuin __internal prepare-search-index &>/dev/null &
-disown 2>/dev/null
+# Double-fork via sh so fish reaps sh immediately and avoids keeping a defunct atuin child while idle.
+ATUIN_SHELL=fish command sh -c '"$@" </dev/null >/dev/null 2>&1 &' sh atuin __internal prepare-search-index
 
 if test "$__atuin_pty_proxy_owns_tty" = 1 && test "$ATUIN_PTY_PROXY_ACTIVE" = 1
     # We're running in an old pty-proxy that expects OSC 133 markers. The outer
