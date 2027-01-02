@@ -60,6 +60,11 @@ impl Capture {
         }
     }
 
+    pub fn clipboard_text(&self) -> Option<String> {
+        let (output, _) = self.ready.as_ref()?.as_ref().ok()?;
+        (!output.text.lines.is_empty()).then(|| output.text.to_string())
+    }
+
     #[cfg(test)]
     pub fn from_text(text: &str, status: &str) -> Self {
         Self {
@@ -225,6 +230,15 @@ mod tests {
     use super::*;
 
     #[rstest]
+    #[case::styled("\x1b[32mgreen\x1b[0m\n  second line\n", Some("green\n  second line\n"))]
+    #[case::empty("", None)]
+    fn clipboard_uses_unwrapped_plain_text(#[case] text: &str, #[case] expected: Option<&str>) {
+        let mut capture = Capture::from_text(text, "Output");
+        capture.rows(3);
+        assert_eq!(capture.clipboard_text().as_deref(), expected);
+    }
+
+    #[rstest]
     #[case(true)]
     #[case(false)]
     #[tokio::test]
@@ -247,6 +261,7 @@ mod tests {
         );
         assert_eq!(capture.status(), "Loading output…");
         assert!(capture.rows(80).is_empty());
+        assert!(capture.clipboard_text().is_none());
         let result = if success {
             Ok((Output::parse("\x1b[31mred"), "Output".into()))
         } else {
@@ -255,6 +270,7 @@ mod tests {
         assert!(sender.send(result).is_ok());
         tokio::task::yield_now().await;
         assert!(!capture.poll(id, &settings).await);
+        assert_eq!(capture.clipboard_text().as_deref(), success.then_some("red"));
         assert_eq!(
             capture.status(),
             if success {

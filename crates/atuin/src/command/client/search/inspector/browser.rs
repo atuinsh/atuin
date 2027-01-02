@@ -150,6 +150,10 @@ impl Browser {
         self.view = self.output_return;
     }
 
+    pub fn output_to_copy(&self) -> Option<String> {
+        self.output.clipboard_text()
+    }
+
     /// The window is re-centered before the next input event, so its edges describe
     /// real navigation boundaries, not an arbitrary database page boundary.
     pub fn list_position(&self) -> (usize, usize) {
@@ -518,8 +522,9 @@ pub fn input_guide(view: View, width: u16, theme: &Theme, bindings: &Bindings) -
 
 fn guide(view: View, width: u16, styles: Styles, bindings: &Bindings) -> Line<'static> {
     use Action::{
-        Delete, Exit, InspectNext, InspectOutput, InspectPrevious, InspectRuns, InspectSession,
-        InspectStats, ReturnSelection, ScrollPageDown, ScrollPageUp, ScrollToBottom, ScrollToTop,
+        Copy, Delete, Exit, InspectNext, InspectOutput, InspectPrevious, InspectRuns,
+        InspectSession, InspectStats, ReturnSelection, ScrollPageDown, ScrollPageUp,
+        ScrollToBottom, ScrollToTop,
     };
 
     let actions: &[(&[Action], &str)] = match view {
@@ -533,6 +538,7 @@ fn guide(view: View, width: u16, styles: Styles, bindings: &Bindings) -> Line<'s
         ],
         View::Output => &[
             (&[Exit], "back"),
+            (&[Copy], "copy"),
             (&[InspectPrevious, InspectNext], "scroll"),
             (&[ScrollPageUp, ScrollPageDown], "page"),
             (&[ScrollToTop, ScrollToBottom], "jump"),
