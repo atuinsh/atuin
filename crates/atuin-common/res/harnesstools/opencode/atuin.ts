@@ -67,7 +67,7 @@ function atuin(args: string[], cwd: string, input?: string, timeout = ATUIN_TIME
 		let child: ReturnType<typeof spawn>;
 		try {
 			const stdin = input === undefined ? "ignore" : "pipe";
-			child = spawn(ATUIN, args, { cwd, stdio: [stdin, "pipe", "ignore"] });
+			child = spawn(ATUIN, args, { cwd, stdio: [stdin, "pipe", "ignore"], windowsHide: true });
 		} catch {
 			resolve({ code: null, stdout: "" });
 			return;
