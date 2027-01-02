@@ -220,7 +220,7 @@ pub struct Message {
     /// kind this build does not know (a newer build's) reads as absent, rather than failing the
     /// whole record.
     #[builder(default)]
-    #[serde(deserialize_with = "known_parent_kind")]
+    #[serde(default, deserialize_with = "known_parent_kind")]
     pub parent_kind: Option<ParentKind>,
     #[builder(default)]
     pub parent_source_id: Option<SourceId>,
@@ -973,6 +973,17 @@ mod tests {
             .role(Role::User)
             .content(vec![])
             .build()
+    }
+
+    #[rstest]
+    fn a_named_message_without_parent_kind_keeps_its_parent() {
+        let message = kinded(None);
+        let mut fields = serde_json::to_value(&message).unwrap();
+        assert_eq!(
+            fields.as_object_mut().unwrap().remove("parent_kind"),
+            Some(serde_json::Value::Null)
+        );
+        assert_eq!(serde_json::from_value::<Message>(fields).unwrap(), message);
     }
 
     /// Every kind round-trips through a record.
