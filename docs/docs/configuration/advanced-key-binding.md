@@ -99,6 +99,12 @@ Media keys are supported on terminals that implement the kitty keyboard protocol
 "record", "lowervolume", "raisevolume", "mutevolume", "mute"
 ```
 
+### The `printable` wildcard
+
+`"printable"` matches any key that types a character, including `space`, when that key has no binding of its own. It doesn't match a key held with `ctrl`, `alt` or `super`, and it takes no modifiers itself. When no `"printable"` rule matches, the key types into the search box as usual.
+
+A binding for the key itself always wins over `"printable"`. If none of the key's own rules match, Atuin tries the `"printable"` rules next.
+
 ### Multi-key sequences
 
 Separate keys with a space to define a sequence. The first key is buffered until the second key arrives:
@@ -197,6 +203,7 @@ Note: `select-next` and `select-previous` respect the `invert` setting. When `in
 | `accept-N` | Accept the Nth entry below the selection and execute it (for example, `accept-1` through `accept-9`) |
 | `return-selection` | Return the selected entry to the command line **without executing** |
 | `return-selection-N` | Return the Nth entry below the selection without executing (for example, `return-selection-1` through `return-selection-9`) |
+| `return-selection-with-key` | Return the selected entry to the command line **without executing**, with the character of the pressed key on the end. Use it with the [`printable`](#the-printable-wildcard) key. On a key that types no character, it works like `return-selection`. When there is no entry to return, the key acts as if it had no binding |
 | `accept-cd` | Change to the directory the selected entry ran in, **immediately** |
 | `return-cd` | Put a command changing to the directory the selected entry ran in on the command line **without executing** |
 | `return-original` | Close the TUI and return the original command line text |
@@ -361,6 +368,29 @@ The `shell-up-key-binding` condition is true when the shell invoked Atuin from i
 ```
 
 Overriding `enter` replaces the default binding for that key only, so add the same rules for `ctrl-m` and for `enter` under `[keymap.vim-normal]` and `[keymap.vim-insert]` if you use them.
+
+### Typing after moving the selection edits it
+
+By default, typing in the up-arrow search refines the search. With this binding, typing still refines the search while the first entry is selected. After you move the selection, typing puts the selected entry on the command line with the typed character on the end:
+
+```toml
+[keymap.emacs]
+"printable" = [
+  { when = "shell-up-key-binding && !list-at-start", action = "return-selection-with-key" },
+]
+```
+
+To edit the first entry as well, add a rule for `space` that applies while the search is empty:
+
+```toml
+"space" = [
+  { when = "shell-up-key-binding && input-empty", action = "return-selection-with-key" },
+]
+```
+
+Fish, Nushell and PowerShell trim spaces from the end of the line that Atuin returns, so the `space` rule loses its space in those shells.
+
+Only the first key goes to the command line through Atuin. Keys that you type after it reach the shell once Atuin exits. If you type fast enough that Atuin reads the next keys before it exits, Atuin drops them.
 
 ### Disabling scroll-exit
 

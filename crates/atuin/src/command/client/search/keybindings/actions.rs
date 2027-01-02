@@ -44,6 +44,9 @@ pub enum Action {
     // Commands — return selection to command line without executing
     ReturnSelection,
     ReturnSelectionNth(u8),
+    /// Return the selection with the key that triggered this action appended, for use on the
+    /// `printable` wildcard key. On any other key it acts like `ReturnSelection`.
+    ReturnSelectionWithKey,
     ReturnCd,
     // Commands — other
     Copy,
@@ -131,6 +134,7 @@ impl Action {
             "accept" => Ok(Action::Accept),
             "accept-cd" => Ok(Action::AcceptCd),
             "return-selection" => Ok(Action::ReturnSelection),
+            "return-selection-with-key" => Ok(Action::ReturnSelectionWithKey),
             "return-cd" => Ok(Action::ReturnCd),
             "copy" => Ok(Action::Copy),
             "delete" => Ok(Action::Delete),
@@ -202,6 +206,7 @@ impl Action {
             Action::Accept => "accept".to_string(),
             Action::AcceptNth(n) => format!("accept-{n}"),
             Action::ReturnSelection => "return-selection".to_string(),
+            Action::ReturnSelectionWithKey => "return-selection-with-key".to_string(),
             Action::ReturnSelectionNth(n) => format!("return-selection-{n}"),
             Action::AcceptCd => "accept-cd".to_string(),
             Action::ReturnCd => "return-cd".to_string(),
@@ -273,6 +278,7 @@ mod tests {
     #[case::accept_nth_1("accept-1", Action::AcceptNth(1))]
     #[case::accept_nth_9("accept-9", Action::AcceptNth(9))]
     #[case::return_selection("return-selection", Action::ReturnSelection)]
+    #[case::return_selection_with_key("return-selection-with-key", Action::ReturnSelectionWithKey)]
     #[case::return_selection_1("return-selection-1", Action::ReturnSelectionNth(1))]
     #[case::return_selection_9("return-selection-9", Action::ReturnSelectionNth(9))]
     #[case::accept_cd("accept-cd", Action::AcceptCd)]
@@ -294,6 +300,7 @@ mod tests {
     #[case(Action::Accept)]
     #[case(Action::ReturnSelection)]
     #[case(Action::ReturnSelectionNth(3))]
+    #[case(Action::ReturnSelectionWithKey)]
     #[case(Action::AcceptCd)]
     #[case(Action::ReturnCd)]
     #[case(Action::VimSearchInsert)]
