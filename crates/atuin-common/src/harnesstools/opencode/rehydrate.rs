@@ -719,9 +719,10 @@ fn fork(messages: &mut Vec<Value>, session: &RehydrateSession, of: &ForkOf) {
         .into_iter()
         .enumerate()
         .map(|(rank, id)| {
-            // An id not in opencode's own format keeps all of itself, so it sorts as it did.
+            // An id not in opencode's own format, or too short for its prefix and time, keeps
+            // all of itself, so it sorts as it did.
             let kept = match id_time(&id) {
-                Some(_) => &id[..16],
+                Some(_) => id.get(..16).unwrap_or(id.as_str()),
                 None => id.as_str(),
             };
             let new = format!("{kept}{tail}{}", base62(rank));
@@ -1634,6 +1635,28 @@ pub(crate) mod tests {
         let call = &assistant["parts"][0];
         assert_eq!(call["messageID"], assistant["info"]["id"]);
         assert_eq!(call["state"]["input"], json!({"input": U1}));
+    }
+
+    /// An id that only partly looks like opencode's is kept whole when a fork renames it: the
+    /// prefix and time it keeps must not be sliced past the id's end.
+    #[rstest]
+    #[case("x_0123456789ab")]
+    #[case("xéééééééé_0123456789ab")]
+    fn a_fork_keeps_an_id_that_is_not_opencodes_own(#[case] short: &str) {
+        let mut messages = vec![json!({
+            "info": {"id": short, "role": "user", "time": {"created": 0}},
+            "parts": [],
+        })];
+        let mut s = session(SES, None, vec![]);
+        s.fork_of = Some(ForkOf {
+            id: "ses_original".to_owned(),
+            atuin_id: None,
+            path: None,
+        });
+        fork(&mut messages, &s, s.fork_of.as_ref().unwrap());
+        let id = messages[0]["info"]["id"].as_str().unwrap();
+        assert!(id.starts_with(short), "{id}");
+        assert_eq!(id.len(), short.len() + 8 + 6);
     }
 
     /// A directory programs can be run from, next to the test binary: CI's temporary directory is
