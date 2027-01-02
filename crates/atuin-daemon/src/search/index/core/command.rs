@@ -1,7 +1,8 @@
-use std::collections::HashSet;
+use std::borrow::Cow;
+use std::path::MAIN_SEPARATOR;
 
 use atuin_client::history::{History, HistoryId};
-use atuin_common::path::DisplayRichExt;
+use atuin_common::collections::NonEmptySet;
 use easy_cast::Conv;
 use lasso::{Rodeo, Spur};
 use tracing::instrument;
@@ -21,11 +22,11 @@ pub struct CommandData {
 
     // Pre-computed indexes for O(1) filter lookups
     /// All directories where this command has been run (interned keys).
-    directories: HashSet<Spur>,
+    directories: NonEmptySet<Spur>,
     /// All hostnames where this command has been run (interned keys).
-    hosts: HashSet<Spur>,
+    hosts: NonEmptySet<Spur>,
     /// All sessions where this command has been run (as 16-byte UUIDs).
-    sessions: HashSet<Uuid>,
+    sessions: NonEmptySet<Uuid>,
 }
 
 impl CommandData {
@@ -36,18 +37,28 @@ impl CommandData {
         let session = Uuid::parse_str(&history.session).ok()?;
         let timestamp = history.timestamp.as_second();
 
-        let dir_key =
-            interner.get_or_intern(history.cwd.display_rich().trailing_slash(true).to_string());
+        let dir_key = interner.get_or_intern(Self::directory_key(&history.cwd));
         let host_key = interner.get_or_intern(history.cmd_origin.as_str());
 
         Some(Self {
             most_recent_id: history.id,
             most_recent_timestamp: timestamp,
             count: 1,
-            directories: HashSet::from([dir_key]),
-            hosts: HashSet::from([host_key]),
-            sessions: HashSet::from([session]),
+            directories: NonEmptySet::One(dir_key),
+            hosts: NonEmptySet::One(host_key),
+            sessions: NonEmptySet::One(session),
         })
+    }
+
+    /// The key that the index stores the directory `dir` under. It ends with a separator.
+    fn directory_key(dir: &str) -> Cow<'_, str> {
+        if dir.ends_with(MAIN_SEPARATOR) {
+            return Cow::Borrowed(dir);
+        }
+        let mut key = String::with_capacity(dir.len() + MAIN_SEPARATOR.len_utf8());
+        key.push_str(dir);
+        key.push(MAIN_SEPARATOR);
+        Cow::Owned(key)
     }
 
     /// Add an invocation from a history entry.
@@ -63,8 +74,7 @@ impl CommandData {
         self.count += 1;
 
         // Update pre-computed indexes for O(1) filter lookups
-        let dir_key =
-            interner.get_or_intern(history.cwd.display_rich().trailing_slash(true).to_string());
+        let dir_key = interner.get_or_intern(Self::directory_key(&history.cwd));
         self.directories.insert(dir_key);
         self.hosts.insert(interner.get_or_intern(history.cmd_origin.as_str()));
         self.sessions.insert(session);
@@ -83,11 +93,9 @@ impl CommandData {
     /// Move the keys of this data from the interner `from` to the interner `to`. The keys must have
     /// been interned in `from`.
     pub fn reintern(&mut self, from: &Rodeo, to: &mut Rodeo) {
-        let mut move_keys = |keys: &HashSet<Spur>| -> HashSet<Spur> {
-            keys.iter().map(|key| to.get_or_intern(from.resolve(key))).collect()
-        };
-        self.directories = move_keys(&self.directories);
-        self.hosts = move_keys(&self.hosts);
+        let mut move_key = |key: &Spur| to.get_or_intern(from.resolve(key));
+        self.directories = self.directories.map(&mut move_key);
+        self.hosts = self.hosts.map(&mut move_key);
     }
 
     /// Compute frecency score based on count and recency.
@@ -172,7 +180,7 @@ impl CommandData {
         &self,
         interner: &Rodeo,
     ) -> (std::collections::BTreeSet<String>, std::collections::BTreeSet<String>, Vec<Uuid>) {
-        let resolve = |keys: &HashSet<Spur>| {
+        let resolve = |keys: &NonEmptySet<Spur>| {
             keys.iter().map(|key| interner.resolve(key).to_owned()).collect()
         };
         let mut sessions: Vec<_> = self.sessions.iter().copied().collect();
@@ -184,6 +192,7 @@ impl CommandData {
 #[cfg(test)]
 mod tests {
     use atuin_client::settings::Search;
+    use atuin_common::path::DisplayRichExt as _;
     use jiff::Timestamp;
     use rstest::rstest;
 
